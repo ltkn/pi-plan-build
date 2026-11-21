@@ -26,7 +26,7 @@ test("limits: the project's own long commands get the long limit, nothing outlas
 });
 
 test("explorer: only read-only inspection runs — databases, the network, scripts and writes are refused by not being on the list", () => {
-  for (const ok of ["ls -la src", "rg -n 'cancel' src | head -20", "git log --oneline -5", "git diff HEAD~1 -- src", "find . -name '*.ts' -newer x", "cat a.ts | wc -l"]) assert.equal(explorerRefusal(ok), undefined, ok);
+  for (const ok of ["ls -la src", "rg -n 'cancel' src | head -20", "git log --oneline -5", "git diff HEAD~1 -- src", "find . -name '*.ts' -newer x", "cat a.ts | wc -l", "rg -h import src | sort | uniq -c | sort -rn", "sort -t , -k2,2n data.csv", "sort -rk2 -- -odd-name", "sort --key=2 --reverse f", "rg -z needle ."]) assert.equal(explorerRefusal(ok), undefined, ok);
   for (const bad of [
     "psql -c 'select 1'",
     "curl https://api.example.com",
@@ -39,6 +39,16 @@ test("explorer: only read-only inspection runs — databases, the network, scrip
     "git log --output /tmp/x",
     "sort -o /tmp/x file.txt",
     "sort -o/tmp/x file.txt",
+    "sort -ro /tmp/x file.txt",
+    "sort -nuo /tmp/x file.txt",
+    "sort --outp=/tmp/x file.txt",
+    "sort --output=/tmp/x file.txt",
+    "sort --compress-program=sh file.txt",
+    "sort -T /tmp file.txt",
+    "rg --pre=sh x .",
+    "rg --pre sh x .",
+    "rg --pre-glob '*' --pre sh x .",
+    "tree -o /tmp/x",
     "find . -fprint /tmp/x",
     "find . -fprint0 /tmp/x",
     "find . -fprintf /tmp/x %p",

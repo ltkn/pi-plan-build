@@ -54,13 +54,28 @@ export const timeoutNote = (key: string, where: string) =>
 
 /* ------------------------------------------------ the explorer's allowlist ------------------------------------------------ */
 
-const READ_ONLY = new Set(["ls", "find", "cat", "head", "tail", "wc", "rg", "grep", "tree", "file", "stat", "pwd", "sort", "uniq", "cut", "basename", "dirname", "realpath", "du"]);
+const READ_ONLY = new Set(["ls", "find", "cat", "head", "tail", "wc", "rg", "grep", "file", "stat", "pwd", "sort", "uniq", "cut", "basename", "dirname", "realpath", "du"]);
 const GIT_READ_ONLY = new Set(["status", "log", "diff", "show", "blame", "ls-files", "ls-tree", "rev-parse", "grep", "describe", "shortlog", "cat-file"]);
-/** Write-capable options on otherwise read-only commands: an allowlist of names is not an allowlist of behaviour. */
-const WRITE_OPTIONS: Record<string, RegExp> = {
+/** Options that write files or run programs on otherwise read-only commands: a list of names is not a list of behaviour. */
+const UNSAFE_OPTIONS: Record<string, RegExp> = {
   git: /^--output(?:[=]|$)/,
-  sort: /^-o|^--output(?:[=]|$)/,
+  rg: /^--pre(?:-glob)?(?:=|$)/,
   find: /^-(?:delete|exec(?:dir)?|ok(?:dir)?|fprint\w*|fprintf|fls)\b/,
+};
+/**
+ * `sort` is allowed only with ordering options, never by excluding bad ones: GNU sort takes clustered short
+ * flags (`-ro`), abbreviated long ones (`--outp`) and `--compress-program=<cmd>`. A `-k`/`-t` in a cluster takes
+ * the rest of the word as its argument, so whatever follows it is a key or separator, not an option.
+ */
+const SORT_SHORT = /^-[bdfhinruV]*(?:[kt].*)?$/;
+const SORT_LONG = new Set(["--numeric-sort", "--reverse", "--unique", "--ignore-case", "--human-numeric-sort", "--version-sort", "--ignore-leading-blanks", "--dictionary-order"]);
+const sortRefusal = (args: string[]): boolean => {
+  for (const w of args) {
+    if (w === "--") return false;
+    if (w === "-" || !w.startsWith("-")) continue;
+    if (w.startsWith("--") ? !SORT_LONG.has(w) && !/^--(?:key|field-separator)=/.test(w) : !SORT_SHORT.test(w)) return true;
+  }
+  return false;
 };
 
 /**
@@ -76,12 +91,13 @@ export function explorerRefusal(command: string): string | undefined {
     if (!head) return "an empty command";
     if (head === "git") {
       if (!sub || !GIT_READ_ONLY.has(sub)) return `\`git ${sub ?? ""}\` is not read-only inspection`;
-      if (words.slice(2).some((w) => WRITE_OPTIONS.git!.test(w))) return "`git` with a write-capable option is not inspection";
+      if (words.slice(2).some((w) => UNSAFE_OPTIONS.git!.test(w))) return "`git` with a write-capable option is not inspection";
       continue;
     }
     if (!READ_ONLY.has(head)) return `\`${head}\` is not on the explorer's read-only list (${[...READ_ONLY].join(", ")}, git ${[...GIT_READ_ONLY].join("/")})`;
-    const writes = WRITE_OPTIONS[head];
-    if (writes && words.slice(1).some((w) => writes.test(w))) return `\`${head}\` with a write-capable option is not inspection`;
+    if (head === "sort" && sortRefusal(words.slice(1))) return "`sort` takes only ordering options here (-n -r -u -f -h -k -t and their long forms)";
+    const unsafe = UNSAFE_OPTIONS[head];
+    if (unsafe && words.slice(1).some((w) => unsafe.test(w))) return `\`${head}\` with an option that writes files or runs programs is not inspection`;
   }
   return undefined;
 }
