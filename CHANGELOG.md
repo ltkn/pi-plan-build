@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+- **A shortened citation is checked, not misread.** A spec cited `` `apps-tax/…/api/IbUploads.java:24` ``, and the write gate answered that the path was not in the project and that a sibling repository's file is cited as `../<repo>/<path>`. Nothing about a sibling applied: the `…` was the problem, and the planner spent a long detour finding that out. The same citation written with `...` was never checked at all.
+  - **`…` and `...` shorten a path, and the gate resolves it.** When the named parts fit exactly one project file, the citation is that file's and its line is checked; when they fit none, or several, the refusal says so and names up to three that fit. A shortened path into a sibling repository is refused with "write it in full".
+  - **A name that fits several files is refused.** A bare `Config.java:3` used to be checked against whichever matching file came first; now it is refused with the files it could mean.
+  - **The sibling-repository hint only where it can apply.** A path whose first folder is a folder of the project is just "not in the project".
+  - **A draft refusal says the edit was kept.** Its heading read "Not written" above "The draft is kept"; it now reads "Kept as the draft, not yet the spec", so a planner doesn't redo an edit that was saved.
+
 - **The spec review's P1 fixes can be applied before the build, with one Enter.** A review passed a spec with two P1s whose fixes were ready to paste: which station node each end of a TfL call uses, and a display format for a floor of 60 minutes or more. pb only carried them, so the build would either guess or stop at the task that needed them, since a build can't change its own contract. Now the build-start screen offers "Apply the review's P1 fixes first, then see the change" as its first option, ahead of "Build as reviewed" and "Stop here".
   - **Pi applies them, you see the diff.** Pi edits the spec with `pb_update_spec`, changing only what each fix needs, and may word a suggested format more clearly. When its turn ends, pb shows the change since the reviewed text and asks again: build, undo the fixes (the text the review read comes back), edit, or not now. Nothing is approved before you have seen it.
   - **No second review, no second question.** The fixed text rides on the one pass, as any edit after a pass already does, and the build-start screen doesn't list again the lines the diff showed.

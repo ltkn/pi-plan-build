@@ -432,7 +432,9 @@ Then the sections:
   not pasted), constraints, the test command and baseline. Each bullet cites
   its evidence: a `path:line`, a probe (`command` plus its conclusion, or
   `probe: …; conclusion: …`), or `constraint: …`. A `path:line` must cite a real
-  line in the repo; a new file needs no line number.
+  line in the repo; a new file needs no line number. A shortened path
+  (`apps/…/Upload.java:24`) or a bare file name is accepted when it names
+  exactly one file; one that fits several is refused with what fits.
 - **Decisions**: each with its reason as it stands now, no history; rejected
   ideas as "Not doing X, because …", so they aren't reconsidered. The reason is
   prose the reviewer can judge, not a word from a list; a bare colon states no

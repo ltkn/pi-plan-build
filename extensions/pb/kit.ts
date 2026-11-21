@@ -16,8 +16,8 @@ import { type Snapshot, changedPaths, commitTime, restore, skippedLargeFiles, sn
 import { notifyDesktop } from "./notify.ts";
 import { tip } from "./help.ts";
 import { PI_RESERVE_TOKENS, specReference, taskPrompt } from "./prompts.ts";
-import { areaNotesFor, ignoredPathsFor, mapPaths, projectFiles, resolveProjectPath, resolveSiblingFile } from "./map.ts";
-import { type ParsedSpec, type SpecError, type SpecTask, addDecision, contractHash, earlierProof, isAcceptanceLine, needsRed, parseSpec, redExemption, sharedTestCommands, specHash, specPathRefs } from "./spec.ts";
+import { areaNotesFor, elidedPathCandidates, ignoredPathsFor, mapPaths, projectFileCandidates, projectFiles, resolveProjectPath, resolveSiblingFile } from "./map.ts";
+import { type ParsedSpec, type SpecError, type SpecTask, addDecision, contractHash, earlierProof, isAcceptanceLine, needsRed, parseSpec, PATH_ELISION, redExemption, sharedTestCommands, specHash, specPathRefs } from "./spec.ts";
 import { duration } from "./format.ts";
 import { type Stack, findStandards, isUserTemplate, standardsLoaded } from "./standards.ts";
 import { buildTimeLabel, buildTiming } from "./stats.ts";
@@ -131,6 +131,49 @@ export const fileLines = (file: string): number | undefined => {
   }
 };
 
+/** At most three of the project files a citation could mean, for a refusal that asks for the full path. */
+const someCandidates = (candidates: string[]) =>
+  `${candidates.slice(0, 3).map((f) => `\`${f}\``).join(", ")}${candidates.length > 3 ? ", …" : ""}`;
+
+/** Whether a path's first folder is a folder of the project, so the citation can only have meant a file here. */
+const startsInProjectFolder = (cwd: string, p: string): boolean => {
+  const first = p.split("/")[0];
+  if (!p.includes("/") || !first || first === "..") return false;
+  try {
+    return fs.statSync(path.join(cwd, first)).isDirectory();
+  } catch {
+    return false;
+  }
+};
+
+/**
+ * Which file a citation names, or why it names none. A path from the root is that file; otherwise it must be
+ * the end of exactly one listed file's path, and a shortened path (`PATH_ELISION`) must match exactly one: a
+ * citation that could mean several files is no claim about any of them. Only the project's own listed files are
+ * ever named back, never a sibling's or one above the root.
+ */
+const citedFile = (cwd: string, p: string, files: string[]): { file: string } | { refusal: string } | undefined => {
+  if (PATH_ELISION.test(p)) {
+    if (p.startsWith("../")) return { refusal: "a shortened path into a sibling repository is not resolved: write it in full" };
+    // Each marker is a wildcard the match tries across every listed file: two are plenty to shorten a path, and
+    // a model-written path with dozens would make the match itself the cost.
+    if (p.split(new RegExp(PATH_ELISION.source, "g")).length > 3) return { refusal: "a path shortened in more than two places is not resolved: write the full path" };
+    const candidates = elidedPathCandidates(cwd, p, PATH_ELISION, files);
+    if (candidates.length === 1) return { file: path.resolve(cwd, candidates[0]!) };
+    return {
+      refusal: candidates.length
+        ? `that shortened path matches ${candidates.length} files in the project (${someCandidates(candidates)}): write the full path`
+        : "that shortened path matches no file in the project: write the full path from the project root",
+    };
+  }
+  const direct = path.resolve(cwd, p);
+  if (p.startsWith("../") || fs.existsSync(direct)) return undefined;
+  const candidates = projectFileCandidates(cwd, p, files);
+  if (candidates.length > 1)
+    return { refusal: `that path names ${candidates.length} files in the project (${someCandidates(candidates)}): write enough of the path to name one` };
+  return undefined;
+};
+
 /**
  * A ready spec's `path:line` citations must resolve to a real file and a real line, in the project or in a sibling
  * repository (`resolveSiblingFile`). A citation the visible
@@ -140,12 +183,26 @@ export const fileLines = (file: string): number | undefined => {
 export const specPathErrors = (md: string, cwd: string): string[] => {
   const files = projectFiles(cwd);
   const refs = specPathRefs(md);
-  const visible = new Map(refs.map((ref) => [ref.path, resolveProjectPath(cwd, ref.path, files)]));
-  const rescued = ignoredPathsFor(cwd, [...new Set(refs.filter((ref) => !visible.get(ref.path)).map((ref) => ref.path))]);
+  const cited = new Map(refs.map((ref) => [ref.path, citedFile(cwd, ref.path, files)]));
+  const visible = new Map(
+    refs.map((ref) => {
+      const c = cited.get(ref.path);
+      return [ref.path, c ? ("file" in c ? c.file : undefined) : resolveProjectPath(cwd, ref.path, files)];
+    }),
+  );
+  const rescued = ignoredPathsFor(cwd, [...new Set(refs.filter((ref) => !cited.get(ref.path) && !visible.get(ref.path)).map((ref) => ref.path))]);
   return refs.flatMap((ref) => {
+    const c = cited.get(ref.path);
+    if (c && "refusal" in c) return [`the spec cites \`${ref.path}:${ref.line}\`, but ${c.refusal}`];
     const found = visible.get(ref.path) ?? rescued.get(ref.path) ?? resolveSiblingFile(cwd, ref.path);
-    if (!found)
-      return [`the spec cites \`${ref.path}:${ref.line}\`, but that path is not in the project${ref.path.startsWith("../") ? ", nor a file in a sibling repository (`../<repo>/<path>`, one folder up, no dot-named part)" : "; a file in a sibling repository is cited from the project root as `../<repo>/<path>:<line>`"}`];
+    if (!found) {
+      const where = ref.path.startsWith("../")
+        ? ", nor a file in a sibling repository (`../<repo>/<path>`, one folder up, no dot-named part)"
+        : startsInProjectFolder(cwd, ref.path)
+          ? ""
+          : "; a file in a sibling repository is cited from the project root as `../<repo>/<path>:<line>`";
+      return [`the spec cites \`${ref.path}:${ref.line}\`, but that path is not in the project${where}`];
+    }
     let isFile = false;
     try {
       isFile = fs.statSync(found).isFile();

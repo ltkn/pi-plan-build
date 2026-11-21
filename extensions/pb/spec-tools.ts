@@ -416,7 +416,7 @@ export function registerSpecTools(pi: ExtensionAPI) {
       }
       const { spec, errors } = parseSpec(md);
       if (!spec) {
-        if (draft) return refuse(store, name, session, md, "Not written: the draft still doesn't parse:", errors, "Fix it.");
+        if (draft) return refuse(store, name, session, md, "Kept as the draft, not yet the spec: it still doesn't parse:", errors, "Fix it.");
         throw new Error(`Not written: the spec wouldn't parse:\n- ${errors.map((e) => e.message).join("\n- ")}`);
       }
       const sectionName = sectionLabel?.toLowerCase() ?? "";
@@ -434,7 +434,7 @@ export function registerSpecTools(pi: ExtensionAPI) {
         const pathErrs = all.filter((e) => !already.has(e.message));
         inherited = all.filter((e) => already.has(e.message)).map((e) => e.message);
         const fix = "Fix the path, line or citation; new files need no line number.";
-        if (pathErrs.length && draft) return refuse(store, name, session, md, "Not written: the draft points at code that isn't there:", pathErrs, fix);
+        if (pathErrs.length && draft) return refuse(store, name, session, md, "Kept as the draft, not yet the spec: it points at code that isn't there:", pathErrs, fix);
         if (pathErrs.length) throw new Error(`Not written: the spec points at code that isn't there:\n- ${pathErrs.map((e) => e.message).join("\n- ")}\n${fix}`);
       }
       const prev = store.progress(name);

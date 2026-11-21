@@ -374,16 +374,21 @@ export function specLosses(before: string, after: string): string[] {
  */
 export const ROOT_FILE_REF = /^(?:Makefile|Dockerfile|LICENSE|README|CHANGELOG|CONTRIBUTING|Gemfile|Rakefile|Procfile|go\.mod|go\.sum|package\.json|tsconfig\.json|pom\.xml|build\.gradle(?:\.kts)?)$/i;
 
+/** What shortens a cited path: `…` or `...` in place of the folders between two named parts. */
+export const PATH_ELISION = /…|\.{3}/;
+
 /**
  * `path:line` references in a spec, outside fences. A path may be backticked or
  * bare; a line range (`:40-80`) names its first line, and a list (`:47-57,65`) names
  * each item's first line. A bare path never starts inside a name (after a letter, a
  * hyphen, a dot or a slash), so `build-start.ts` is never read as `start.ts`. New files
- * without a line are allowed: only a line claim must point at a real file and line.
+ * without a line are allowed: only a line claim must point at a real file and line. A path
+ * shortened with `…` or `...` (`apps/…/Upload.java:24`) is a citation like any other: the
+ * gate resolves it when it names one file and refuses it otherwise.
  */
 export const specPathRefs = (md: string): Array<{ path: string; line: number; text: string }> => {
   const refs = new Map<string, { path: string; line: number; text: string }>();
-  const re = /`([^`\s]+):(\d+(?:-\d+)?(?:,\s?\d+(?:-\d+)?)*)`|(?<![\w/.`-])([A-Za-z0-9_./-]+):(\d+(?:-\d+)?(?:,\d+(?:-\d+)?)*)/g;
+  const re = /`([^`\s]+):(\d+(?:-\d+)?(?:,\s?\d+(?:-\d+)?)*)`|(?<![\w/.…`-])([A-Za-z0-9_./…-]+):(\d+(?:-\d+)?(?:,\d+(?:-\d+)?)*)/g;
   let inFence = false;
   for (const raw of md.split("\n")) {
     if (/^(\s*)```/.test(raw)) {
@@ -396,7 +401,7 @@ export const specPathRefs = (md: string): Array<{ path: string; line: number; te
       const lines = (m[2] ?? m[4]).split(",").map((item) => Number(item.trim().split("-")[0]));
       if (!p) continue;
       const before = raw.slice(Math.max(0, (m.index ?? 0) - 12), m.index ?? 0);
-      if (before.includes("://") || p.startsWith("/") || p.startsWith("~") || p.includes("://") || p.includes("...")) continue;
+      if (before.includes("://") || p.startsWith("/") || p.startsWith("~") || p.includes("://")) continue;
       if (/[<>{}*$@=,;()[\]\s]/.test(p)) continue;
       if (/^\d{1,3}(?:\.\d{1,3}){3}$/.test(p) || /^v?\d+(?:\.\d+){1,3}$/i.test(p)) continue;
       if (!p.includes("/") && !/\.[A-Za-z0-9]{1,12}$/.test(p) && !ROOT_FILE_REF.test(p)) continue;

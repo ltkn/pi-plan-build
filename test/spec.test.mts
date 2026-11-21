@@ -786,6 +786,55 @@ test("spec citation: a hyphenated name is cited whole, and every line of a list 
   assert.doesNotMatch(past, /not in the project/);
 });
 
+test("spec citation: a shortened path is resolved when it names one file, and a name that fits several files is refused", async () => {
+  const { specPathRefs } = await import("../extensions/pb/spec.ts");
+  const refs = (text: string) => specPathRefs(text).map((r) => `${r.path}:${r.line}`);
+  // Both spellings of the shortening are citations, backticked or bare, so neither escapes the line check.
+  assert.deepEqual(refs("`apps/…/api/Upload.java:24`"), ["apps/…/api/Upload.java:24"]);
+  assert.deepEqual(refs("`apps/.../api/Upload.java:24`"), ["apps/.../api/Upload.java:24"]);
+  assert.deepEqual(refs("see apps/…/api/Upload.java:24 for the cap"), ["apps/…/api/Upload.java:24"]);
+  assert.deepEqual(refs("see apps/.../api/Upload.java:24 for the cap"), ["apps/.../api/Upload.java:24"]);
+
+  const t = setup();
+  process.chdir(t.repo);
+  const lines = (n: number) => Array.from({ length: n }, (_, i) => `// line ${i + 1}`).join("\n") + "\n";
+  for (const [file, n] of [["apps/tax/src/api/Upload.java", 30], ["apps/tax/src/a/Config.java", 5], ["apps/tempo/src/a/Config.java", 5]] as const) {
+    fs.mkdirSync(path.join(t.repo, path.dirname(file)), { recursive: true });
+    fs.writeFileSync(path.join(t.repo, file), lines(n));
+  }
+  const write = (name: string, ref: string) => t.callTool("pb_write_spec", { name, content: citingSpec(`\`${ref}\` holds the cap.`) });
+
+  // One file fits: the citation is that file's, and its line is checked like a full path's.
+  assert.equal((await write("short-one", "apps/…/api/Upload.java:12")).error, undefined);
+  assert.equal((await write("short-dots", "apps/.../api/Upload.java:12")).error, undefined);
+  assert.match((await write("short-past", "apps/…/api/Upload.java:99")).error!, /has 30 lines/);
+  assert.equal((await write("full-tail", "tax/src/a/Config.java:3")).error, undefined);
+
+  // Several files fit: no claim about any one of them, and the refusal names what fits.
+  const several = (await write("short-several", "apps/…/Config.java:1")).error!;
+  assert.match(several, /matches 2 files in the project \(`apps\/tax\/src\/a\/Config\.java`, `apps\/tempo\/src\/a\/Config\.java`\): write the full path/);
+  const bare = (await write("bare-several", "Config.java:1")).error!;
+  assert.match(bare, /names 2 files in the project[\s\S]*write enough of the path to name one/);
+
+  // Nothing fits: the refusal says why, and a path inside a project folder is never sent to look in a sibling.
+  const none = (await write("short-none", "apps/…/Missing.java:1")).error!;
+  assert.match(none, /that shortened path matches no file in the project: write the full path/);
+  assert.doesNotMatch(none, /sibling repository/);
+  const missing = (await write("in-folder", "apps/tax/src/api/Missing.java:1")).error!;
+  assert.match(missing, /that path is not in the project/);
+  assert.doesNotMatch(missing, /sibling repository/);
+  assert.match((await write("bare-missing", "Nowhere.java:1")).error!, /a file in a sibling repository is cited from the project root/);
+  const sibling = (await write("short-sibling", "../ui/…/api.ts:1")).error!;
+  assert.match(sibling, /a shortened path into a sibling repository is not resolved: write it in full/);
+  assert.doesNotMatch(sibling, /has \d+ line/);
+  assert.match((await write("short-many", `${"a/…/".repeat(40)}Upload.java:1`)).error!, /shortened in more than two places is not resolved/);
+
+  // A draft edit that still points nowhere says the edit was kept, not lost.
+  const kept = (await t.callTool("pb_update_spec", { name: "short-several", section: "Findings", content: "- `apps/…/Missing.java:1` holds the cap." })).error!;
+  assert.match(kept, /Kept as the draft, not yet the spec: it points at code that isn't there[\s\S]*matches no file in the project/);
+  assert.doesNotMatch(kept, /Not written/);
+});
+
 test("spec citation: nothing above the project root resolves, for the write gate or for the map", async () => {
   const { resolveProjectPath, unresolvedPaths } = await import("../extensions/pb/map.ts");
 
@@ -1222,6 +1271,8 @@ test("pb_write_spec: a citation the code doesn't have is fixed in its section, a
   assert.match(both, /Goal[\s\S]*Open questions|Open questions[\s\S]*Goal/);
   const left = (await t.callTool("pb_update_spec", { name: "two-faults", section: "Open questions", mode: "remove" })).error!;
   assert.match(left, /missing the "## Goal" section[\s\S]*The draft is kept/);
+  assert.match(left, /Kept as the draft, not yet the spec: it still doesn't parse/, "the heading says the edit was kept");
+  assert.doesNotMatch(left, /Not written/);
   assert.doesNotMatch(left, /Open questions/);
   assert.ok(fs.existsSync(draftOf(t, "two-faults")));
   assert.equal((await t.callTool("pb_update_spec", { name: "two-faults", section: "Goal", content: "Cancel orders." })).error, undefined);

@@ -7,7 +7,7 @@
 import { execFileSync } from "node:child_process";
 import * as fs from "node:fs";
 import * as path from "node:path";
-import { isFence, safeBlock } from "./markdown.ts";
+import { escapeRegExp, isFence, safeBlock } from "./markdown.ts";
 import type { ReviewLedgerEntry } from "./store.ts";
 
 const START = "<!-- pb:map -->";
@@ -415,6 +415,33 @@ export function resolveProjectPath(cwd: string, p: string, files = projectFiles(
     return g.endsWith(tail) || g.includes(`${tail}/`) || new RegExp(`${esc}\\..+$`, "").test(g);
   });
   return match ? path.resolve(cwd, match) : undefined;
+}
+
+/**
+ * Every listed project file a path could name as the end of its own path, with or without an extension. A
+ * citation that is not a path from the root is checked against one of these, so more than one is a citation
+ * that names no single file. Empty when the path leaves the project.
+ */
+export function projectFileCandidates(cwd: string, p: string, files: string[]): string[] {
+  if (!insideProject(cwd, path.resolve(cwd, p))) return [];
+  const tail = `/${p.toLowerCase()}`;
+  const withExtension = new RegExp(`${escapeRegExp(tail)}\\.[^/]+$`);
+  return files.filter((f) => {
+    const g = `/${f.toLowerCase()}`;
+    return g.endsWith(tail) || withExtension.test(g);
+  });
+}
+
+/**
+ * The listed project files a shortened path names: its named parts in order, any folders standing where the
+ * shortening marker does (`apps/…/Upload.java` names `apps/tax/src/Upload.java`). A path into a sibling
+ * repository or above the root names nothing.
+ */
+export function elidedPathCandidates(cwd: string, p: string, marker: RegExp, files: string[]): string[] {
+  const parts = p.split(new RegExp(marker.source, "g"));
+  if (parts.some((part) => part.split("/").includes(".."))) return [];
+  const pattern = new RegExp(`^${parts.map(escapeRegExp).join(".*")}$`, "i");
+  return files.filter((f) => pattern.test(f) && insideProject(cwd, path.resolve(cwd, f)));
 }
 
 /**
