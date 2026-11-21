@@ -145,6 +145,12 @@ export const DEFAULT_CONFIG: Config = {
 /** Config with wrong types falls back to defaults field by field, so one typo can't break the build. */
 function sanitizeConfig(raw: Partial<Config>): Config {
   const num = (v: unknown, d: number) => (typeof v === "number" && Number.isFinite(v) && v >= 0 ? v : d);
+  /** An optional positive number: unset stays unset, invalid is dropped, a too-small one gets the floor. */
+  const positiveNum = (v: unknown, floor: number): number | undefined => {
+    if (v === undefined) return undefined;
+    const n = num(v, 0);
+    return n > 0 ? Math.max(floor, n) : undefined;
+  };
   const bool = (v: unknown, d: boolean) => (typeof v === "boolean" ? v : d);
   const oneOf = <T extends string>(v: unknown, allowed: readonly T[], d: T): T => (allowed.includes(v as T) ? (v as T) : d);
   const strOrNull = (v: unknown, d: string | null) => (v === null ? null : typeof v === "string" ? v : d);
@@ -176,7 +182,7 @@ function sanitizeConfig(raw: Partial<Config>): Config {
       thinking: typeof (reviewerRaw as { thinking?: unknown }).thinking === "string" ? (reviewerRaw as { thinking: string }).thinking : undefined,
       verify: bool((reviewerRaw as { verify?: unknown }).verify, true),
       security: security === "auto" || security === "always" || security === "off" ? security : "auto",
-      idleSec: typeof (reviewerRaw as { idleSec?: unknown }).idleSec === "number" ? (reviewerRaw as { idleSec: number }).idleSec : undefined,
+      idleSec: positiveNum((reviewerRaw as { idleSec?: unknown }).idleSec, 0.2),
     },
     specReviewer: {
       model: typeof (specReviewerRaw as { model?: unknown }).model === "string" ? (specReviewerRaw as { model: string }).model : undefined,
@@ -288,6 +294,8 @@ export interface VerifyResult {
   command: string | null;
   summary: string;
   at: string;
+  /** killed by the harness limit, not failed by the test: never a red/green proof */
+  timedOut?: boolean;
 }
 
 export type TaskStatus = "todo" | "doing" | "done" | "blocked";
@@ -539,8 +547,18 @@ export interface PlannerSettings {
 }
 
 /** One session's planning record. */
+/** A sibling repo's baseline when planning began, in the same shape a checkpoint row uses. */
+export interface PlanningRepoSnapshot {
+  name: string;
+  root: string;
+  commit: string;
+  tree: string;
+}
+
 export interface PlanningRecord {
   snapshot?: string;
+  /** sibling repositories beside the project, snapshotted with it and kept/restored with it */
+  repoSnapshots?: PlanningRepoSnapshot[];
   request?: string;
   planner?: PlannerSettings;
   /** what the human answered through pb_ask while planning: the spec transcribes it, so a reset can't lose it */
@@ -560,6 +578,19 @@ const MAX_PLANNING_ANSWERS = 40;
 const answersOf = (raw: unknown): PlanningAnswer[] | undefined => {
   if (!Array.isArray(raw)) return undefined;
   const out = raw.flatMap((a) => (a && typeof a === "object" && typeof (a as PlanningAnswer).question === "string" && typeof (a as PlanningAnswer).answer === "string" ? [{ question: (a as PlanningAnswer).question, answer: (a as PlanningAnswer).answer }] : []));
+  return out.length ? out : undefined;
+};
+
+/** Stored sibling snapshots are git ids and `../<repo>` names: validate shape before they reach a git call. */
+const planningReposOf = (raw: unknown): PlanningRepoSnapshot[] | undefined => {
+  if (!Array.isArray(raw)) return undefined;
+  const hex = /^[0-9a-f]{7,64}$/i;
+  const out = raw.flatMap((r) => {
+    const x = r as Partial<PlanningRepoSnapshot> | null;
+    return x && typeof x.name === "string" && /^\.\.\/[A-Za-z0-9_][A-Za-z0-9._-]*$/.test(x.name) && typeof x.root === "string" && !!x.root && typeof x.commit === "string" && hex.test(x.commit) && typeof x.tree === "string" && hex.test(x.tree)
+      ? [{ name: x.name, root: x.root, commit: x.commit, tree: x.tree }]
+      : [];
+  });
   return out.length ? out : undefined;
 };
 
@@ -960,7 +991,7 @@ export class Store {
     } catch {
       return undefined;
     }
-    const p = readJson<Progress>(file);
+    const p = readProgress(this.cwd, file);
     if (p && (p.phase as string) === "checking") p.phase = "paused"; // the gap check of earlier versions
     // The skeleton step is gone: a build caught mid-skeleton resumes at its first unfinished task.
     if (p && (p.tasks ?? []).some((t) => t.id === "skeleton")) {
@@ -1102,12 +1133,14 @@ export class Store {
     }
     for (const f of files) {
       if (!f.endsWith(".json")) continue;
-      const rec = readJson<{ session?: unknown; snapshot?: unknown; request?: unknown; planner?: unknown; answers?: unknown; specFormatGiven?: unknown }>(path.join(this.planningDir(), f));
+      const rec = readJson<{ session?: unknown; snapshot?: unknown; repoSnapshots?: unknown; request?: unknown; planner?: unknown; answers?: unknown; specFormatGiven?: unknown }>(path.join(this.planningDir(), f));
       if (typeof rec?.session !== "string" || !rec.session) continue;
       const planner = plannerSettingsOf(rec.planner);
       const answers = answersOf(rec.answers);
+      const repoSnapshots = planningReposOf(rec.repoSnapshots);
       out[rec.session] = {
         ...(answers ? { answers } : {}),
+        ...(repoSnapshots ? { repoSnapshots } : {}),
         ...(typeof rec.snapshot === "string" ? { snapshot: rec.snapshot } : {}),
         ...(typeof rec.request === "string" ? { request: rec.request } : {}),
         ...(planner ? { planner } : {}),
@@ -1122,14 +1155,14 @@ export class Store {
   planning(sessionFile: string): PlanningRecord | undefined {
     return this.planningMap()[sessionFile];
   }
-  setPlanning(sessionFile: string, on: boolean, snapshot?: string, request?: string): void {
+  setPlanning(sessionFile: string, on: boolean, snapshot?: string, request?: string, repoSnapshots?: PlanningRepoSnapshot[]): void {
     this.migratePlanning();
     const file = this.planningFile(sessionFile);
     if (!on) {
       fs.rmSync(file, { force: true });
       return;
     }
-    const prev = readJson<{ snapshot?: unknown; request?: unknown; planner?: unknown; answers?: unknown; specFormatGiven?: unknown }>(file) ?? {};
+    const prev = readJson<{ snapshot?: unknown; repoSnapshots?: unknown; request?: unknown; planner?: unknown; answers?: unknown; specFormatGiven?: unknown }>(file) ?? {};
     const rec: Record<string, unknown> = { session: sessionFile };
     if (prev.specFormatGiven === true) rec.specFormatGiven = true;
     const planner = plannerSettingsOf(prev.planner);
@@ -1138,9 +1171,20 @@ export class Store {
     if (answers) rec.answers = answers;
     const snap = snapshot ?? (typeof prev.snapshot === "string" ? prev.snapshot : undefined);
     if (snap !== undefined) rec.snapshot = snap;
+    const repos = repoSnapshots ?? planningReposOf(prev.repoSnapshots);
+    if (repos !== undefined) rec.repoSnapshots = repos;
     const req = request ?? (typeof prev.request === "string" ? prev.request : undefined);
     if (req !== undefined) rec.request = req;
     writeFileAtomic(file, `${JSON.stringify(rec, null, 2)}\n`);
+  }
+
+  /** Add a baseline for a sibling repo the spec declared while planning; existing baselines are never overwritten. */
+  addPlanningRepos(sessionFile: string, repos: PlanningRepoSnapshot[]): void {
+    const prev = this.planning(sessionFile);
+    if (!prev || !repos.length) return;
+    const have = new Set((prev.repoSnapshots ?? []).map((r) => r.name));
+    const added = repos.filter((r) => !have.has(r.name));
+    if (added.length) this.setPlanning(sessionFile, true, undefined, undefined, [...(prev.repoSnapshots ?? []), ...added]);
   }
 
   /** Keep an answer the human gave through pb_ask in this planning session; nothing when planning is off. */
@@ -1348,6 +1392,17 @@ export class Store {
       }
     } catch {
       // no review runs yet
+    }
+    // GC fix-session records: a lap still open for this spec in another session would stay fenced to a
+    // spec that no longer exists after the archive.
+    try {
+      for (const f of fs.readdirSync(path.join(this.root, "fixes"))) {
+        if (!f.endsWith(".json")) continue;
+        const full = path.join(this.root, "fixes", f);
+        if (readJson<{ spec?: unknown }>(full)?.spec === name) fs.rmSync(full, { force: true });
+      }
+    } catch {
+      // no fix sessions yet
     }
     // GC review-sessions.json entries for this spec; the file otherwise grows without bound.
     const file = path.join(this.root, "review-sessions.json");
@@ -1636,15 +1691,55 @@ export const gitRepo = (cwd: string) => git(cwd, ["rev-parse", "--is-inside-work
 /** Whether a revision resolves here: a recorded base that no longer does must be said, not diffed as nothing. */
 export const resolvesRevision = (cwd: string, rev: string) => git(cwd, ["rev-parse", "--verify", "-q", `${rev}^{commit}`]) !== undefined;
 
+/**
+ * A stored revision is usable only as a full hex commit id, and, when a cwd is given, only if it still resolves
+ * there. Progress.json is project data, so a value like `--output=/tmp/x` must never reach git as a revision.
+ */
+export const validStoredRevision = (value: unknown, cwd?: string): string | undefined =>
+  typeof value === "string" && /^[0-9a-f]{7,64}$/i.test(value) && (!cwd || resolvesRevision(cwd, value)) ? value : undefined;
+
+/**
+ * Sanitize every revision at the Progress read boundary, so no caller can hand git an option from a stored field.
+ * Sibling bases are checked for shape only: they resolve in their own repositories, not in this one, and the git
+ * calls put `--end-of-options` before them anyway.
+ */
+export const sanitizeProgress = (cwd: string, p: Progress | undefined): Progress | undefined => {
+  if (!p) return p;
+  const base = validStoredRevision(p.baseCommit, cwd);
+  if (base === undefined) delete p.baseCommit;
+  else p.baseCommit = base;
+  if (p.repoBases) {
+    const bases: Record<string, string> = {};
+    for (const [name, value] of Object.entries(p.repoBases)) {
+      const rev = validStoredRevision(value);
+      if (rev !== undefined) bases[name] = rev;
+    }
+    p.repoBases = bases;
+  }
+  return p;
+};
+
+/** Read a progress file through the one revision validator. */
+export const readProgress = (cwd: string, file: string): Progress | undefined => sanitizeProgress(cwd, readJson<Progress>(file));
+
+/**
+ * The hex-shaped base as written on disk, for diagnostics only (a missing/unresolvable base is worth naming).
+ * Never pass this to git: the value a git call may use is only the one `sanitizeProgress` kept.
+ */
+export const recordedBaseOf = (file: string): string | undefined => {
+  const value = readJson<{ baseCommit?: unknown }>(file)?.baseCommit;
+  return typeof value === "string" && /^[0-9a-f]{7,64}$/i.test(value) ? value : undefined;
+};
+
 /** Files changed since a commit (tracked + untracked), pb state excluded (all of .pi, including the archive). */
 export function changedSince(cwd: string, base?: string): string[] {
-  const tracked = git(cwd, ["diff", "--name-only", base ?? "HEAD", "--", ".", ":(exclude).pi"]) ?? "";
+  const tracked = git(cwd, ["diff", "--name-only", "--end-of-options", base ?? "HEAD", "--", ".", ":(exclude).pi"]) ?? "";
   const untracked = git(cwd, ["ls-files", "--others", "--exclude-standard", "--", ".", ":(exclude).pi"]) ?? "";
   return [...new Set(`${tracked}\n${untracked}`.split("\n").filter(Boolean))];
 }
 
 /** The change's diff against a commit (pb state excluded), capped: for spotting sensitive ground. */
-export const gitDiff = (cwd: string, base?: string) => (git(cwd, ["diff", "--no-color", "-U0", base ?? "HEAD", "--", ".", ":(exclude).pi"]) ?? "").slice(0, 2_000_000);
+export const gitDiff = (cwd: string, base?: string) => (git(cwd, ["diff", "--no-color", "-U0", "--end-of-options", base ?? "HEAD", "--", ".", ":(exclude).pi"]) ?? "").slice(0, 2_000_000);
 
 /** New, untracked files as added diff lines (capped without reading huge files), so a brand-new file counts too. */
 export function untrackedText(cwd: string, files: string[]): string {
@@ -1673,5 +1768,5 @@ export function untrackedText(cwd: string, files: string[]): string {
  */
 export const diffStat = (cwd: string, base?: string, to?: string) => {
   const target = to ?? worktreeTree(cwd);
-  return git(cwd, ["diff", "--stat", base ?? "HEAD", ...(target ? [target] : []), "--", ".", ":(exclude).pi"])?.trim() ?? "";
+  return git(cwd, ["diff", "--stat", "--end-of-options", base ?? "HEAD", ...(target ? [target] : []), "--", ".", ":(exclude).pi"])?.trim() ?? "";
 };

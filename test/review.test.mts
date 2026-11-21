@@ -172,14 +172,11 @@ test("review brief: what the build left unchecked reaches the reviewer as a clai
   assert.doesNotMatch(brief, /- T2: none/);
 });
 
-test("review: a long prose report with no parseable findings is flagged, not silently passed", async () => {
+test("review: a pass that never reports is unparsed at any prose length; an explicit empty report is not", async () => {
   const { unparsedReport } = await import("../extensions/pb/review.ts");
-  assert.equal(unparsedReport([{ priority: "P1", file: "f", title: "t" }], "whatever"), false); // tool findings: trusted
-  assert.equal(unparsedReport(undefined, "1. [P2] src/order.ts:30 — name the constant"), false); // tagged prose parses
-  assert.equal(unparsedReport(undefined, "Done."), false); // short prose: nothing to lose
-  const lost = `P1 — the updated_at bump on in-place edits is silently lost in production. GexStalenessScheduler.updateStoredSet calls row.setUpdatedAt(now) on detached entities, so the bump never persists.\n\nP2 — a DB failure between the landed post and saveAll orphans a stale standing set with no coordinate rows.\n\n${"Fix: persist the bump through the repository. ".repeat(20)}`;
-  assert.equal(unparsedReport(undefined, lost), true); // substantial but tagless: warn, don't pass clean
-  assert.equal(unparsedReport([], lost), false); // an explicit empty report is a report, not silence
+  assert.equal(unparsedReport([{ priority: "P1", file: "f", title: "t" }]), false); // tool findings: trusted
+  assert.equal(unparsedReport([]), false); // an explicit empty report is a report, not silence
+  assert.equal(unparsedReport(undefined), true); // no report call at all, whatever the prose said
 });
 
 test("review: acceptance coverage treats silence as unverified, never met", async () => {
@@ -554,6 +551,22 @@ test("review: the next step comes as commands to type — the fix with its ids, 
   assert.match(post, /- `\/pb:fix order-cancellation 1 2 keep the public API unchanged` — the same, with your direction/);
   assert.match(post, /`\/pb:review --full` reviews everything again/);
   assert.doesNotMatch(post, /\{\w+\}/); // no placeholder left unfilled
+});
+
+test("fix red proof: a reproducing command killed by pb's timeout earns no proof", async () => {
+  const t = setup({ verify: "true", verifyTimeoutSec: 1 });
+  process.chdir(t.repo);
+  await t.callTool("pb_write_spec", { name: "order-cancellation", content: SPEC() });
+  pausedWithFindings(t, "order-cancellation", [{ priority: "P2", file: "src/order.ts", line: 12, title: "the guard is missing" }]);
+  let said = "";
+  t.agent.script = async (text, tool) => {
+    if (!text.startsWith("[pb:fix")) return;
+    said = String((await tool("pb_fix_red", { finding: 1, command: "sleep 10" })).content?.[0]?.text ?? "");
+    await tool("pb_fix_done", { fixed: [], skipped: [], open: [1], tests: "the reproducing command timed out" });
+  };
+  await t.run("fix");
+  assert.match(said, /hit pb's timeout, so it proves nothing for finding 1[\s\S]*killed for hanging is not a failing test/);
+  assert.equal(t.events("order-cancellation").some((e: any) => e.type === "red" && e.ok === true), false);
 });
 
 test("fix: a fixed finding needs a test seen failing first, or a stated reason no test can show it", async () => {
@@ -1181,6 +1194,7 @@ test("review: the review session is read-only; a pass you leave can be continued
   }
   const interrupted = t.selectTitles.findIndex((x) => /A review was interrupted/.test(x));
   assert.ok(interrupted >= 0, t.selectTitles.join("\n"));
+  assert.notEqual(t.dialogTimeouts[interrupted], undefined, "the interrupted-review choice is bounded, not an unattended stall");
   assert.match(t.selectTitles.at(-1)!, /^The review of order-cancellation passed\. Commit it now\?/); // then, once it passed, the next step
   assert.ok(t.selectTitles.length - 1 > interrupted);
   assert.ok(t.instructions.some((i) => i.startsWith("[pb] You were interrupted. Carry on where you were")));
@@ -1306,7 +1320,7 @@ test("review: an incomplete review does not offer /pb:fix ids it never recorded"
   const post = t.posts.at(-1)!;
   assert.match(post, /incomplete/);
   assert.doesNotMatch(post, /`\/pb:fix` \d/); // the displayed numbers resolve against the OLD (or no) recorded list
-  assert.match(post, /this result is incomplete, so `\/pb:fix` does not see these findings yet/);
+  assert.match(post, /this result is incomplete, and nothing above is recorded for `\/pb:fix` yet/);
   assert.ok(!t.progress("order-cancellation").review);
   await t.run("fix", "1"); // the human tries the number anyway: there is genuinely nothing to fix
   assert.match(t.notes.at(-1)!, /no open review findings/);
@@ -1627,8 +1641,8 @@ test("review: findings carry priorities; P0/P1 are double-checked; only line-lea
   t.reviewer.silent = true; // no tool call: the prose's line-leading tags are the findings
   t.reviewer.prose = "No [P0] or [P1] issues found.\n\n1. [P2] src/order.ts:30 — name the constant.";
   await t.run("review", "--full");
-  // "No [P0] or [P1] issues" isn't a finding; with no acceptance tool report, silence is unverified, not pass.
-  assert.match(t.posts.at(-1)!, /UNVERIFIED · P0 0 · P1 0 · P2 1 · P3 0/);
+  // No pb_report_findings call at all: never a clean PASS — prose findings leave it incomplete.
+  assert.match(t.posts.at(-1)!, /INCOMPLETE · P0 0 · P1 0 · P2 1 · P3 0/);
 });
 
 test("review: the second look reads the same frozen diff, with no shell to re-derive it", async () => {
@@ -1989,6 +2003,20 @@ test("review: an outside P2 is advisory, but a mislabeled P0/P1 still blocks", a
   // The class is the reviewer's claim, never a way to wave a blocker through.
   assert.equal(verdictOf([{ priority: "P1", title: "pre-existing", outside: true }]), "changes_needed");
   assert.equal(verdictOf([{ priority: "P0", title: "pre-existing", outside: true }]), "changes_needed");
+});
+
+test("review: a silent reviewer with short prose gets no verdict, not a clean PASS", async () => {
+  const t = setup({ verify: "true", reviewer: { security: "off" } });
+  await written(t);
+  t.agent.script = diligent;
+  await t.run("build");
+  t.reviewer.silent = true; // no pb_report_findings at all
+  t.reviewer.prose = "looks good";
+  await t.run("review");
+  const post = t.posts.at(-1)!;
+  assert.match(post, /NO VERDICT[\s\S]*never called `pb_report_findings`/);
+  assert.doesNotMatch(post, /\*\*✅ Review/);
+  assert.equal(t.progress("order-cancellation").phase, "built");
 });
 
 test("review: a prose-only pass gives no verdict and leaves the phase short of reviewed", async () => {
@@ -3033,6 +3061,49 @@ test("commit: a reviewed spec, once committed, offers the archive as one Enter; 
   assert.match(t.posts.at(-1)!, /^\*\*✅ Committed\*\*/);
   assert.match(t.selectTitles.at(-1)!, /^order-cancellation is reviewed and committed\. Archive it now\?/);
   assert.equal(t.stat.editorText, "/pb:archive order-cancellation");
+});
+
+test("commit: removing the file-list marker cancels instead of committing every offered file", async () => {
+  const t = setup();
+  await written(t);
+  fs.writeFileSync(path.join(t.repo, "T1.txt"), "x");
+  t.editors.push((prefill) => prefill.slice(0, prefill.indexOf("# Files to commit")));
+  await t.run("commit", "order-cancellation");
+  assert.match(t.notes.at(-1)!, /file-list marker was removed/);
+  assert.equal(t.events("order-cancellation").some((e: any) => e.type === "commit"), false);
+  assert.match(execSync("git status --porcelain", { cwd: t.repo, encoding: "utf8" }), /T1\.txt/);
+});
+
+test("commit: a repo that refuses its commit is named, and the repos that did commit are recorded", async () => {
+  const t = setup();
+  process.chdir(t.repo);
+  const sibling = fs.mkdtempSync(path.join(path.dirname(fs.realpathSync(t.repo)), "pb-sib-"));
+  const sibName = path.basename(sibling);
+  try {
+    execSync("git init -q && git config user.email t@t && git config user.name t && echo base > README && git add . && git commit -qm base", { cwd: sibling, shell: "/bin/sh" });
+    const hook = path.join(sibling, ".git/hooks/pre-commit");
+    fs.writeFileSync(hook, "#!/bin/sh\nexit 1\n");
+    fs.chmodSync(hook, 0o755);
+    const name = "order-cancellation";
+    await t.callTool("pb_write_spec", { name, content: SPEC().replace("Depends on: none", `Depends on: none\nAlso changes: ../${sibName}`) });
+    const { Store } = await import("../extensions/pb/store.ts");
+    const store = new Store(t.repo);
+    store.saveProgress({ ...store.progress(name)!, phase: "reviewed", review: { verdict: "pass", findings: [] } as any });
+    fs.appendFileSync(path.join(store.specDir(name), "events.jsonl"), `${JSON.stringify({ at: "2026-01-01T00:00:00Z", type: "review", verdict: "pass" })}\n`);
+    fs.writeFileSync(path.join(t.repo, "T1.txt"), "x");
+    fs.writeFileSync(path.join(sibling, "front.txt"), "x");
+    t.editors.push((prefill) => prefill);
+
+    await t.run("commit", name);
+    const committed = t.events(name).filter((e: any) => e.type === "commit").at(-1);
+    assert.ok(committed, "the project's commit is recorded even though the sibling failed");
+    assert.deepEqual(committed.failed, [`../${sibName}`]);
+    assert.match(t.posts.at(-1)!, /\*\*⚠ Partly committed\*\*[\s\S]*still uncommitted/);
+    assert.match(t.posts.at(-1)!, new RegExp(sibName.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")));
+    assert.match(t.posts.at(-1)!, /\/pb:archive/, "whereNext follows the recorded commit, not the failed one");
+  } finally {
+    fs.rmSync(sibling, { recursive: true, force: true });
+  }
 });
 
 test("fix: with nobody there, the follow-up review starts itself after reviewAfterBuildSec", async () => {

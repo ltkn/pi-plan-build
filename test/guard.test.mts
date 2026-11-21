@@ -1,8 +1,10 @@
 /** The shell rules (command-guard.ts) and the guard loaded into pb_explore / pb_try (fresh-guard.ts). Unit-level. */
 import assert from "node:assert/strict";
+import * as fs from "node:fs";
 import { test } from "node:test";
 import { commandCap, explorerRefusal, isLongCommand, remoteWriteRefusal, scrubPrefix } from "../extensions/pb/command-guard.ts";
 import freshGuard, { GUARD_ENV, type GuardSettings } from "../extensions/pb/fresh-guard.ts";
+import { runFresh } from "../extensions/pb/runner.ts";
 
 test("limits: the project's own long commands get the long limit, nothing outlasts its run, a shorter ask is kept, 0 is none", () => {
   const longs = ["npm test", "./mvnw -B -q test"];
@@ -33,6 +35,15 @@ test("explorer: only read-only inspection runs — databases, the network, scrip
     "echo $(whoami)",
     "find . -delete",
     "find . -exec rm {} ;",
+    "git diff --output=/tmp/x",
+    "git log --output /tmp/x",
+    "sort -o /tmp/x file.txt",
+    "sort -o/tmp/x file.txt",
+    "find . -fprint /tmp/x",
+    "find . -fprint0 /tmp/x",
+    "find . -fprintf /tmp/x %p",
+    "find . -fls /tmp/x",
+    "find . -execdir touch x",
     "git push",
     "git checkout main",
     "sed -i s/a/b/ f",
@@ -137,4 +148,38 @@ test("guard: without its settings it fails closed — no shell at all", () => {
   const guard = loadGuard(undefined);
   assert.deepEqual(guard.tool_call({ toolName: "bash", toolCallId: "1", input: { command: "ls" } }), { block: true, reason: "pb's guard has no settings, so this run has no shell." });
   assert.equal(guard.tool_call({ toolName: "read", toolCallId: "2", input: { path: "a" } }), undefined, "the read tools are not the guard's");
+});
+
+test("guard: every fresh run with a shell loads fresh-guard, and runFresh refuses one that does not", async () => {
+  const dir = new URL("../extensions/pb/", import.meta.url);
+  const shellRuns: string[] = [];
+  for (const file of fs.readdirSync(dir).filter((f) => f.endsWith(".ts"))) {
+    const src = fs.readFileSync(new URL(file, dir), "utf8");
+    let at = src.indexOf("runFresh({");
+    while (at >= 0) {
+      const open = src.indexOf("{", at);
+      let depth = 0;
+      let end = open;
+      for (; end < src.length; end++) {
+        if (src[end] === "{") depth++;
+        else if (src[end] === "}" && --depth === 0) {
+          end++;
+          break;
+        }
+      }
+      const block = src.slice(open, end);
+      const tools = block.match(/tools:\s*\[([^\]]*)\]/)?.[1] ?? "";
+      if (/"(?:bash|powershell)"/.test(tools)) {
+        shellRuns.push(`${file}:${src.slice(0, at).split("\n").length}`);
+        assert.match(block, /\.\.\.(?:guarded\(|guard\b)/, `${file}: a shell-bearing runFresh must spread guarded(...)`);
+      }
+      at = src.indexOf("runFresh({", end);
+    }
+  }
+  assert.ok(shellRuns.length >= 3, `explorer, probe and cartographer all have shells; found ${shellRuns.join(", ")}`);
+
+  await assert.rejects(
+    runFresh({ cwd: process.cwd(), role: "test", systemPrompt: "", brief: "", prompt: "", tools: ["bash"] }),
+    /must load fresh-guard\.ts/,
+  );
 });

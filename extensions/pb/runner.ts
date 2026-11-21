@@ -8,6 +8,7 @@ import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import { VERSION } from "@earendil-works/pi-coding-agent";
+import { GUARD_ENV, GUARD_EXTENSION } from "./fresh-guard.ts";
 
 /** MCP is a built-in extension that `--no-extensions` does not stop; Pi 1.0.4 added `--no-mcp` to turn it off. */
 const NO_MCP_FROM = "1.0.4";
@@ -463,6 +464,13 @@ export function usageOf(r: RunResult) {
  * while queued stops before any process starts.
  */
 export async function runFresh(o: RunOptions): Promise<RunResult> {
+  // A shell in a fresh process has no pb hook: it is safe only through fresh-guard.ts. Refuse the launch rather
+  // than trusting each caller to remember the guard — this is the one place every role passes through.
+  if (o.tools.some((t) => t === "bash" || t === "powershell")) {
+    const settings = o.env?.[GUARD_ENV];
+    if (!o.extensions?.includes(GUARD_EXTENSION) || typeof settings !== "string" || !settings.trim())
+      throw new Error(`A fresh run with a shell must load fresh-guard.ts and pass its settings in ${GUARD_ENV} (spread guarded(role, cwd, store) into the options).`);
+  }
   const release = await acquireRunSlot(o.signal, o.maxConcurrent);
   if (release === null) {
     return {

@@ -16,7 +16,7 @@ import { runFresh } from "./runner.ts";
 import { acceptanceCriteria, specHash } from "./spec.ts";
 import { duration } from "./format.ts";
 import { KEBAB_NAME } from "./names.ts";
-import { type AcceptanceCheck, type Finding, type ReviewRun, COHERE_TASK_ID, Store, isSpecFinding, cap, changedSince, diffStat, gitDiff, gitRepo, ledgerFindings, mapCounts, mapTagOf, now, readEvents, resolvesRevision, untrackedText } from "./store.ts";
+import { type AcceptanceCheck, type Finding, type ReviewRun, COHERE_TASK_ID, Store, isSpecFinding, cap, changedSince, diffStat, gitDiff, gitRepo, ledgerFindings, mapCounts, mapTagOf, now, readEvents, recordedBaseOf, untrackedText } from "./store.ts";
 import { carriedFindings } from "./spec-review.ts";
 import { runVerify } from "./verify.ts";
 import { inRepo, resolveRepos } from "./repos.ts";
@@ -157,7 +157,7 @@ export function registerReviewFlow(pi: ExtensionAPI) {
       const state = store.reviewSession(session);
       if (state?.done) store.saveReviewSession(session, { ...state, done: undefined });
       const findings = state?.findings ?? fromProse(text);
-      return { findings, acceptance: state?.acceptance ?? [], prose: text, unparsed: unparsedReport(state?.findings, text), left: false, session, ms: Date.now() - started };
+      return { findings, acceptance: state?.acceptance ?? [], prose: text, unparsed: unparsedReport(state?.findings), left: false, session, ms: Date.now() - started };
     } catch {
       // You switched to another session: this one can't be driven any more.
       const state = store.reviewSession(session);
@@ -225,7 +225,7 @@ export function registerReviewFlow(pi: ExtensionAPI) {
         cacheWrite: res.tokens.cacheWrite,
         cost: res.cost,
       });
-    return { role: "abuse", findings, acceptance: [], prose: res.text, session: res.sessionFile ?? "", left: false, unparsed: unparsedReport(reported, res.text), ms: res.ms, ...(res.error ? { error: res.error } : {}) };
+    return { role: "abuse", findings, acceptance: [], prose: res.text, session: res.sessionFile ?? "", left: false, unparsed: unparsedReport(reported), ms: res.ms, ...(res.error ? { error: res.error } : {}) };
   };
 
   /** A finished pass joins the run, and its time adds to the review's total. */
@@ -325,8 +325,8 @@ export function registerReviewFlow(pi: ExtensionAPI) {
     const finished = (role: "review" | "abuse") => run.passes.some((x) => x.role === role && !x.left && !x.error);
     const unparsed = run.passes.filter((x) => x.unparsed && !x.left).map((x) => (x.role === "review" ? (run.name ? "spec" : "intent") : "adversarial"));
     const failed = run.passes.filter((x) => x.error).map((x) => x.error!.split("\n")[0]);
-    // A pass that answered in prose only lost whatever it reported: with nothing parseable
-    // there is no verdict to give — a clean one would wave through the very review this is for.
+    // A pass that never called pb_report_findings is never trusted: with nothing to judge there is no verdict,
+    // and with findings in prose the result is at best incomplete. An explicit empty report is a report.
     const lost = unparsed.length > 0 && !findings.length;
     const coverage = acceptanceCoverage(
       run.acceptance,
@@ -341,7 +341,7 @@ export function registerReviewFlow(pi: ExtensionAPI) {
     const failedChecks = run.failedChecks ?? [];
     // Nor is a pass a pass when a reviewer's pass never finished: what it would have found is missing, and the run
     // is neither recorded nor marks the spec reviewed. Findings that already block still say so.
-    const incomplete = judged === "pass" && !complete && !o.partial;
+    const incomplete = unparsed.length > 0 || (judged === "pass" && !complete && !o.partial);
     const verdict = judged === "pass" && (failedChecks.length || incomplete) ? "unverified" : judged;
     const tally = findings.length || o.dismissed.length ? counts.map((c, n) => `P${n} ${c}`).join(" · ") : "";
     const sessions = run.passes
@@ -451,8 +451,8 @@ export function registerReviewFlow(pi: ExtensionAPI) {
         ? [
             "",
             lost
-              ? `⚠ The ${unparsed.join(" and ")} pass${unparsed.length === 1 ? "" : "es"} reported in prose only — nothing parseable, so there is no verdict. Read the session${unparsed.length === 1 ? "" : "s"} and judge the change yourself, or run /${cmd("review")} again.`
-              : `⚠ The ${unparsed.join(" and ")} pass${unparsed.length === 1 ? "" : "es"} reported in prose only — nothing parseable, so findings may be missing above. Read the session${unparsed.length === 1 ? "" : "s"} before trusting this verdict.`,
+              ? `⚠ The ${unparsed.join(" and ")} pass${unparsed.length === 1 ? "" : "es"} never called \`pb_report_findings\` — there is no verdict. Read the session${unparsed.length === 1 ? "" : "s"} and judge the change yourself, or run /${cmd("review")} again.`
+              : `⚠ The ${unparsed.join(" and ")} pass${unparsed.length === 1 ? "" : "es"} never called \`pb_report_findings\` — findings may be missing above. Read the session${unparsed.length === 1 ? "" : "s"} before trusting this verdict.`,
           ]
         : []),
       ...(failedChecks.length ? ["", `⚠ **pb's check failed before the review**: ${failedChecks.map((c) => `\`${c}\``).join(", ")} — a review never passes over a red check.`] : []),
@@ -658,7 +658,9 @@ export function registerReviewFlow(pi: ExtensionAPI) {
         const CONTINUE = `Continue the interrupted review of ${saved.label} (the spec pass didn't finish)`;
         const SHOW = "Show what it had reported";
         const NEW = "Start a new review";
-        const choice = ctx.hasUI ? await ctx.ui.select("A review was interrupted", [CONTINUE, SHOW, NEW]) : CONTINUE;
+        // This dialog also sits on the unattended path (an auto-dispatched review after a build): `choose`
+        // gives it askTimeoutSec and a fallback, so a session nobody is watching cannot stall here forever.
+        const choice = await choose(ctx, store, "A review was interrupted. With no answer, pb continues it.", [CONTINUE, SHOW, NEW], CONTINUE);
         if (!choice) return;
         if (choice === SHOW) {
           if (!fs.existsSync(store.reviewFile(saved.name))) {
@@ -753,8 +755,10 @@ export function registerReviewFlow(pi: ExtensionAPI) {
       }
       // A recorded base that no longer resolves (rewritten history, a shallow clone) would make
       // the diff come back empty and the review pass blind: fall back to HEAD and say so.
-      const recordedBase = p?.baseCommit && /^[0-9a-f]{7,64}$/i.test(p.baseCommit) ? p.baseCommit : undefined;
-      const base = recordedBase && resolvesRevision(ctx.cwd, recordedBase) ? recordedBase : undefined;
+      // `p.baseCommit` is validated at the Progress read boundary; only the raw, hex-shaped value on disk
+      // (diagnostics only, never used as a revision) can say that a recorded base no longer resolves.
+      const recordedBase = name ? recordedBaseOf(path.join(store.specDir(name), "progress.json")) : undefined;
+      const base = p?.baseCommit;
       const baseWarning = !name
         ? undefined
         : recordedBase && !base

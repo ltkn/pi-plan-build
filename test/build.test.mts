@@ -190,6 +190,26 @@ test("the build: the first task that fixes a shape records it in the spec's Desi
   assert.match(t.instructions.filter((i) => i.startsWith("[pb:review]")).at(-1)!, /## Design provenance\n\nDesign provenance: recorded once, first (during the build|before any task proof)\./); // one build write (ties read as during)
 });
 
+test("red proof: a command killed by pb's timeout is not a failing test", async () => {
+  const t = setup({ verify: "true", verifyTimeoutSec: 1 });
+  const tasks = "### T1: first file\nCreate T1.txt.\n- Acceptance: T1.txt exists\n- Test: `sleep 10`\n\n### T2: second file\nCreate T2.txt.\n- Acceptance: T2.txt exists\n- Test: `true`";
+  await written(t, SPEC({ tasks }));
+  const said: string[] = [];
+  t.agent.script = async (text, tool) => {
+    const task = taskOf(text) ?? (text.includes("Continue task T1") ? "T1" : undefined);
+    if (task === "T1" && !said.length) {
+      said.push((await tool("pb_tests_red", { task })).content![0].text);
+      return void (await tool("pb_task_done", { task, status: "blocked", changed: "none", caveat: "none", rejected: "none", open: "the red command timed out" }));
+    }
+    return diligent(text, tool);
+  };
+  await t.run("build");
+  assert.match(said[0], /hit pb's timeout, so it proves nothing[\s\S]*killed for hanging is not a failing test/);
+  const p = t.progress("order-cancellation");
+  assert.equal(p.tasks.find((x: any) => x.id === "T1").redCommand, undefined, "a timeout earns no red proof");
+  assert.equal(t.events("order-cancellation").some((e) => e.type === "red" && e.ok === true), false, "no red event is recorded either");
+});
+
 test("red then green: a task's new tests are seen failing first; refactors and no-new-tests specs are exempt", async () => {
   const t = setup({ verify: "true" });
   await written(t, SPEC({ tasks: TASKS_WITH_A_REFACTOR }));
@@ -1937,7 +1957,7 @@ test("/pb:build resume reviews planning leftovers and clears the widget", async 
   fs.writeFileSync(path.join(t.repo, "stray.txt"), "written by a shell command");
   t.selects.push("Keep them");
   await t.run("build");
-  assert.ok(t.selectTitles.some((x) => /These project files changed while planning/.test(x)));
+  assert.ok(t.selectTitles.some((x) => /These files changed while planning, in the project or a sibling repository/.test(x)));
   assert.equal(t.widgets.get("pb-plan"), undefined);
   assert.equal(fs.readFileSync(path.join(t.repo, "stray.txt"), "utf8"), "written by a shell command");
   assert.ok(t.instructions.some((x) => /Task T2/.test(x)));

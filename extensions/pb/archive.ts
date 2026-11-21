@@ -119,6 +119,10 @@ export function registerArchive(pi: ExtensionAPI) {
       store.dropSessions(name);
       fs.rmSync(path.join(dest, "sessions"), { recursive: true, force: true }); // dropSessions no longer sees it: it moved with the spec
       if (!store.specNames().length) dropCheckpoints(ctx.cwd); // no live spec left to undo: let git reclaim the snapshots
+      // The archive record is written before the map step: a map failure must not lose why the spec left,
+      // what it owed or what the tree still held. The map writes its own event when it succeeds.
+      let uncommitted = leftoverFiles(ctx.cwd, parseSpec(markdown).spec?.repos ?? []);
+      fs.appendFileSync(path.join(dest, "events.jsonl"), `${JSON.stringify({ at: now(), type: "archive", force, owed, base: base ?? "HEAD", uncommitted })}\n`);
       // The feature is done: what it established about the project goes into the map every session reads.
       let mapChanges: string[] | undefined;
       // What it established about the project: its Findings, and the design the build settled on.
@@ -139,15 +143,26 @@ export function registerArchive(pi: ExtensionAPI) {
       } else if (!store.config().mapOnArchive && mapNews) {
         ctx.ui.notify(`The project map was not updated from ${name}: /${cmd("map")} does that when you choose, or set "mapOnArchive": true to have every archive do it.`, "info");
       } else if (willMap) {
-        // The feature's change only: /pb:map is the whole-map audit, run when you choose.
-        mapChanges = await updateMap(ctx, store, { spec: { name, findings }, changed, reviewFindings, scope: "change", base });
+        // The feature's change only: /pb:map is the whole-map audit, run when you choose. A failed map run
+        // leaves the archive record intact and is named here rather than throwing away the whole command.
+        try {
+          mapChanges = await updateMap(ctx, store, { spec: { name, findings }, changed, reviewFindings, scope: "change", base });
+        } catch (e) {
+          ctx.ui.notify(`Archived ${name}, but the project map update failed: ${(e as Error).message}. Run /${cmd("map")} to make that update deliberately.`, "warning");
+        }
       }
       // What the map gained is kept with the archived spec: a later /pb:commit of the map names it.
-      if (mapChanges) fs.appendFileSync(path.join(dest, "events.jsonl"), `${JSON.stringify({ at: now(), type: "map", changes: mapChanges })}\n`);
-      // Why the spec left, and what the tree still holds: its undo points go with the spec, so this line and
-      // git are what a later change of mind has to work from. Measured after the map step, whose own file counts.
-      const uncommitted = leftoverFiles(ctx.cwd, parseSpec(markdown).spec?.repos ?? []);
-      fs.appendFileSync(path.join(dest, "events.jsonl"), `${JSON.stringify({ at: now(), type: "archive", force, owed, base: base ?? "HEAD", uncommitted })}\n`);
+      const eventsFile = path.join(dest, "events.jsonl");
+      if (mapChanges) {
+        fs.appendFileSync(eventsFile, `${JSON.stringify({ at: now(), type: "map", changes: mapChanges })}\n`);
+        // The map wrote files after the archive record: refresh that record's leftover list in place, so it
+        // still says what the tree holds while staying ahead of the map event that explains those files.
+        uncommitted = leftoverFiles(ctx.cwd, parseSpec(markdown).spec?.repos ?? []);
+        const lines = fs.readFileSync(eventsFile, "utf8").trimEnd().split("\n");
+        const at = lines.map((l) => JSON.parse(l).type).lastIndexOf("archive");
+        if (at >= 0) lines[at] = JSON.stringify({ ...JSON.parse(lines[at]!), uncommitted });
+        fs.writeFileSync(eventsFile, `${lines.join("\n")}\n`);
+      }
       // Archiving ends a feature: what's left is the decision about those files, and the next feature.
       post([nextLine(leftoverAdvice(name, uncommitted, progress?.phase)), "", tip("archive.done")].join("\n"));
     },

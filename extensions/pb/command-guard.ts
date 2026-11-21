@@ -56,6 +56,12 @@ export const timeoutNote = (key: string, where: string) =>
 
 const READ_ONLY = new Set(["ls", "find", "cat", "head", "tail", "wc", "rg", "grep", "tree", "file", "stat", "pwd", "sort", "uniq", "cut", "basename", "dirname", "realpath", "du"]);
 const GIT_READ_ONLY = new Set(["status", "log", "diff", "show", "blame", "ls-files", "ls-tree", "rev-parse", "grep", "describe", "shortlog", "cat-file"]);
+/** Write-capable options on otherwise read-only commands: an allowlist of names is not an allowlist of behaviour. */
+const WRITE_OPTIONS: Record<string, RegExp> = {
+  git: /^--output(?:[=]|$)/,
+  sort: /^-o|^--output(?:[=]|$)/,
+  find: /^-(?:delete|exec(?:dir)?|ok(?:dir)?|fprint\w*|fprintf|fls)\b/,
+};
 
 /**
  * Why the explorer may not run this command, or undefined when it may: every piped segment starts with a
@@ -70,10 +76,12 @@ export function explorerRefusal(command: string): string | undefined {
     if (!head) return "an empty command";
     if (head === "git") {
       if (!sub || !GIT_READ_ONLY.has(sub)) return `\`git ${sub ?? ""}\` is not read-only inspection`;
+      if (words.slice(2).some((w) => WRITE_OPTIONS.git!.test(w))) return "`git` with a write-capable option is not inspection";
       continue;
     }
     if (!READ_ONLY.has(head)) return `\`${head}\` is not on the explorer's read-only list (${[...READ_ONLY].join(", ")}, git ${[...GIT_READ_ONLY].join("/")})`;
-    if (head === "find" && words.some((w) => /^-(delete|exec|execdir|ok|okdir|fprint|fprintf|fls)$/.test(w))) return "`find` that deletes, writes or runs commands is not inspection";
+    const writes = WRITE_OPTIONS[head];
+    if (writes && words.slice(1).some((w) => writes.test(w))) return `\`${head}\` with a write-capable option is not inspection`;
   }
   return undefined;
 }
@@ -155,6 +163,8 @@ const matches = (name: string, pattern: string) =>
  * The shell prefix that runs a probe's command without the credentials above: Pi's own process keeps its model
  * provider keys (a Bedrock or Vertex setup needs AWS_* or Google credentials to reach the model), only the
  * model's shell loses them. `also` adds names to drop (the guard's own settings variable).
+ * POSIX syntax is deliberate: fresh runs pass `--tools read,grep,find,ls,bash`, and Pi's `bash` tool spawns
+ * Git Bash/sh even on Windows; the opt-in `powershell` tool is unreachable there, so no shell-aware scrub is needed.
  */
 export function scrubPrefix(env: Record<string, string | undefined>, also: string[] = []): string {
   const patterns = [...DEFAULT_DROPPED_ENV, ...also];

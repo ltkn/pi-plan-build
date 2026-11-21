@@ -161,13 +161,11 @@ export function fromProse(text: string): Finding[] {
 }
 
 /**
- * A pass whose report can't be trusted structurally: no tool report, nothing parseable
- * in the prose, yet the prose is substantial (a real report in the wrong shape, not a
- * one-line "done"). An explicit empty report is a report: only `undefined` means the pass
- * never called the tool, since the prompt requires an empty list when there are no findings.
+ * A pass that never called pb_report_findings has no trustworthy verdict, however long or tidy its prose:
+ * silence is not a clean report. An explicit empty list is still a report — `[]` is defined, `undefined` is not.
  */
-export function unparsedReport(toolFindings: Finding[] | undefined, text: string): boolean {
-  return toolFindings === undefined && !fromProse(text).length && text.trim().length > 500;
+export function unparsedReport(toolFindings: Finding[] | undefined): boolean {
+  return toolFindings === undefined;
 }
 
 /**

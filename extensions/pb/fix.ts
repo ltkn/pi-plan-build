@@ -105,6 +105,13 @@ export function registerFix(pi: ExtensionAPI) {
       if (!command) throw new Error("Give the command that runs the reproducing test.");
       const cfg = store.config();
       const r = await withChecking(() => runVerify(command, ctx.cwd, cfg.verifyTimeoutSec, cfg.testOutputCap, signal));
+      if (r.timedOut) {
+        // A timeout is not the test detecting the defect: no red proof for this finding, and any earlier one is stale.
+        const cleared = { ...(rec.reds ?? {}) };
+        delete cleared[String(n)];
+        store.saveFixSession(session, { ...rec, reds: cleared });
+        return reply(`\`${command}\` hit pb's timeout, so it proves nothing for finding ${n}: a command killed for hanging is not a failing test. Make it fail quickly for the defect, then call pb_fix_red again.\n\n${r.summary}`);
+      }
       const reds = { ...(rec.reds ?? {}) };
       // Only the latest run counts: a green run clears an earlier failure, as the build's red gate does.
       if (r.ok !== false) delete reds[String(n)];

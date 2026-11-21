@@ -6,6 +6,7 @@
  * settings in PI_PB_GUARD, read once when the process starts — which is when the run's clock starts too.
  */
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
+import { fileURLToPath } from "node:url";
 import { TIMED_OUT, commandCap, explorerRefusal, isLongCommand, remoteWriteRefusal, scrubPrefix, timeoutNote } from "./command-guard.ts";
 
 export interface GuardSettings {
@@ -25,6 +26,9 @@ export interface GuardSettings {
 }
 
 export const GUARD_ENV = "PI_PB_GUARD";
+
+/** The guard extension every shell-bearing fresh run must load, as an absolute path for `pi -e`. */
+export const GUARD_EXTENSION = fileURLToPath(new URL("./fresh-guard.ts", import.meta.url));
 
 export default function freshGuard(pi: ExtensionAPI) {
   let settings: GuardSettings | undefined;

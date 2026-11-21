@@ -7,6 +7,43 @@ import * as path from "node:path";
 import { test } from "node:test";
 import { type Result, type Script, citedPage, citingSpec, diligent, needsRed, parseSpec, PLANNING, redExemption, reviewEvents, reviewRuns, setup, SPEC, specHash, specRel, taskOf, TASKS_PLAIN, until, written } from "./harness.mts";
 
+test("planning: pb_update_spec cannot promote a draft to ready before the format handout", async () => {
+  const t = setup();
+  await t.run("plan", "cancel orders");
+  await t.callTool("pb_write_spec", {
+    name: "order-cancellation",
+    content: "# Order cancellation\nStatus: planning\nVerification: tests\nNew tests: yes\n\n## Goal\nCancel pending orders.\n## Findings\n- src/order/OrderService.java owns the transitions.\n## Decisions\n- Only PENDING orders can be cancelled.\n",
+  });
+  const refused = await t.callTool("pb_update_spec", {
+    name: "order-cancellation",
+    section: "Tasks",
+    content: "### T1: first file\nCreate T1.txt.\n- Acceptance: T1.txt exists\n- Test: `test -f T1.txt`",
+    fields: { Status: "ready" },
+  });
+  assert.match(refused.error!, /hasn't been given pb's spec format/);
+  assert.doesNotMatch(t.read(".pi/pb/specs/order-cancellation/spec.md"), /Status: ready/);
+  // Once the handout has been given, the same promotion is allowed.
+  const allowed = await t.callTool("pb_update_spec", {
+    name: "order-cancellation",
+    section: "Tasks",
+    content: "### T1: first file\nCreate T1.txt.\n- Acceptance: T1.txt exists\n- Test: `test -f T1.txt`",
+    fields: { Status: "ready" },
+  });
+  assert.equal(allowed.error, undefined);
+  assert.match(t.read(".pi/pb/specs/order-cancellation/spec.md"), /Status: ready/);
+});
+
+test("task Test: ignores fenced examples, and a lowercase - test: reads the same in both checks", async () => {
+  const tasks = "### T1: first file\nCreate T1.txt.\nFor example:\n```\n- Test: `echo example`\n```\n- Acceptance: T1.txt exists\n- test: `test -f T1.txt`\n\n### T2: second file\nCreate T2.txt.\n```\n- Test: `echo example`\n```\n- Acceptance: T2.txt exists";
+  const { spec, errors } = parseSpec(SPEC({ tasks }));
+  assert.deepEqual(errors, []);
+  assert.equal(spec?.tasks[0].test, "test -f T1.txt", "the real, lowercase Test: line outside the fence is the proof");
+  assert.equal(spec?.tasks[1].test, undefined, "an example inside a fence is not the proof");
+  const { spec: upper, errors: none } = parseSpec(SPEC({ tasks: tasks.replace("- test: `test -f T1.txt`", "- Test: `test -f T1.txt`") }));
+  assert.deepEqual(none, []);
+  assert.equal(upper?.tasks[0].test, "test -f T1.txt", "uppercase still works");
+});
+
 test("pb_write_spec rejects a spec that doesn't parse, and a bad name", async () => {
   const t = setup();
   process.chdir(t.repo);
@@ -1866,6 +1903,14 @@ test("spec review: a spec edited while the review runs is not built on the stale
   }
   assert.ok(!t.instructions.some((x) => /Task T1/.test(x))); // nothing built
   assert.ok(t.notes.some((n) => /changed while it was under review/.test(n)));
+  // The discarded pass is never reused: rerunning reviews the edited text, then builds it.
+  t.agent.script = diligent;
+  await t.run("build", "order-cancellation");
+  const reviews = t.events("order-cancellation").filter((e: any) => e.type === "spec-review");
+  assert.equal(reviews.length, 2, "the discarded pass plus a fresh one on the edited text");
+  assert.equal(reviews[0].verdict, "changed");
+  assert.equal(reviews[1].verdict, "pass");
+  assert.ok(t.instructions.some((x) => /Task T1/.test(x)), "the new text is built");
 });
 
 test("spec: the pre-approval dry-run is watched like every other check", async () => {

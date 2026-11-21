@@ -11,7 +11,7 @@ import * as path from "node:path";
 import type { ExtensionAPI, ExtensionCommandContext } from "@earendil-works/pi-coding-agent";
 import { KEBAB_NAME } from "./names.ts";
 import { commitMessage, parseSpec } from "./spec.ts";
-import { type Progress, Store, changedSince, now, readEvents } from "./store.ts";
+import { type Progress, Store, changedSince, now, readEvents, readProgress } from "./store.ts";
 import { cmd, nextLine, offerNext, post, specCompletions, specOfSession } from "./kit.ts";
 import { whereNext } from "./next.ts";
 import { inRepo, resolveRepos } from "./repos.ts";
@@ -39,13 +39,16 @@ export const commitEditorText = (message: string, files: string[]) => `${message
  * What the human left in the editor: the message (lines starting with # are comments, as in git) and the files
  * still listed — only ones pb offered, so an edited line can never add a path.
  */
-export function readCommitEditor(text: string, offered: string[]): { message: string; files: string[] } {
+export function readCommitEditor(text: string, offered: string[]): { message: string; files: string[]; invalid?: string } {
   const at = text.indexOf(FILES_MARKER);
-  const head = at < 0 ? text : text.slice(0, at);
-  const tail = at < 0 ? "" : text.slice(at + FILES_MARKER.length);
+  // A missing marker is not "no exclusions": the human edited away the file list, so committing every offered
+  // path is the opposite of what they were doing. Cancel and say why instead.
+  if (at < 0) return { message: "", files: [], invalid: "Not committed: the file-list marker was removed from the editor. Nothing was staged; run /pb:commit again and leave the marker in place." };
+  const head = text.slice(0, at);
+  const tail = text.slice(at + FILES_MARKER.length);
   const message = head.split("\n").filter((l) => !l.startsWith("#")).join("\n").trim();
   const kept = new Set(tail.split("\n").map((l) => l.match(/^\s*-\s+(.+?)\s*$/)?.[1]).filter((f): f is string => !!f));
-  return { message, files: at < 0 ? offered : offered.filter((f) => kept.has(f)) };
+  return { message, files: offered.filter((f) => kept.has(f)) };
 }
 
 /**
@@ -79,7 +82,7 @@ export function registerCommit(pi: ExtensionAPI) {
       if (md !== undefined) return { name, dir: store.specDir(name), md, p: store.progress(name), archived: false };
       const archived = store.newestArchived(name);
       if (!archived) return undefined;
-      return { name, dir: archived.dir, md: fs.readFileSync(path.join(archived.dir, "spec.md"), "utf8"), p: JSON.parse(fs.readFileSync(path.join(archived.dir, "progress.json"), "utf8")) as Progress, archived: true };
+      return { name, dir: archived.dir, md: fs.readFileSync(path.join(archived.dir, "spec.md"), "utf8"), p: readProgress(store.cwd, path.join(archived.dir, "progress.json")), archived: true };
     };
     if (word) return load(word);
     const session = ctx.sessionManager.getSessionFile() ?? undefined;
@@ -132,10 +135,12 @@ export function registerCommit(pi: ExtensionAPI) {
       // Every uncommitted change is offered, your own edits included: the editor is where you leave any out.
       const edited = await ctx.ui.editor(`Commit${spec ? ` ${spec.name}` : ""}: edit the message, delete a file's line to leave it out`, commitEditorText(message, files));
       const chosen = edited === undefined ? undefined : readCommitEditor(edited, files);
+      if (chosen?.invalid) return ctx.ui.notify(chosen.invalid, "warning");
       if (!chosen?.message) return ctx.ui.notify("Not committed.", "info");
       if (!chosen.files.length) return ctx.ui.notify("Not committed: no file left to commit.", "info");
       // One commit per repository, the same message in each: the project first, then each sibling.
       const committed: { name: string; sha: string; files: number }[] = [];
+      const failed: { name: string; said: string }[] = [];
       for (const g of groups) {
         const mine = g.files.filter((f) => chosen.files.includes(shownPath(g, f)));
         if (!mine.length) continue;
@@ -145,21 +150,31 @@ export function registerCommit(pi: ExtensionAPI) {
           git(g.root, ["commit", "--file", "-", "--only", "--", ...mine], chosen.message);
           committed.push({ name: g.name, sha: git(g.root, ["rev-parse", "HEAD"]).trim(), files: mine.length });
         } catch (e) {
-          const said = String((e as { stderr?: unknown }).stderr ?? (e as Error).message ?? e).trim();
-          const done = committed.map((c) => `${c.name || "this repository"} \`${c.sha.slice(0, 7)}\``).join(", ");
-          return post(`**❌ Not committed${g.name ? ` in ${g.name}` : ""}** — git refused (a hook, or the repository state)${done ? `; already committed: ${done}` : ""}:\n\n\`\`\`text\n${said.slice(0, 4000)}\n\`\`\``);
+          // A per-repo commit cannot be atomic. Keep going so what did commit is recorded, and name what did not.
+          failed.push({ name: g.name, said: String((e as { stderr?: unknown }).stderr ?? (e as Error).message ?? e).trim() });
         }
       }
       const subject = chosen.message.split("\n")[0];
       const left = files.filter((f) => !chosen.files.includes(f));
       const total = committed.reduce((n, c) => n + c.files, 0);
-      if (spec)
+      if (spec && committed.length)
         fs.appendFileSync(
           path.join(spec.dir, "events.jsonl"),
-          `${JSON.stringify({ at: now(), type: "commit", sha: committed[0].sha, files: total, subject, ...(committed.some((c) => c.name) ? { repos: Object.fromEntries(committed.filter((c) => c.name).map((c) => [c.name, c.sha])) } : {}) })}\n`,
+          `${JSON.stringify({ at: now(), type: "commit", sha: committed[0].sha, files: total, subject, ...(committed.some((c) => c.name) ? { repos: Object.fromEntries(committed.filter((c) => c.name).map((c) => [c.name, c.sha])) } : {}), ...(failed.length ? { failed: failed.map((f) => f.name) } : {}) })}\n`,
         );
       const next = spec && !spec.archived ? whereNext(store, spec.name).next : `\`/${cmd("plan")} <feature>\` for the next one`;
       const shas = committed.map((c) => `${c.name ? `${c.name} ` : ""}\`${c.sha.slice(0, 7)}\``).join(" · ");
+      if (failed.length) {
+        // The event above records what landed: whereNext moves on, while this names the work still to commit.
+        const names = failed.map((f) => f.name || "this repository").join(", ");
+        const done = shas || "nothing";
+        return post([
+          `**⚠ Partly committed** — ${done} landed; git refused in ${names}. The files there are still uncommitted (possibly staged); run \`/${cmd("commit")}${spec ? ` ${spec.name}` : ""}\` again after fixing that, or commit them by hand.`,
+          ...failed.map((f) => `\`\`\`text\n${f.said.slice(0, 2000)}\n\`\`\``),
+          "",
+          nextLine(`${next}.`),
+        ].join("\n"));
+      }
       post([`**✅ Committed** ${shas} — ${subject} · ${total} file${total === 1 ? "" : "s"}${left.length ? ` · left out, still uncommitted: ${left.join(", ")}` : ""}`, "", nextLine(`${next}.`), "", tip("commit.done", spec && !spec.archived ? { spec: spec.name } : {})].join("\n"));
       // A reviewed spec, committed: archiving is the one step left, offered as Enter.
       if (spec && !spec.archived && whereNext(store, spec.name).command === `/${cmd("archive")} ${spec.name}`)

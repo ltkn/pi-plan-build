@@ -65,16 +65,20 @@ export function detectBuild(cwd: string): string | null {
   return null;
 }
 
+/** A blank setting is no command, not a command that exits 0; trim before deciding and before running. */
+const cleanSetting = (setting: string | null, auto: () => string | null): string | null => {
+  if (setting === null) return null;
+  const value = setting.trim();
+  if (!value || value === "none") return null;
+  return value === "auto" ? auto() : value;
+};
+
 export function resolveVerify(setting: string | null, cwd: string): string | null {
-  if (setting === null || setting === "" || setting === "none") return null;
-  if (setting === "auto") return detectVerify(cwd);
-  return setting;
+  return cleanSetting(setting, () => detectVerify(cwd));
 }
 
 export function resolveBuild(setting: string | null, cwd: string): string | null {
-  if (setting === null || setting === "" || setting === "none") return null;
-  if (setting === "auto") return detectBuild(cwd);
-  return setting;
+  return cleanSetting(setting, () => detectBuild(cwd));
 }
 
 /** Lint command: package.json's lint script, else clippy for a Cargo project (explicit `lint` covers every other stack). */
@@ -85,9 +89,7 @@ export function detectLint(cwd: string): string | null {
 }
 
 export function resolveLint(setting: string | null, cwd: string): string | null {
-  if (setting === null || setting === "" || setting === "none") return null;
-  if (setting === "auto") return detectLint(cwd);
-  return setting;
+  return cleanSetting(setting, () => detectLint(cwd));
 }
 
 const SIGNAL = /(\[ERROR\]|FAIL|Tests run:.*(Failures|Errors): [1-9]|BUILD FAILURE|COMPILATION ERROR|Exception|AssertionError|expected|panicked|error\[|error:|timeout|timed out|killed|OOM|out of memory)/i;
@@ -107,6 +109,8 @@ export async function runVerify(
   limit: number,
   signal?: AbortSignal,
 ): Promise<VerifyResult> {
+  // An empty command would exit 0 and silently pass every gate: refuse it at the boundary instead.
+  if (!command.trim()) throw new Error("No command to run: an empty check cannot pass.");
   // shell:true is intentional: Test: lines are shell commands (`test -f`, `npm test --silent`,
   // `go build ./... && go vet ./...`). They come from the spec you approved, and the build's
   // agent can already run bash — this grants it no new privilege. Suspicious chaining (`;`, `|`,
@@ -177,5 +181,5 @@ export async function runVerify(
   const secs = Math.round((Date.now() - started) / 1000);
   const ok = code === 0 && !timedOut;
   const head = `\`${command}\` → ${ok ? "PASS" : timedOut ? `TIMEOUT after ${effectiveTimeoutSec}s` : `FAIL (exit ${code})`} in ${secs}s`;
-  return { ok, command, summary: ok ? head : `${head}\n\n${summarize(out, limit)}`, at: now() };
+  return { ok, command, summary: ok ? head : `${head}\n\n${summarize(out, limit)}`, at: now(), timedOut };
 }

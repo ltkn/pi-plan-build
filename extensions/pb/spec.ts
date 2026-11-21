@@ -177,8 +177,11 @@ export function parseSpec(md: string): { spec?: ParsedSpec; errors: SpecError[] 
     const idLine = tasksBlanked[lineIdx].match(/^###\s+[Tt](\d+)\s*[:.—–-]?\s*(.*)$/)!;
     const id = `T${idLine[1]}`;
     const title = (idLine[2] ?? "").trim() || id;
-    const hasTestLine = /^\s*[-*]\s*Test:/im.test(text);
-    const test = text.match(/^\s*[-*]\s*Test:\s*`([^`]+)`/m)?.[1].trim();
+    // Example bullets in a fenced block are not a task's proof: read the command from the same fence-free
+    // lines acceptance uses, and with the same flags so a lowercase `- test:` reads the same in both checks.
+    const proofText = unfenced(text).join("\n");
+    const hasTestLine = /^\s*[-*]\s*test:/im.test(proofText);
+    const test = proofText.match(/^\s*[-*]\s*test:\s*`([^`]+)`/im)?.[1].trim();
     if (hasTestLine && !test) fail(`${id} has a Test: line without \`command\`: write it as "- Test: \`<command>\`"`);
     if (ready && !/^\s*[-*]\s*Acceptance(\s*\([^)]*\))?:/im.test(text)) fail(`${id} has no "- Acceptance:" line`);
     return { id, title, text, test };

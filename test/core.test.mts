@@ -19,6 +19,30 @@ test("skippedLargeFiles: oversized untracked files are reported because snapshot
   assert.deepEqual(changedPaths(t.repo, before.commit, after.commit), ["small.txt"]); // big.bin is missing from the diff: that's the blind spot this warns about
 });
 
+test("git revisions: a stored baseCommit that is a git option writes no file", async () => {
+  const t = setup();
+  process.chdir(t.repo);
+  const { Store, changedSince, gitDiff, diffStat } = await import("../extensions/pb/store.ts");
+  const store = new Store(t.repo);
+  const out = path.join(t.repo, "attacker-output");
+  const dir = store.specDir("evil");
+  fs.mkdirSync(dir, { recursive: true });
+  fs.writeFileSync(path.join(dir, "progress.json"), JSON.stringify({ spec: "evil", phase: "built", tasks: [], baseCommit: `--output=${out}`, repoBases: { ui: `--output=${out}` } }));
+  // The attacker's value is dropped when Progress is read, before any caller can pass it to git.
+  assert.equal(store.progress("evil")?.baseCommit, undefined);
+  assert.deepEqual(store.progress("evil")?.repoBases, {});
+  // The git helpers also refuse to treat a revision as an option, even if a caller bypasses the read boundary.
+  for (const call of [() => changedSince(t.repo, `--output=${out}`), () => gitDiff(t.repo, `--output=${out}`), () => diffStat(t.repo, `--output=${out}`)]) {
+    call();
+    assert.equal(fs.existsSync(out), false, "git must not treat the revision as an option");
+  }
+  // A real commit id still resolves and is kept.
+  const head = execSync("git rev-parse HEAD", { cwd: t.repo, encoding: "utf8" }).trim();
+  fs.writeFileSync(path.join(dir, "progress.json"), JSON.stringify({ spec: "evil", phase: "built", tasks: [], baseCommit: head }));
+  assert.equal(store.progress("evil")?.baseCommit, head);
+  changedSince(t.repo, head);
+});
+
 test("map: whole-project headings carry no path; sessions read them plus the area notes for the folders they touch", async () => {
   const { CARTOGRAPHER_SYSTEM } = await import("../extensions/pb/map.ts");
   assert.match(CARTOGRAPHER_SYSTEM, /The whole-project headings — "### Security invariants", "### Layout", "### Tests \+ build", "### Docs", "### Known gaps" — carry no path: they stay in the root AGENTS\.md, read in every session/);
@@ -531,7 +555,9 @@ test("archive: --force archives what the spec owes without asking, skips the map
     assert.equal(v.confirms.length, 0, "a clean pass asks nothing");
     assert.ok(fs.existsSync(plainBrief), "the plain archive still runs the cartographer");
     assert.match(v.notes.join("\n"), /Updating the project map from order-cancellation…/);
-    const plain = archivedEvents(v.repo, "order-cancellation").at(-1)!;
+    const ordered = archivedEvents(v.repo, "order-cancellation").map((e: any) => e.type);
+    assert.ok(ordered.indexOf("archive") < ordered.indexOf("map"), `the archive record precedes the map step that may fail: ${ordered.join(", ")}`);
+    const plain = archivedEvents(v.repo, "order-cancellation").filter((e: any) => e.type === "archive").at(-1)!;
     assert.equal(plain.force, false);
     assert.deepEqual(plain.owed, []);
     assert.ok((plain.uncommitted as string[]).includes("AGENTS.md"), "the map it wrote counts as what was left");
@@ -1585,6 +1611,55 @@ test("config: a mistyped or replaced setting is named at startup and in /pb:stat
   } finally {
     fs.rmSync(globalFile);
   }
+});
+
+test("archive: a fix-session record for the archived spec is cleared, another spec's stays", async () => {
+  const t = setup({ verify: "true" });
+  await written(t, SPEC());
+  const { Store } = await import("../extensions/pb/store.ts");
+  const store = new Store(t.repo);
+  const lap = path.join(t.repo, "lap-session.json");
+  const other = path.join(t.repo, "other-lap.json");
+  store.saveFixSession(lap, { spec: "order-cancellation", findings: [] });
+  store.saveFixSession(other, { spec: "another-spec", findings: [] });
+  await t.run("archive", "--force order-cancellation");
+  assert.equal(store.fixSession(lap), undefined, "the archived spec's lap no longer fences a vanished spec");
+  assert.ok(store.fixSession(other), "another spec's lap survives");
+});
+
+test("commands: a whitespace-only check is absent, and an empty command cannot pass", async () => {
+  const t = setup();
+  const { resolveVerify, resolveBuild, resolveLint, runVerify } = await import("../extensions/pb/verify.ts");
+  const { commands } = await import("../extensions/pb/kit.ts");
+  const { Store } = await import("../extensions/pb/store.ts");
+  for (const blank of ["", "   ", "\n\t"]) {
+    assert.equal(resolveVerify(blank, t.repo), null, `verify ${JSON.stringify(blank)}`);
+    assert.equal(resolveBuild(blank, t.repo), null);
+    assert.equal(resolveLint(blank, t.repo), null);
+  }
+  assert.equal(resolveVerify("  true  ", t.repo), "true", "a real command keeps its text trimmed");
+  fs.writeFileSync(path.join(t.repo, ".pi/pb/config.json"), JSON.stringify({ verify: "   ", build: "\t", lint: "", extraChecks: ["  true  ", "   ", "none"] }));
+  const c = commands(t.repo, new Store(t.repo));
+  assert.equal(c.testCmd, null);
+  assert.equal(c.buildCmd, null);
+  assert.equal(c.lintCmd, null);
+  assert.deepEqual(c.extraCmds, ["true"]);
+  await assert.rejects(runVerify("   ", t.repo, 1, 100), /empty check cannot pass/);
+});
+
+test("config: reviewer.idleSec is a positive finite number, and a replacement is reported", async () => {
+  const t = setup();
+  const { Store, configProblems } = await import("../extensions/pb/store.ts");
+  const file = path.join(t.repo, ".pi/pb/config.json");
+  const idle = (v: unknown) => {
+    fs.writeFileSync(file, JSON.stringify({ reviewer: { idleSec: v } }));
+    return new Store(t.repo).config().reviewer.idleSec;
+  };
+  assert.equal(idle(0.5), 0.5);
+  assert.equal(idle(0.05), 0.2, "a too-small positive value gets the floor");
+  for (const bad of [-1, 0, 1e999, "0.2", null]) assert.equal(idle(bad), undefined, `invalid: ${String(bad)}`);
+  for (const bad of [-1, 0, 1e999, "0.2"])
+    assert.match(configProblems({ reviewer: { idleSec: bad } }, "project").join("\n"), /`reviewer\.idleSec`: .* is not valid/);
 });
 
 test("stats compare: the last specs side by side — what the first spec review and code review found, laps, first try, cost per phase", async () => {

@@ -83,7 +83,7 @@ test("plan: a turn that changed a project file is named in the chat right away",
     fs.writeFileSync(path.join(t.repo, "stray.txt"), "written by a shell command");
   };
   await t.run("plan", "x");
-  assert.ok(t.posts.some((x) => /^\*\*Changed while planning\*\* — these project files differ from when planning began: stray\.txt/.test(x)));
+  assert.ok(t.posts.some((x) => /^\*\*Changed while planning\*\* — these files, in the project or a sibling repository, differ from when planning began: stray\.txt/.test(x)));
   // One note per change set: a second settle with nothing new doesn't repeat it.
   const notes = () => t.posts.filter((x) => x.startsWith("**Changed while planning**")).length;
   const before = notes();
@@ -109,10 +109,36 @@ test("plan: files changed while planning (e.g. through bash) are shown before th
   t.agent.script = diligent;
   t.selects.push("Restore them to how they were when planning began");
   await t.run("build");
-  assert.match(t.selectTitles[1], /These project files changed while planning: (README, stray\.txt|stray\.txt, README)/);
+  assert.match(t.selectTitles[1], /These files changed while planning, in the project or a sibling repository: (README, stray\.txt|stray\.txt, README)/);
   assert.ok(!fs.existsSync(path.join(t.repo, "stray.txt")));
   assert.equal(t.read("README"), "hi\n");
   assert.equal(t.progress("order-cancellation").phase, "built");
+});
+
+test("plan: a shell write into a sibling repo is reported and offered for keep-or-restore with the project", async () => {
+  const t = setup({ verify: "true" });
+  process.chdir(t.repo);
+  const sibling = fs.mkdtempSync(path.join(path.dirname(fs.realpathSync(t.repo)), "pb-sib-"));
+  const repo = `../${path.basename(sibling)}`;
+  try {
+    execSync("git init -q && git config user.email t@t && git config user.name t && echo base > README && git add . && git commit -qm base", { cwd: sibling, shell: "/bin/sh" });
+    t.selects.push("No thanks"); // the standards offer
+    await t.run("plan", "x");
+    await written(t, SPEC().replace("Depends on: none", `Depends on: none\nAlso changes: ${repo}`));
+    // The edit/write guard never sees this: a shell wrote the sibling beside the project.
+    fs.writeFileSync(path.join(sibling, "front.txt"), "written by a shell command");
+    await t.fire("agent_settled", {});
+    assert.ok(t.posts.some((x) => /^\*\*Changed while planning\*\*[\s\S]*front\.txt/.test(x)), t.posts.join("\n"));
+
+
+    t.agent.script = diligent;
+    t.selects.push("Restore them to how they were when planning began");
+    await t.run("build");
+    assert.ok(t.selectTitles.some((x) => x.includes(`${repo}/front.txt`)), t.selectTitles.join("\n"));
+    assert.ok(!fs.existsSync(path.join(sibling, "front.txt")), "the sibling's planning edit was put back");
+  } finally {
+    fs.rmSync(sibling, { recursive: true, force: true });
+  }
 });
 
 test("plan: a file committed while planning is left alone by the restore, and only the uncommitted edits are offered", async () => {
@@ -131,7 +157,7 @@ test("plan: a file committed while planning is left alone by the restore, and on
   t.agent.script = diligent;
   t.selects.push("Restore them to how they were when planning began");
   await t.run("build");
-  assert.ok(t.selectTitles.includes("These project files changed while planning: stray.txt"));
+  assert.ok(t.selectTitles.includes("These files changed while planning, in the project or a sibling repository: stray.txt"));
   assert.ok(t.notes.some((n) => n === "Committed since planning began, so left as they are: README."), t.notes.join("\n"));
   assert.equal(t.read("README"), "committed meanwhile\n", "the commit is not undone in the working tree");
   assert.ok(!fs.existsSync(path.join(t.repo, "stray.txt")), "the planning edit went back");
@@ -1027,7 +1053,7 @@ test("/pb:plan <spec> first asks about files the old planning session changed, a
   await t.callTool("pb_write_spec", { name: "order-cancellation", content: PLANNING });
   t.selects.push("Restore them to how they were when planning began");
   await t.run("plan", "order-cancellation");
-  assert.ok(t.selectTitles.some((x) => x.startsWith("These project files changed while planning:")));
+  assert.ok(t.selectTitles.some((x) => x.startsWith("These files changed while planning, in the project or a sibling repository:")));
   assert.ok(!fs.existsSync(path.join(t.repo, "stray.txt")));
   await until(() => t.posts.filter((p) => p.startsWith("**Baseline**")).length === 2); // a fresh one for the new session
 });

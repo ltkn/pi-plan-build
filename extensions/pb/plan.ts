@@ -13,7 +13,7 @@ import { KEBAB_NAME } from "./names.ts";
 import { agentDir, findStandards, isUserTemplate, presetNote, projectStack, sectionFor, usesDatabase, writeStandards } from "./standards.ts";
 import { type VerifyResult, Store, cap, gitHead, now } from "./store.ts";
 import { dependencyCommands, runVerify } from "./verify.ts";
-import { MODEL_ARG_CAP, baselineSessions, cmd, commands, instruct, liftPlanning, noSnapshotWarning, normSpecArg, planTitle, post, reviewPlanningChanges, runtime, sessionGone, sessionModel, specCompletions, stackLabel, standardsFor, syncTasks, applyPlanner, plannerSettings } from "./kit.ts";
+import { MODEL_ARG_CAP, baselineSessions, cmd, commands, instruct, liftPlanning, noSnapshotWarning, normSpecArg, planTitle, post, reviewPlanningChanges, runtime, sessionGone, sessionModel, specCompletions, stackLabel, standardsFor, syncTasks, applyPlanner, plannerSettings, specRepoSnapshots } from "./kit.ts";
 import { unfinishedPhase } from "./phase.ts";
 
 export const offerStandards = async (ctx: ExtensionContext, store: Store) => {
@@ -128,12 +128,15 @@ export function registerPlan(pi: ExtensionAPI) {
       ctx.ui.notify("No session file for this session, so the planning protections can't run. Start Pi with a saved session and try again.", "error");
       return false;
     }
-    const existing = store.planning(session)?.snapshot;
+    const planning = store.planning(session);
+    const existing = planning?.snapshot;
     const checkpoints = store.config().checkpoints;
     const snap = existing ? undefined : checkpoints ? snapshot(ctx.cwd, "pb: start of planning") : undefined;
+    const names = [...new Set(store.specNames().flatMap((n) => parseSpec(store.readSpec(n) ?? "").spec?.repos ?? []))];
+    const repos = planning?.repoSnapshots ?? (checkpoints ? specRepoSnapshots(ctx.cwd, names, "pb: start of planning") : []);
     // The verbatim request is recorded (an explicit arg wins, otherwise whatever is already there survives),
     // so the checkpoint summary keeps what was asked even after a long discussion.
-    store.setPlanning(session, true, existing ?? snap?.commit, request ?? store.planning(session)?.request);
+    store.setPlanning(session, true, existing ?? snap?.commit, request ?? planning?.request, repos);
     store.detachSession(session);
     ctx.ui.setWidget("pb-plan", ["planning · /pb:plan off"]);
     if (!existing && !snap?.commit) ctx.ui.notify(noSnapshotWarning(checkpoints), "warning");
@@ -178,10 +181,11 @@ export function registerPlan(pi: ExtensionAPI) {
         const ns = new Store(c.cwd);
         const checkpoints = ns.config().checkpoints;
         const snap = checkpoints ? snapshot(c.cwd, "pb: start of planning") : undefined;
+        const repos = checkpoints ? specRepoSnapshots(c.cwd, parseSpec(md).spec?.repos ?? [], "pb: start of planning") : [];
         const session = c.sessionManager.getSessionFile();
         newSessionFile = session ?? undefined;
         if (session) {
-          ns.setPlanning(session, true, snap?.commit, store.planning(oldSession ?? "")?.request);
+          ns.setPlanning(session, true, snap?.commit, store.planning(oldSession ?? "")?.request, repos);
           ns.setPlannerSettings(session, planner);
         }
         if (session) c.ui.setWidget("pb-plan", ["planning · /pb:plan off"]);

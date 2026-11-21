@@ -8,13 +8,7 @@ import { type ExploreDetails, LIVE_FLUSH_MS, LIVE_STEPS, LIVE_WRITING_LINES, ren
 import { duration } from "./format.ts";
 import { runFresh, usageOf } from "./runner.ts";
 import { Store } from "./store.ts";
-import { guardSettings, longCommandSec, revertFreshRun, sessionModel, tail, text, tree, warnLater } from "./kit.ts";
-import { fileURLToPath } from "node:url";
-import { GUARD_ENV } from "./fresh-guard.ts";
-
-/** The guard loaded into both processes: limits, the explorer's read-only list, a probe's no-remote-writes rule, a credential-free shell. */
-const FRESH_GUARD = fileURLToPath(new URL("./fresh-guard.ts", import.meta.url));
-const guarded = (role: "explorer" | "trier", cwd: string, store: Store) => ({ extensions: [FRESH_GUARD], env: { [GUARD_ENV]: JSON.stringify(guardSettings(role, cwd, store)) } });
+import { guarded, longCommandSec, revertFreshRun, sessionModel, tail, text, tree, warnLater } from "./kit.ts";
 
 export function registerFreshTools(pi: ExtensionAPI) {
   pi.registerTool({

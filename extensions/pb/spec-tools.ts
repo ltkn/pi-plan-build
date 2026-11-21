@@ -8,7 +8,7 @@ import { duration } from "./format.ts";
 import { KEBAB_NAME } from "./names.ts";
 import { Store, now } from "./store.ts";
 import { runVerify } from "./verify.ts";
-import { appendDecision, appendEntry, cmd, evidenceLine, instruct, liveBuildOfSession, loadSpec, nextLine, phaseHeader, post, recordedMs, reply, revertFreshRun, rewriteWarning, safely, sizeNote, specCompletions, specOfSession, specPathErrors, specRepoErrors, specStarted, specWarnings, suspiciousCommand, syncTasks, timeSuffix, warnLater, watchable, withChecking } from "./kit.ts";
+import { appendDecision, appendEntry, cmd, evidenceLine, instruct, liveBuildOfSession, loadSpec, nextLine, phaseHeader, post, recordedMs, reply, revertFreshRun, rewriteWarning, safely, sizeNote, specCompletions, specOfSession, specPathErrors, specRepoErrors, specRepoSnapshots, specStarted, specWarnings, suspiciousCommand, syncTasks, timeSuffix, warnLater, watchable, withChecking } from "./kit.ts";
 
 const DRY_RUN_TIMEOUT_SEC = 120;
 
@@ -295,6 +295,7 @@ export function registerSpecTools(pi: ExtensionAPI) {
         updatedAt: now(),
       });
       store.event(params.name, { type: "spec", tasks: spec.tasks.length, gate: spec.gate, newTests: spec.newTests, status: spec.status, tokens: tokensOf(params.content), ...(specMs !== undefined ? { ms: specMs } : {}) });
+      if (session && spec.repos.length && store.planningSessions().includes(session)) store.addPlanningRepos(session, specRepoSnapshots(ctx.cwd, spec.repos, "pb: spec declares sibling"));
       return reply(`✅ Wrote ${store.rel("specs", params.name, "spec.md")}: "${spec.title}", ${what}${spec.dependsOn ? `, depends on ${spec.dependsOn}` : ""}; ${sizeNote(tokensOf(params.content))}${timeSuffix(specMs)}.${notes.join("")}`);
     },
   });
@@ -419,6 +420,15 @@ export function registerSpecTools(pi: ExtensionAPI) {
         if (draft) return refuse(store, name, session, md, "Kept as the draft, not yet the spec: it still doesn't parse:", errors, "Fix it.");
         throw new Error(`Not written: the spec wouldn't parse:\n- ${errors.map((e) => e.message).join("\n- ")}`);
       }
+      // Planning has no spec format of its own. pb_write_spec gates a ready write; this is the other route to
+      // "Status: ready" (fill in Tasks, then set the header), so the handout must be given here too.
+      if (!building && !fixLap && session && spec.status === "ready" && parseSpec(before ?? "").spec?.status !== "ready") {
+        const planning = store.planning(session);
+        if (planning && !planning.specFormatGiven) {
+          store.markSpecFormatGiven(session);
+          throw new Error(specFormatHandout());
+        }
+      }
       const sectionName = sectionLabel?.toLowerCase() ?? "";
       let inherited: string[] = [];
       // A path:line is a claim about the code the spec was written against. Check it on every
@@ -477,6 +487,7 @@ export function registerSpecTools(pi: ExtensionAPI) {
         updatedAt: now(),
       });
       store.event(name, { type: "spec", update: params.section ?? (fields.some(([f]) => f !== "Status") ? "header" : "status"), ...(draft ? { fromDraft: true } : {}), status: spec.status, tokens: tokensOf(md), ...(specMs !== undefined ? { ms: specMs } : {}) });
+      if (session && spec.repos.length && store.planningSessions().includes(session)) store.addPlanningRepos(session, specRepoSnapshots(ctx.cwd, spec.repos, "pb: spec declares sibling"));
       const changed = [...(sectionLabel ? [`${sectionLabel}${mode === "remove" ? " removed" : mode === "edit" ? " edited" : ""}`] : []), ...Object.keys(params.fields ?? {})];
       const change = changed.length ? ` (${changed.join(", ")})` : "";
       const what = draft ? `✅ Wrote ${store.rel("specs", name, "spec.md")} from the draft${change}` : `✅ Updated ${store.rel("specs", name, "spec.md")}${change}`;

@@ -21,11 +21,11 @@ import { type ParsedSpec, type SpecError, type SpecTask, addDecision, contractHa
 import { duration } from "./format.ts";
 import { type Stack, findStandards, isUserTemplate, standardsLoaded } from "./standards.ts";
 import { buildTimeLabel, buildTiming } from "./stats.ts";
-import { type Checkpoint, type Progress, type TaskProgress, COHERE_TASK_ID, PREFIX, Store, gitHead, now, readEvents, type PlannerSettings, type ThinkingLevel, THINKING_LEVELS } from "./store.ts";
+import { type Checkpoint, type PlanningRepoSnapshot, type Progress, type TaskProgress, COHERE_TASK_ID, PREFIX, Store, gitHead, now, readEvents, type PlannerSettings, type ThinkingLevel, THINKING_LEVELS } from "./store.ts";
 import { lintsEachStep, pauseAt, unfinishedPhase } from "./phase.ts";
 import { statusLine, whereHere } from "./next.ts";
-import type { GuardSettings } from "./fresh-guard.ts";
-import { resolveRepos } from "./repos.ts";
+import { GUARD_ENV, GUARD_EXTENSION, type GuardSettings } from "./fresh-guard.ts";
+import { inRepo, resolveRepos } from "./repos.ts";
 import { resolveBuild, resolveLint, resolveVerify } from "./verify.ts";
 
 export const cmd = (verb: string) => `${PREFIX}:${verb}`;
@@ -229,6 +229,37 @@ export const repoSnapshots = (cwd: string, store: Store, name: string, message: 
     const snap = r.root ? snapshot(r.root, message) : undefined;
     return snap ? [{ name: r.name, commit: snap.commit, tree: snap.tree }] : [];
   });
+};
+
+/**
+ * Snapshot the sibling repositories a spec declares (`Also changes: ../<repo>`), for the planning record:
+ * the same per-repository private snapshot the project gets, in that repository's own refs.
+ */
+export const specRepoSnapshots = (cwd: string, names: string[], message: string): PlanningRepoSnapshot[] =>
+  resolveRepos(cwd, names).flatMap((r) => {
+    const snap = r.root ? snapshot(r.root, message) : undefined;
+    return r.root && snap ? [{ name: r.name, root: r.root, ...snap }] : [];
+  });
+
+/** A current snapshot of each repo already baselined for planning, by its recorded root. */
+export const currentRepoSnapshots = (bases: PlanningRepoSnapshot[], message: string): PlanningRepoSnapshot[] =>
+  bases.flatMap((b) => {
+    const snap = snapshot(b.root, message);
+    return snap ? [{ ...b, ...snap }] : [];
+  });
+
+/**
+ * Files a sibling repo changed since its planning baseline, minus ones already committed there:
+ * `../<repo>/<path>` paths, the same form the change report and /pb:commit use.
+ */
+export const planningRepoEdits = (base: PlanningRepoSnapshot, now?: PlanningRepoSnapshot): { edited: string[]; committed: string[]; rawEdited: string[] } => {
+  if (!now || now.name !== base.name) return { edited: [], committed: [], rawEdited: [] };
+  const changed = changedPaths(base.root, base.commit, now.commit);
+  const head = gitHead(base.root);
+  const differs = new Set(head ? changedPaths(base.root, head, now.commit) : changed);
+  const rawEdited = changed.filter((f) => differs.has(f));
+  const named = (files: string[]) => files.map((f) => inRepo(base.name, f));
+  return { edited: named(rawEdited), committed: named(changed.filter((f) => !differs.has(f))), rawEdited };
 };
 
 /** Each of a spec's sibling repositories at its HEAD now, by name: the build's base there. */
@@ -458,7 +489,7 @@ export const commands = (cwd: string, store: Store) => {
     testCmd: resolveVerify(cfg.verify, cwd),
     buildCmd: resolveBuild(cfg.build, cwd),
     lintCmd: resolveLint(cfg.lint, cwd),
-    extraCmds: cfg.extraChecks.filter((c) => c.trim() && c !== "none"),
+    extraCmds: cfg.extraChecks.map((c) => c.trim()).filter((c) => c && c !== "none"),
   };
 };
 
@@ -492,7 +523,13 @@ export const sessionLive = (cfg: { commandTimeoutSec: number; verifyTimeoutSec: 
   }
 };
 
-/** What the fresh-guard in a pb_explore or pb_try process enforces, handed over in its environment. */
+/**
+ * The guard wiring every fresh run with a shell must spread into its options: the guard extension, loaded with
+ * `-e`, and its settings in `PI_PB_GUARD`. `runFresh` refuses a shell without them, so a new role cannot miss it.
+ */
+export const guarded = (role: "explorer" | "trier", cwd: string, store: Store) => ({ extensions: [GUARD_EXTENSION], env: { [GUARD_ENV]: JSON.stringify(guardSettings(role, cwd, store)) } });
+
+/** What the fresh-guard in a guarded process enforces, handed over in its environment. */
 export const guardSettings = (role: "explorer" | "trier", cwd: string, store: Store): GuardSettings => {
   const cfg = store.config();
   const explorer = role === "explorer";
@@ -1080,7 +1117,18 @@ export const reviewPlanningChanges = async (ctx: ExtensionContext, store: Store,
     ctx.ui.notify(noSnapshotWarning(store.config().checkpoints), "warning");
     return true;
   }
-  const { edited: files, committed } = planningEdits(ctx.cwd, snap, cur.commit);
+  // The project and every sibling are snapshotted on the same boundary: a shell write into a sibling during
+  // planning is caught here, even though the model used bash rather than the edit/write tools.
+  const repoNow = currentRepoSnapshots(rec.repoSnapshots ?? [], "pb: end of planning");
+  const nowBy = new Map(repoNow.map((r) => [r.name, r]));
+  const repoChanges = (rec.repoSnapshots ?? []).flatMap((base) => {
+    const now = nowBy.get(base.name);
+    const c = planningRepoEdits(base, now);
+    return c.edited.length || c.committed.length ? [{ base, now, ...c }] : [];
+  });
+  const { edited: projectFiles, committed: projectCommitted } = planningEdits(ctx.cwd, snap, cur.commit);
+  const files = [...projectFiles, ...repoChanges.flatMap((r) => r.edited)];
+  const committed = [...projectCommitted, ...repoChanges.flatMap((r) => r.committed)];
   if (committed.length) ctx.ui.notify(`Committed since planning began, so left as they are: ${committed.slice(0, 10).join(", ")}${committed.length > 10 ? ` … (+${committed.length - 10})` : ""}.`, "info");
   const since = commitTime(ctx.cwd, snap);
   const big = skippedLargeFiles(ctx.cwd, since);
@@ -1089,22 +1137,34 @@ export const reviewPlanningChanges = async (ctx: ExtensionContext, store: Store,
   const list = `${files.slice(0, 10).join(", ")}${files.length > 10 ? ` … (+${files.length - 10})` : ""}`;
   const KEEP = "Keep them";
   const RESTORE = "Restore them to how they were when planning began";
-  const choice = await choose(ctx, store, `These project files changed while planning: ${list}`, [KEEP, RESTORE, "Cancel"], KEEP, notes);
+  const choice = await choose(ctx, store, `These files changed while planning, in the project or a sibling repository: ${list}`, [KEEP, RESTORE, "Cancel"], KEEP, notes);
   if (choice === RESTORE) {
-    const r = restore(ctx.cwd, cur.commit, snap, files);
+    const r = restore(ctx.cwd, cur.commit, snap, projectFiles);
     if (r.guardFailed) {
       ctx.ui.notify("Nothing was put back: the guard snapshot failed, so changes made meanwhile can't be told apart from the planning changes. Check the files yourself, then try again.", "error");
       return false;
     }
-    ctx.ui.notify(`Restored ${r.restored.length} file(s).`, "info");
-    const skipped = files.filter((f) => !r.restored.includes(f));
+    let restored = r.restored.length;
+    const skipped: string[] = projectFiles.filter((f) => !r.restored.includes(f));
+    for (const rep of repoChanges.filter((x) => x.now && x.edited.length)) {
+      const rr = restore(rep.base.root, rep.now!.commit, rep.base.commit, rep.rawEdited);
+      if (rr.guardFailed) {
+        ctx.ui.notify(`Nothing in ${rep.base.name} was put back: its guard snapshot failed. Check those files yourself.`, "error");
+        continue;
+      }
+      restored += rr.restored.length;
+      skipped.push(...rep.edited.filter((f) => !rr.restored.includes(f.slice(rep.base.name.length + 1))));
+    }
+    ctx.ui.notify(`Restored ${restored} file(s).`, "info");
     if (skipped.length) ctx.ui.notify(`Left alone because they changed again since: ${skipped.slice(0, 5).join(", ")}${skipped.length > 5 ? ", …" : ""}`, "warning");
   } else if (choice !== KEEP) {
     // Cancel (or a dismissed dialog) leaves planning as it was: say so, or the command looks dead.
     ctx.ui.notify("Planning is still on: the files changed while planning were neither kept nor restored. Run /" + cmd("plan") + " off again and choose Keep or Restore.", "info");
     return false;
   } else if (!ctx.hasUI) ctx.ui.notify(`Kept files changed while planning: ${list}`, "warning");
-  store.setPlanning(session, store.planningSessions().includes(session), (choice === RESTORE ? undefined : cur.commit) ?? snap);
+  // On Keep both baselines advance; on Restore they stay, so the same diff is offered again if asked twice.
+  const nextRepos = choice === RESTORE ? rec.repoSnapshots : repoNow;
+  store.setPlanning(session, store.planningSessions().includes(session), (choice === RESTORE ? undefined : cur.commit) ?? snap, undefined, nextRepos);
   return true;
 };
 

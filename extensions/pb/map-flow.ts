@@ -13,7 +13,7 @@ import { runFresh } from "./runner.ts";
 import { duration } from "./format.ts";
 import { freshProgress } from "./progress.ts";
 import { type ReviewLedgerEntry, Store } from "./store.ts";
-import { appendEntry, choose, cmd, post, revertFreshRun, sessionModel, warnLater } from "./kit.ts";
+import { appendEntry, choose, cmd, guarded, post, revertFreshRun, sessionModel, warnLater } from "./kit.ts";
 
 export const mapRefusal = (cwd: string): string => {
   const defect = mapDefect(cwd);
@@ -54,6 +54,7 @@ export const updateMap = async (
   const mapGuardBefore = snapshot(cwd, "pb: before map");
   const cartographer = (brief: string, phase: string) => {
     progress.step(phase);
+    const guard = guarded("explorer", cwd, store);
     return runFresh({
       cwd,
       role: "cartographer",
@@ -61,10 +62,13 @@ export const updateMap = async (
       brief,
       prompt: "Do what the attached file asks; report the whole map with report_map.",
       tools: ["read", "grep", "find", "ls", "bash", "report_map"],
-      extensions: [REVIEW_TOOLS],
+      ...guard,
+      extensions: [...guard.extensions, REVIEW_TOOLS],
       model: cfg.explorer.model ?? sessionModel(ctx),
       thinking: cfg.explorer.thinking ?? "max",
       maxConcurrent: cfg.maxConcurrent,
+      timeoutMs: cfg.explorer.timeoutSec > 0 ? cfg.explorer.timeoutSec * 1000 : undefined,
+      idleMs: cfg.explorer.idleSec > 0 ? cfg.explorer.idleSec * 1000 : undefined,
       signal: abort.signal,
       // Activity only, never the cartographer's streaming prose: the proposed map arrives
       // via the approve step, and the saved run holds the whole transcript for audit.

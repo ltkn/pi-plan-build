@@ -486,6 +486,12 @@ export function registerBuildLoop(pi: ExtensionAPI) {
       const testCmd = task.test;
       showProgress(ctx, p, `${p.current}: its tests must fail first: ${testCmd}`);
       const r = await withChecking(() => runVerify(testCmd, ctx.cwd, cfg.verifyTimeoutSec, cfg.testOutputCap, signal));
+      if (r.timedOut) {
+        // A command killed by pb's limit never showed the test detecting the defect: it is not a red proof.
+        tp.redCommand = undefined;
+        store.saveProgress(p);
+        return reply(`\`${testCmd}\` hit pb's timeout, so it proves nothing: a command killed for hanging is not a failing test. Make it fail quickly for the missing behaviour, then call pb_tests_red again (the human raises verifyTimeoutSec if it genuinely needs longer).\n\n${r.summary}`);
+      }
       store.event(p.spec, { type: "red", task: p.current, ok: r.ok === false, command: testCmd });
       if (r.ok !== false) {
         // A green run cannot stand on an earlier failure: the tests changed, or the command no longer

@@ -12,7 +12,7 @@ import { buildIntro, coherePrompt, continuePrompt, findingLine, finishSpecPrompt
 import { type ParsedSpec, blockFingerprints, contractChanges, contractHash, parseSpec, removedLines, sectionOf, specChanges, specHash } from "./spec.ts";
 import { KEBAB_NAME } from "./names.ts";
 import { type Finding, type Progress, COHERE_TASK_ID, Store, changedSince, gitHead, now, readEvents } from "./store.ts";
-import { P_ORDER, agree, appendDecision, approveSpec, changedFilesSection, choose, cmd, fitDialog, commands, findModel, instruct, liftPlanning, loadSpec, normSpecArg, planningEdits, sessionLive, pauseBuild, planningWriteNotes, post, reviewPlanningChanges, sessionGone, sessionModel, showProgress, sleep, specCompletions, specOfSession, specRef, repoHeads, repoSnapshots, specStarted, specWriting, standardsFor, syncTasks, tree } from "./kit.ts";
+import { P_ORDER, agree, appendDecision, approveSpec, changedFilesSection, choose, cmd, fitDialog, commands, findModel, instruct, liftPlanning, loadSpec, normSpecArg, planningEdits, planningRepoEdits, sessionLive, pauseBuild, planningWriteNotes, post, reviewPlanningChanges, sessionGone, sessionModel, showProgress, sleep, specCompletions, specOfSession, specRef, repoHeads, repoSnapshots, specStarted, specWriting, standardsFor, syncTasks, tree, currentRepoSnapshots } from "./kit.ts";
 import { whereNext } from "./next.ts";
 import { offerStandards } from "./plan.ts";
 import { dryRunTests, editSpec, readySpecs, showSpec } from "./spec-tools.ts";
@@ -647,15 +647,18 @@ export function registerBuildStart(pi: ExtensionAPI) {
     // bash can write where edit and write are blocked: say what changed as soon as the turn ends,
     // not only when planning stops, so a stray write is caught while its cause is still fresh.
     const session = ctx.sessionManager.getSessionFile();
-    const snapshotAtStart = session && store.planningSessions().includes(session) ? store.planning(session)?.snapshot : undefined;
+    const planning = session && store.planningSessions().includes(session) ? store.planning(session) : undefined;
+    const snapshotAtStart = planning?.snapshot;
     if (!session || !snapshotAtStart) return;
     const current = snapshot(ctx.cwd, "pb: planning turn");
-    const files = current ? planningEdits(ctx.cwd, snapshotAtStart, current.commit).edited : [];
+    const projectFiles = current ? planningEdits(ctx.cwd, snapshotAtStart, current.commit).edited : [];
+    const repoNow = new Map(currentRepoSnapshots(planning?.repoSnapshots ?? [], "pb: planning turn").map((r) => [r.name, r]));
+    const files = [...projectFiles, ...(planning?.repoSnapshots ?? []).flatMap((b) => planningRepoEdits(b, repoNow.get(b.name)).edited)];
     const key = [...files].sort().join("\n");
     if (files.length && planningWriteNotes.get(session) !== key) {
       planningWriteNotes.set(session, key);
       const list = `${files.slice(0, 10).join(", ")}${files.length > 10 ? ` … (+${files.length - 10})` : ""}`;
-      post(`**Changed while planning** — these project files differ from when planning began: ${list}\n\nCommands may write where edits are blocked. Nothing is lost: \`/${cmd("plan")} off\` or the build start offers to keep or restore them.`);
+      post(`**Changed while planning** — these files, in the project or a sibling repository, differ from when planning began: ${list}\n\nCommands may write where edits are blocked. Nothing is lost: \`/${cmd("plan")} off\` or the build start offers to keep or restore them.`);
     } else if (!files.length) planningWriteNotes.delete(session);
   });
 

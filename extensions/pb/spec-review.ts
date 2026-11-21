@@ -118,7 +118,7 @@ export const reviewDoor = (name: string, entry: "build" | "standalone"): ReviewD
  * text changes.
  */
 
-const runSpecReview = async (ctx: ExtensionContext, store: Store, name: string, md: string, door: ReviewDoor): Promise<{ findings: Finding[]; block: boolean; session?: string; prose?: string; ms: number }> => {
+const runSpecReview = async (ctx: ExtensionContext, store: Store, name: string, md: string, door: ReviewDoor): Promise<{ findings: Finding[]; block: boolean; session?: string; prose?: string; ms: number; changed: boolean }> => {
   const cfg = store.config();
   const reviewModel = cfg.specReviewer.model ?? sessionModel(ctx);
   const cwd = ctx.cwd;
@@ -157,13 +157,20 @@ const runSpecReview = async (ctx: ExtensionContext, store: Store, name: string, 
     store.event(name, { type: "spec-review", verdict: "error", hash: specHash(md), head: gitHead(cwd), findings: 0, reported: [], model: reviewModel, thinking: cfg.specReviewer.thinking, session, prose, ms: res.ms, ...runUsage(res) });
     // The reviewer's own words are the only thing the human can act on: a pass that wrote its whole
     // report as prose did the work, and losing it would leave a dead end with nothing to read.
-    return { findings: [], block: true, session, ms: res.ms, ...(prose.trim() ? { prose: cap(prose.trim(), 2000) } : {}) };
+    return { findings: [], block: true, session, ms: res.ms, changed: false, ...(prose.trim() ? { prose: cap(prose.trim(), 2000) } : {}) };
   }
   const block = findings.some((f) => f.priority === "P0");
+  const shared = { hash: specHash(md), head: gitHead(cwd), findings: findings.length, reported: findings, model: reviewModel, thinking: cfg.specReviewer.thinking, session, ms: res.ms, ...runUsage(res) };
+  if (store.readSpec(name) !== md) {
+    // The text moved under the pass: it judged no text that can be built, so it is recorded as "changed", not a
+    // pass/block. Every reuse filter reads only pass/block, so the next build reviews the new text from scratch.
+    store.event(name, { type: "spec-review", verdict: "changed", ...shared });
+    return { findings, block, session, ms: res.ms, changed: true };
+  }
   // The text itself, beside its verdict: an approval of a later text can then show what changed since the review.
   store.writeReviewedSpec(name, md);
-  store.event(name, { type: "spec-review", verdict: block ? "block" : "pass", hash: specHash(md), head: gitHead(cwd), findings: findings.length, reported: findings, model: reviewModel, thinking: cfg.specReviewer.thinking, session, ms: res.ms, ...runUsage(res) });
-  return { findings, block, session, ms: res.ms };
+  store.event(name, { type: "spec-review", verdict: block ? "block" : "pass", ...shared });
+  return { findings, block, session, ms: res.ms, changed: false };
 };
 
 /**
@@ -268,7 +275,7 @@ export const ensureSpecReviewed = async (ctx: ExtensionContext, store: Store, na
   }
   const review = await runSpecReview(ctx, store, name, md, door);
   if (sessionGone(ctx)) return "gone";
-  if (store.readSpec(name) !== md) {
+  if (review.changed || store.readSpec(name) !== md) {
     ctx.ui.notify(`The spec changed while it was under review: run \`${door.retryCmd}\` again and the new text will be reviewed.`, "warning");
     return "changed";
   }
