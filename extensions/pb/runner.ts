@@ -1,14 +1,12 @@
 /**
- * Fresh-context runner: the explorer, the reviewer, the abuse pass, the verifier and the cartographer
- * each run as a separate `pi` process with no history. It only knows what the brief and the repo tell it.
- * Its session is saved (when a directory is given), so you can open the whole run afterwards.
+ * The fresh reviewer runs as a separate `pi` process with no history: it knows only what its brief and the
+ * repository tell it. No fresh run has a shell, so none needs a guard: a run that asks for one is refused.
  */
 import { spawn } from "node:child_process";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import { VERSION } from "@earendil-works/pi-coding-agent";
-import { GUARD_ENV, GUARD_EXTENSION } from "./fresh-guard.ts";
 
 /** MCP is a built-in extension that `--no-extensions` does not stop; Pi 1.0.4 added `--no-mcp` to turn it off. */
 const NO_MCP_FROM = "1.0.4";
@@ -37,22 +35,13 @@ export interface RunOptions {
   extensions?: string[];
   model?: string;
   thinking?: string;
-  /** Cap on concurrent fresh runs, from the config's `maxConcurrent` (0 = uncapped); the PI_PB_MAX_CONCURRENT env var outranks it; unset = uncapped. */
-  maxConcurrent?: number;
-  /**
-   * Wall-clock limit for the spawned run, from the config's `probeTimeoutSec` (0/unset = no limit).
-   * The clock starts once the run holds a concurrency slot, not while it queues: a probe waiting
-   * behind a sibling has not run yet. On expiry the process group is killed like an abort, but the
-   * result says `timedOut` so the caller can name the limit instead of reading as a user stop.
-   */
+  /** Wall-clock limit for the run (0/unset = none); on expiry the process group is killed and `timedOut` says so. */
   timeoutMs?: number;
   /**
    * Stop the run after this long without progress (a tool call or a finished message; streamed text alone is not
    * progress): a run that keeps working is never stopped by it, a stuck one is. Its clock starts with the run's.
    */
   idleMs?: number;
-  /** extra environment for the spawned process (merged over pb's own), e.g. the fresh-guard settings */
-  env?: Record<string, string>;
   signal?: AbortSignal;
   /** Each tool call the fresh model makes, as it happens: the action in words (`describeCall`) and the call itself. */
   onActivity?: (line: string, call: ToolCall) => void;
@@ -93,87 +82,6 @@ export interface RunResult {
   sessionFile?: string;
 }
 
-/**
- * Concurrent fresh runs all land on the same engine, and every admitted
- * prompt holds KV memory for its whole lifetime: cap how many spawned `pi`
- * processes run at once. FIFO queue — queued tasks start as a running
- * sibling exits. pb's built-in default is uncapped; the config's
- * `maxConcurrent` sets a cap (project-level, or machine-wide in
- * ~/.pi/agent/pb/config.json), and the PI_PB_MAX_CONCURRENT env var
- * outranks both; 0 disables the cap.
- */
-const DEFAULT_CONCURRENCY = 0;
-
-function concurrencyLimit(configured?: number): number | null {
-  const raw = process.env.PI_PB_MAX_CONCURRENT?.trim();
-  const envOk = raw !== undefined && raw !== "" && Number.isFinite(Number(raw)) && Number(raw) >= 0;
-  const n = envOk
-    ? Number(raw) // env wins, even against a config value
-    : typeof configured === "number" && Number.isFinite(configured) && configured >= 0
-      ? configured
-      : DEFAULT_CONCURRENCY; // pb's built-in default when neither the env nor the config spoke
-  return n === 0 ? null : Math.max(1, Math.floor(n)); // 0 = uncapped, in every source
-}
-
-let activeRuns = 0;
-/** Callers waiting for a slot; `gone` says a waiter left (aborted) before it could be woken. */
-interface Waiter {
-  wake: () => void;
-  gone: () => boolean;
-}
-const waitingSlots: Waiter[] = [];
-
-/** A freed slot goes to the first waiter still waiting: aborted ones are dropped, not woken. */
-function wakeNextWaiting(): void {
-  while (waitingSlots.length) {
-    const waiter = waitingSlots.shift()!;
-    if (waiter.gone()) continue;
-    waiter.wake();
-    return;
-  }
-}
-
-async function acquireRunSlot(signal?: AbortSignal, configured?: number): Promise<(() => void) | null> {
-  const limit = concurrencyLimit(configured);
-  if (limit === null) return () => {};
-  while (activeRuns >= limit) {
-    if (signal?.aborted) return null;
-    let onAbort: (() => void) | undefined;
-    let leaving = false;
-    // One release wakes exactly one waiter: an aborted one still in the queue would eat
-    // that wakeup and strand everyone behind it, so it leaves — and is skipped meanwhile.
-    const waiter: Waiter = { wake: () => {}, gone: () => leaving || !!signal?.aborted };
-    const queued = new Promise<void>((resolve) => {
-      waiter.wake = resolve;
-      waitingSlots.push(waiter);
-    });
-    const race = signal
-      ? new Promise<never>((_, reject) => {
-          onAbort = () => reject(new Error("stopped while queued"));
-          signal.addEventListener("abort", onAbort, { once: true });
-        })
-      : undefined;
-    try {
-      await (race ? Promise.race([queued, race]) : queued);
-    } catch {
-      leaving = true; // the caller's signal aborted while queued
-      const i = waitingSlots.indexOf(waiter);
-      if (i >= 0) waitingSlots.splice(i, 1);
-      return null;
-    } finally {
-      if (onAbort) signal?.removeEventListener("abort", onAbort);
-    }
-  }
-  activeRuns++;
-  let released = false;
-  return () => {
-    if (released) return;
-    released = true;
-    activeRuns--;
-    wakeNextWaiting();
-  };
-}
-
 function piInvocation(args: string[]): { command: string; args: string[] } {
   // Override for custom installs and for the test suite's mock.
   const override = process.env.PI_PB_PI_COMMAND;
@@ -191,10 +99,6 @@ function piInvocation(args: string[]): { command: string; args: string[] } {
   return { command: "pi", args };
 }
 
-/** A fresh run's tokens and cost as an event records them, in the field names stats read for every role. */
-export const runUsage = (r: RunResult) => ({ input: r.tokens.input, output: r.tokens.output, cacheRead: r.tokens.cacheRead, cacheWrite: r.tokens.cacheWrite, cost: r.cost });
-
-/** One-line live activity for fresh runs: what is being searched, and where. */
 /**
  * A tool call as a person reads it: the tool and its target, paths relative to the project, a shell command
  * without its leading `cd …&&` and capped. "read extensions/pb/store.ts", "grep ReviewState in extensions/pb".
@@ -230,7 +134,7 @@ export function describeCall(call: ToolCall, cwd = ""): string {
   return capped(`${call.name} ${pattern || at}`.trim());
 }
 
-async function runFreshUncapped(o: RunOptions): Promise<RunResult> {
+async function runFreshProcess(o: RunOptions): Promise<RunResult> {
   const tmp = await fs.promises.mkdtemp(path.join(os.tmpdir(), `pi-pb-${o.role}-`));
   const sysFile = path.join(tmp, "system.md");
   const briefFile = path.join(tmp, "brief.md");
@@ -269,7 +173,7 @@ async function runFreshUncapped(o: RunOptions): Promise<RunResult> {
     res.exitCode = await new Promise<number>((resolve) => {
       const inv = piInvocation(args);
       const posix = process.platform !== "win32";
-      const proc = spawn(inv.command, inv.args, { cwd: o.cwd, shell: false, stdio: ["ignore", "pipe", "pipe"], detached: posix, ...(o.env ? { env: { ...process.env, ...o.env } } : {}) });
+      const proc = spawn(inv.command, inv.args, { cwd: o.cwd, shell: false, stdio: ["ignore", "pipe", "pipe"], detached: posix });
       let buf = "";
       let stderr = "";
       let closed = false;
@@ -443,51 +347,7 @@ function sessionFileIn(dir: string, id: string): string | undefined {
   return file ? path.join(dir, file) : undefined;
 }
 
-/** The run's usage in Pi's shape, so a tool that made the call can report it and session totals stay right. */
-export function usageOf(r: RunResult) {
-  const t = r.tokens;
-  return {
-    input: t.input,
-    output: t.output,
-    cacheRead: t.cacheRead,
-    cacheWrite: t.cacheWrite,
-    totalTokens: t.input + t.output + t.cacheRead + t.cacheWrite,
-    cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: r.cost },
-  };
-}
-
-/**
- * Fresh-context runner with the concurrency cap applied: at most
- * PI_PB_MAX_CONCURRENT spawned `pi` processes (the config's `maxConcurrent`
- * when it set a cap; built-in default uncapped) run at once, the rest queue
- * FIFO and start as a running sibling exits. Aborting the caller's signal
- * while queued stops before any process starts.
- */
 export async function runFresh(o: RunOptions): Promise<RunResult> {
-  // A shell in a fresh process has no pb hook: it is safe only through fresh-guard.ts. Refuse the launch rather
-  // than trusting each caller to remember the guard — this is the one place every role passes through.
-  if (o.tools.some((t) => t === "bash" || t === "powershell")) {
-    const settings = o.env?.[GUARD_ENV];
-    if (!o.extensions?.includes(GUARD_EXTENSION) || typeof settings !== "string" || !settings.trim())
-      throw new Error(`A fresh run with a shell must load fresh-guard.ts and pass its settings in ${GUARD_ENV} (spread guarded(role, cwd, store) into the options).`);
-  }
-  const release = await acquireRunSlot(o.signal, o.maxConcurrent);
-  if (release === null) {
-    return {
-      text: "",
-      toolCalls: [],
-      exitCode: 1,
-      cost: 0,
-      turns: 0,
-      tokens: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, peakContext: 0 },
-      ms: 0,
-      aborted: true,
-      timedOut: false,
-    };
-  }
-  try {
-    return await runFreshUncapped(o);
-  } finally {
-    release();
-  }
+  if (o.tools.some((t) => t === "bash" || t === "powershell")) throw new Error(`A fresh run never gets a shell (${o.role} asked for one).`);
+  return runFreshProcess(o);
 }

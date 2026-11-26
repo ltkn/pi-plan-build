@@ -1,343 +1,201 @@
 /**
- * The review: a reviewer reports findings through pb_report_findings in the session you watch; the
- * adversarial pass is a background runFresh on the same frozen brief (see /pb:review). A fresh
- * background call double-checks the blocking ones (P0/P1) against the code before they reach you,
- * since a false P1 costs a whole fix cycle.
- */
-import { fileURLToPath } from "node:url";
-import { VERIFIER_SYSTEM, verifierBrief } from "./prompts.ts";
-import { type RunOptions, runFresh } from "./runner.ts";
-import { verdictAnswers } from "./verdict-answers.ts";
-import type { AcceptanceCheck, AcceptanceCriterion, AcceptanceStatus, Finding, Priority } from "./store.ts";
-
-export const REVIEW_TOOLS = fileURLToPath(new URL("./review-tools.ts", import.meta.url));
-/** What a review pass may do: read the frozen tree and the brief's diff. No shell, so it cannot act on it. */
-const INSPECT = ["read", "grep", "find", "ls"];
-
-export type Verdict = "pass" | "changes_needed" | "unverified" | "none";
-
-export const blocking = (f: Finding) => f.priority === "P0" || f.priority === "P1";
-
-/**
- * What the double check of the blocking findings came to: `checked` of `of` — the findings it holds a usable
- * verdict for, out of the ones it was handed (the parse cannot answer more than it was given, so `checked`
- * never passes `of`). `skipped` is the config's no; `error` is why a run fell short.
- */
-export type Verification = { checked: number; of: number; skipped?: boolean; error?: string };
-
-/**
- * The double check's lines: the mark on the evidence line, the note saying what is reported unconfirmed when
- * the check fell short of the findings it was handed, and `fellShort` for anything else that has to say so —
- * the next step, which sends an unanswered finding back through a full review.
+ * /pb:review: one adversarial pass by a fresh, read-only reviewer (a background `pi` run with read, grep, find,
+ * ls and report_findings, no shell), judged against the brief, the locked tests and the gate. A test gap it
+ * claims is probed before anyone acts on it. The verdict is pb's. After a build, P0/P1 bugs and confirmed gaps
+ * go straight into one fix round in the build session; there is no second review.
  *
- * A run that failed is never a clean check, even when it answered every finding before dying: the failure is
- * the one thing the mark must not hide. A review that never reached the double check (`undefined`) prints no
- * mark and no note and did not fall short.
+ * Without an active change it reviews the uncommitted change of the project and the repositories beside it,
+ * against the intent given (or inferred).
  */
-export function verificationLines(v: Verification | undefined): { mark: string; note?: string; fellShort: boolean } {
-  if (v === undefined) return { mark: "", fellShort: false };
-  if (v.skipped) return { mark: "verifier skipped", fellShort: false };
-  if (v.of === 0) return { mark: "verifier —", fellShort: false };
-  const { checked, of } = v;
-  const failed = v.error?.split("\n")[0];
-  if (!failed && checked >= of) return { mark: "verifier ✓", fellShort: false };
-  const mark = failed ? `verifier ✗ ${checked}/${of}` : `verifier ⚠ ${checked}/${of}`;
-  // A run that answered nothing says the check did not happen; one that answered some says which it left
-  // out; one that answered everything and still failed says the failure and that the check is incomplete.
-  const note = failed
-    ? checked === 0
-      ? `⚠ The second look at the blocking findings couldn't run (${failed}): they are reported unconfirmed.`
-      : checked >= of
-        ? `⚠ The second look at the blocking findings answered ${checked} of ${of}, but its run failed (${failed}): treat the double-check as incomplete.`
-        : `⚠ The second look at the blocking findings reported ${checked} of ${of} blocking findings (${failed}): the other ${of - checked} are reported unconfirmed.`
-    : checked === 0
-      ? "⚠ The second look at the blocking findings reported nothing: they are reported unconfirmed."
-      : `⚠ The second look at the blocking findings reported ${checked} of ${of} blocking findings: the other ${of - checked} are reported unconfirmed.`;
-  return { mark, note, fellShort: true };
-}
+import * as fs from "node:fs";
+import * as path from "node:path";
+import { fileURLToPath } from "node:url";
+import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
+import { type Finding, type ReviewState, STATE_DIR, appendLog, changeDir, now, readGate, writeGate, writeReview } from "./change.ts";
+import { readConfig } from "./config.ts";
+import { autoFixItems, startFixRound } from "./fix.ts";
+import { type GateRepo, type GateResult, gateReport, runGate } from "./gate.ts";
+import { capText, safeLine } from "./markdown.ts";
+import { prepareProbe, runProbe } from "./probe.ts";
+import { REVIEWER_SYSTEM, REVIEW_PROMPT, reviewBrief } from "./prompts.ts";
+import { finalReport, findingsReport, verdictOf } from "./report.ts";
+import { REPORT_TOOL } from "./review-tools.ts";
+import { runFresh } from "./runner.ts";
+import { activeChange, changeRepos, cmd, post, sessionOf } from "./session.ts";
+import { commitTree, diffText, head, projectRepo, siblingRepos, snapshot, treeId } from "./workspace.ts";
 
-/** A criterion the reviewer did not report: missing is not a pass. */
-export interface AcceptanceLine {
-  criterion: AcceptanceCriterion;
-  status: AcceptanceStatus | "not reported";
-  evidence?: string;
-}
+const REVIEW_TOOLS = fileURLToPath(new URL("./review-tools.ts", import.meta.url));
+const REVIEW_DIFF_CHARS = 150_000;
+const REVIEW_IDLE_MS = 15 * 60 * 1000;
+const MAX_FINDINGS = 40;
+const RANK = { P0: 0, P1: 1, P2: 2 } as const;
 
-/** The checklist joined with what the pass reported, including what it left out. */
-export interface AcceptanceCoverage {
-  expected: AcceptanceCriterion[];
-  lines: AcceptanceLine[];
-  met: number;
-  notMet: AcceptanceLine[];
-  notVerified: AcceptanceLine[];
-  missing: AcceptanceLine[];
-  enforced: boolean;
-}
+const isRecord = (v: unknown): v is Record<string, unknown> => !!v && typeof v === "object" && !Array.isArray(v);
+const str = (v: unknown, limit: number) => (typeof v === "string" && v.trim() ? safeLine(v).slice(0, limit) : undefined);
 
-/**
- * Join a spec's checklist with the pass's report. Unknown ids are ignored (a model miscounting can't
- * invent criteria), the last report per id wins, and `met` without evidence degrades to `not verified`.
- */
-export function acceptanceCoverage(expected: AcceptanceCriterion[] | undefined, checks: AcceptanceCheck[] | undefined): AcceptanceCoverage {
-  const list = expected ?? [];
-  const known = new Set(list.map((c) => c.id));
-  const byId = new Map<string, AcceptanceCheck>();
-  for (const check of checks ?? []) {
-    if (!known.has(check.criterion)) continue;
-    byId.set(check.criterion, check);
-  }
-  const lines: AcceptanceLine[] = list.map((criterion) => {
-    const check = byId.get(criterion.id);
-    if (!check) return { criterion, status: "not reported" };
-    const evidence = check.evidence.trim();
-    if (check.status === "met" && !evidence) return { criterion, status: "not verified", evidence: "no evidence supplied" };
-    return { criterion, status: check.status, ...(evidence ? { evidence } : {}) };
-  });
-  const withStatus = (status: AcceptanceLine["status"]) => lines.filter((l) => l.status === status);
-  return {
-    expected: list,
-    lines,
-    met: withStatus("met").length,
-    notMet: withStatus("not met"),
-    notVerified: withStatus("not verified"),
-    missing: withStatus("not reported"),
-    enforced: list.length > 0,
-  };
-}
-
-/**
- * The verdict ladder. Any confirmed P0/P1, or any reported `not met`, means changes needed. A review
- * that leaves any checklist item unverified (reported as such or omitted) gets its own verdict, so
- * silence never reads as a pass. Without a checklist, the old findings-only rule applies.
- */
-export const verdictOf = (findings: Finding[], coverage?: AcceptanceCoverage): Verdict => {
-  if (findings.some(blocking)) return "changes_needed";
-  if (coverage?.enforced) {
-    if (coverage.notMet.length) return "changes_needed";
-    if (coverage.notVerified.length || coverage.missing.length) return "unverified";
-  }
-  return "pass";
-};
-
-/**
- * Normalize what pb_report_findings received: known statuses and criteria only, last entry per id,
- * and no `met` without evidence. With an expected checklist, ids outside it are dropped.
- */
-export function normalizeAcceptance(raw: unknown, expected: AcceptanceCriterion[] = []): AcceptanceCheck[] {
-  const known = expected.length ? new Set(expected.map((c) => c.id)) : undefined;
-  const byId = new Map<string, AcceptanceCheck>();
-  for (const item of Array.isArray(raw) ? raw : []) {
-    const x = item as { criterion?: unknown; status?: unknown; evidence?: unknown };
-    const criterion = typeof x.criterion === "string" ? x.criterion.trim() : "";
-    const status = x.status;
-    if (!criterion || (status !== "met" && status !== "not met" && status !== "not verified")) continue;
-    if (known && !known.has(criterion)) continue;
-    let evidence = typeof x.evidence === "string" ? x.evidence.trim() : "";
-    let normalized: AcceptanceStatus = status;
-    if (normalized === "met" && !evidence) {
-      normalized = "not verified";
-      evidence = "no evidence supplied";
-    }
-    byId.set(criterion, { criterion, status: normalized, evidence });
-  }
-  return [...byId.values()];
-}
-
-/** A pass that answered in prose only: findings are the lines that start with a priority tag (outside fences). */
-export function fromProse(text: string): Finding[] {
-  const lines = text.split("\n");
-  let inFence = false;
+/** The reviewer's report_findings call, validated field by field: what doesn't parse is dropped, never guessed. */
+export function parseFindings(raw: unknown): Finding[] | undefined {
+  if (!isRecord(raw) || !Array.isArray(raw.findings)) return undefined;
   const out: Finding[] = [];
-  for (const line of lines) {
-    if (/^(\s*)```/.test(line)) {
-      inFence = !inFence;
-      continue;
-    }
-    if (inFence) continue;
-    const m = line.match(/^\s*(?:\d+[.)]\s*|[-*]\s*)?\[(P[0-3])\]\s*(.+)$/);
-    if (m) out.push({ priority: m[1] as Priority, title: m[2].trim() });
+  for (const f of raw.findings.slice(0, MAX_FINDINGS)) {
+    if (!isRecord(f)) continue;
+    const priority = f.priority === "P0" || f.priority === "P1" || f.priority === "P2" ? f.priority : undefined;
+    const kind = f.kind === "bug" || f.kind === "gap" ? f.kind : undefined;
+    const title = str(f.title, 600);
+    const fix = str(f.fix, 1200);
+    if (!priority || !kind || !title || !fix) continue;
+    const probe = isRecord(f.probe) && typeof f.probe.file === "string" && typeof f.probe.old === "string" && typeof f.probe.new === "string" ? { file: f.probe.file, old: f.probe.old, new: f.probe.new } : undefined;
+    out.push({
+      id: 0,
+      priority,
+      kind,
+      ...(str(f.file, 300) ? { file: str(f.file, 300) } : {}),
+      ...(typeof f.line === "number" && Number.isInteger(f.line) && f.line > 0 ? { line: f.line } : {}),
+      title,
+      fix,
+      ...(kind === "bug" && str(f.test, 600) ? { test: str(f.test, 600) } : {}),
+      ...(kind === "gap" && probe ? { probe } : {}),
+      status: "open",
+    });
   }
-  return out;
+  return out.sort((a, b) => RANK[a.priority] - RANK[b.priority]).map((f, i) => ({ ...f, id: i + 1 }));
 }
 
-/**
- * A pass that never called pb_report_findings has no trustworthy verdict, however long or tidy its prose:
- * silence is not a clean report. An explicit empty list is still a report — `[]` is defined, `undefined` is not.
- */
-export function unparsedReport(toolFindings: Finding[] | undefined): boolean {
-  return toolFindings === undefined;
-}
-
-/**
- * The double-check: a fresh background call looks at each P0/P1 finding in the code and confirms or rejects
- * it. Only an explicit rejection drops a finding.
- */
-export async function verifyFindings(o: {
-  cwd: string;
-  findings: Finding[];
-  base?: string;
-  /** the frozen diff the findings are judged against */
-  diff?: string;
-  /** the spec's path: the verifier reads it at the source, like the reviewer */
-  specPath?: string;
-  model?: string;
-  thinking?: string;
-  /** Cap on concurrent fresh runs (pb config's maxConcurrent; PI_PB_MAX_CONCURRENT outranks it). */
-  maxConcurrent?: number;
-  signal?: AbortSignal;
-  sessionDir?: string;
-  onActivity?: RunOptions["onActivity"];
-  onUsage?: RunOptions["onUsage"];
-  onSession?: RunOptions["onSession"];
-  onText?: (text: string) => void;
-}): Promise<{ findings: Finding[]; dismissed: { finding: Finding; evidence: string }[]; checked: number; of: number; aborted: boolean; error?: string; sessionFile?: string; tokens: { input: number; output: number; cacheRead: number; cacheWrite: number }; cost: number; ms: number }> {
-  const toCheck = o.findings.filter(blocking);
-  const none = { findings: o.findings, dismissed: [], checked: 0, of: toCheck.length, aborted: false, tokens: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 }, cost: 0, ms: 0 };
-  if (!toCheck.length) return none;
-  const v = await runFresh({
-    cwd: o.cwd,
-    role: "verifier",
-    systemPrompt: VERIFIER_SYSTEM,
-    brief: verifierBrief(toCheck, o.base, o.specPath, o.diff),
-    prompt: "Verify each finding in the attached file; report with report_verdicts.",
-    tools: [...INSPECT, "report_verdicts"],
-    extensions: [REVIEW_TOOLS],
-    model: o.model,
-    thinking: o.thinking,
-    maxConcurrent: o.maxConcurrent,
-    signal: o.signal,
-    sessionDir: o.sessionDir,
-    onActivity: o.onActivity,
-    onUsage: o.onUsage,
-    onSession: o.onSession,
-    onText: o.onText,
+/** The uncommitted change of the project and the repositories beside it, each from its HEAD. */
+function uncommittedRepos(cwd: string): GateRepo[] {
+  return [projectRepo(cwd), ...siblingRepos(cwd)].flatMap((repo) => {
+    const base = head(repo);
+    if (!base) return [];
+    const tree = treeId(repo);
+    return tree && tree !== commitTree(repo, base) ? [{ repo, base }] : [];
   });
-  const t = v.tokens;
-  const usage = { tokens: { input: t.input, output: t.output, cacheRead: t.cacheRead, cacheWrite: t.cacheWrite }, cost: v.cost, sessionFile: v.sessionFile };
-  if (v.aborted) return { ...none, ...usage, aborted: true, ms: v.ms };
-  // Numbers outside 1..toCheck.length are dropped by the parse (the model miscounted; the harness keeps all findings).
-  const answers = verdictAnswers(v.toolCalls, toCheck.length);
-  const rejected = new Map<Finding, string>();
-  for (const [n, answer] of answers) if (answer.verdict === "rejected") rejected.set(toCheck[n - 1], answer.evidence);
-  // A run that failed never reads as agreement, whether or not it got through some of the findings: the
-  // report says it fell short, and everything it did not reject stays.
-  return { ...usage, checked: answers.size, of: toCheck.length, aborted: false, error: v.error, findings: o.findings.filter((f) => !rejected.has(f)), dismissed: [...rejected].map(([finding, evidence]) => ({ finding, evidence })), ms: v.ms };
 }
 
-/**
- * Whether a change stands on ground worth an abuse pass (security, entry points, money, quantities, state),
- * from its spec and its diff: a reason, or undefined. Used with reviewer.security "auto"; deliberately broad.
- */
-export function sensitiveGround(o: { spec?: string; files: string[]; diff: string }): string | undefined {
-  const specBody = (o.spec ?? "").split("\n");
-  let inFence = false;
-  const hasThreats = specBody.some((l) => {
-    if (/^(\s*)```/.test(l)) {
-      inFence = !inFence;
-      return false;
-    }
-    return !inFence && /^##\s+Threats(\s+and\s+abuse)?\s*:?\s*$/i.test(l);
+export function registerReview(pi: ExtensionAPI) {
+  pi.registerCommand(cmd("review"), {
+    description: "Adversarial review of the active change (or of any uncommitted change, against the intent you give): gate first, then one fresh read-only pass; claimed test gaps are probed.",
+    handler: async (args, ctx) => {
+      if (!ctx.isIdle()) return ctx.ui.notify("Pi is busy: wait for the current turn to finish.", "warning");
+      const { config } = readConfig(ctx.cwd);
+      const change = activeChange(ctx.cwd);
+      const status = (t?: string) => ctx.ui.setStatus("pb", t === undefined ? undefined : `pb · ${t}`);
+      let repos: GateRepo[];
+      let gate: GateResult;
+      if (change) {
+        repos = changeRepos(ctx.cwd, change.lock);
+        const state = readGate(ctx.cwd, change.name);
+        const last = state.last;
+        // The gate that just went green judged this very tree: reuse it rather than run the suite again.
+        const unchanged = !!last && repos.every(({ repo }) => last.snapshots[repo.name] && treeId(repo) === commitTree(repo, last.snapshots[repo.name]));
+        if (unchanged && last) gate = last;
+        else {
+          gate = await runGate({ cwd: ctx.cwd, config, repos, lock: change.lock, brief: change.brief, format: false, signal: ctx.signal, onProgress: (t) => status(`gate · ${t}`) });
+          writeGate(ctx.cwd, change.name, { ...state, last: gate });
+        }
+      } else {
+        repos = uncommittedRepos(ctx.cwd);
+        if (!repos.length) return ctx.ui.notify(`Nothing to review: no uncommitted change here or beside it. /${cmd("plan")} <what> starts a change.`, "info");
+        gate = await runGate({ cwd: ctx.cwd, config, repos, format: false, signal: ctx.signal, onProgress: (t) => status(`gate · ${t}`) });
+      }
+
+      const diff = repos
+        .map(({ repo, base }) => {
+          const current = gate.snapshots[repo.name] ?? snapshot(repo, "pb: review");
+          return current ? `${repo.name === "." ? "" : `# repository ${repo.name}\n`}${diffText(repo, base, current)}` : "";
+        })
+        .join("\n");
+      const brief = reviewBrief({
+        title: change?.lock.title ?? "",
+        brief: change ? change.brief : args,
+        lockedTests: change ? [...change.lock.tests.map((t) => t.path), ...change.lock.passingAtLock.map((p) => `(locked while still passing: ${p})`)] : [],
+        gate: gateReport(gate),
+        diff: capText(diff, REVIEW_DIFF_CHARS),
+        notCommitted: !change,
+      });
+      const sessionDir = change ? path.join(changeDir(ctx.cwd, change.name), "sessions") : path.join(ctx.cwd, STATE_DIR, "reviews");
+      fs.mkdirSync(sessionDir, { recursive: true });
+      status("review running");
+      const run = await runFresh({
+        cwd: ctx.cwd,
+        role: "reviewer",
+        systemPrompt: `${REVIEWER_SYSTEM}${config.extra.review ? `\n\nAlso, from your pb config:\n${config.extra.review}` : ""}`,
+        brief,
+        prompt: REVIEW_PROMPT,
+        tools: ["read", "grep", "find", "ls", REPORT_TOOL],
+        extensions: [REVIEW_TOOLS],
+        model: config.reviewer.model ?? (ctx.model ? `${ctx.model.provider}/${ctx.model.id}` : undefined),
+        thinking: config.reviewer.thinking ?? pi.getThinkingLevel(),
+        signal: ctx.signal,
+        idleMs: REVIEW_IDLE_MS,
+        sessionDir,
+        onActivity: (line) => status(`review · ${line}`),
+      });
+      const call = [...run.toolCalls].reverse().find((c) => c.name === REPORT_TOOL);
+      const parsed = call ? parseFindings(call.arguments) : undefined;
+      const findings = parsed ?? [];
+
+      let probes = 0;
+      let stopProbing = false;
+      for (const f of findings) {
+        if (f.kind === "bug") continue;
+        if (!f.probe) {
+          f.status = "lead";
+          f.probeDetail = "the reviewer gave no probe";
+          continue;
+        }
+        if (stopProbing || probes >= config.maxProbes) {
+          f.status = "unprobed";
+          continue;
+        }
+        const prepared = prepareProbe(ctx.cwd, repos, f.probe);
+        if ("invalid" in prepared) {
+          f.status = "lead";
+          f.probeOutcome = "invalid";
+          f.probeDetail = `the probe doesn't apply: ${prepared.invalid}`;
+          continue;
+        }
+        probes++;
+        status(`probing finding ${f.id}`);
+        const lockCommand = change?.lock.commands.find((c) => c.repo === prepared.at.repo.name)?.command;
+        const r = await runProbe({ cwd: ctx.cwd, config, repos, probe: prepared, lockCommand, signal: ctx.signal });
+        f.probeOutcome = r.outcome;
+        f.probeDetail = r.detail;
+        f.status = r.outcome === "confirmed" ? "open" : r.outcome === "disproved" ? "disproved" : "lead";
+        if (r.editedMeanwhile) {
+          stopProbing = true;
+          post(pi, `**pb** · ${prepared.file} changed while a probe was applied, so pb left it as it is and stopped probing. Check that file.`);
+        }
+      }
+      status();
+
+      const verdict = verdictOf({ reported: !!parsed, gateOk: gate.ok, findings });
+      appendLog(ctx.cwd, {
+        type: "review",
+        change: change?.name,
+        verdict,
+        findings: findings.length,
+        probes,
+        confirmed: findings.filter((f) => f.probeOutcome === "confirmed").length,
+        disproved: findings.filter((f) => f.status === "disproved").length,
+        ms: run.ms,
+        outputTokens: run.tokens.output,
+      });
+      const missing = parsed ? "" : `The reviewer never reported${run.error ? ` (${safeLine(run.error).slice(0, 300)})` : run.timedOut ? " (it stopped making progress)" : ""}, so there is no verdict.`;
+
+      if (!change) {
+        post(pi, [`**pb · review of the uncommitted change — ${verdict}**`, ...(missing ? ["", missing] : []), "", gateReport(gate), ...(findings.length ? ["", ...findingsReport(findings)] : []), "", `Next: fix what matters with Pi, then \`/${cmd("review")}\` again, or \`/${cmd("commit")}\`.`].join("\n"));
+        return;
+      }
+      const state: ReviewState = { at: now(), verdict, gateOk: gate.ok, findings };
+      writeReview(ctx.cwd, change.name, state);
+      const items = autoFixItems(findings);
+      const session = sessionOf(ctx);
+      if (config.autoFix && gate.ok && items.length && session && change.active.build === session) {
+        post(pi, [`**pb · review of ${change.name} — ${verdict}**: ${findings.length} finding${findings.length === 1 ? "" : "s"}. Fixing ${items.join(", ")} now, each with a proof.`, "", ...findingsReport(findings)].join("\n"));
+        pi.sendUserMessage(startFixRound(ctx.cwd, change.name, state, items));
+        return;
+      }
+      post(pi, [finalReport(ctx.cwd, change.name), ...(missing ? ["", missing] : [])].join("\n"));
+    },
   });
-  if (hasThreats) return "the spec has Threats and abuse";
-  const words =
-    /\b(auth\w*|login|logout|sign-?in|session|token|jwt|oauth|saml|sso|password|passwd|credential|secret|api[_-]?key|permission|role|acl|polic(y|ies)|grant|privilege|admin|csrf|cors|cookie|crypt\w*|hash\w*|signature|upload|download|payment|billing|invoice|refund|webhook|redirect|sanitiz\w*|escape|exec|eval|deserializ\w*|security|route|router|controller|handler|endpoint|resolver|consumer|listener|job|cron|schedul\w*|amount|price|balance|quantity|stock|discount|coupon|credit|limit|quota|status|retry|transfer|withdraw\w*|email|phone|address|ssn|credit.?card)\b/i;
-  const file = o.files.find((f) => words.test(f.replace(/[/._-]/g, " ")));
-  if (file) return `touches ${file}`;
-  const line = o.diff.split("\n").find((l) => /^[+-](?![+-])/.test(l) && words.test(l.slice(1)));
-  return line ? `the diff mentions "${line.slice(1).trim().match(words)![0]}"` : undefined;
 }
-
-/**
- * A file whose change is prose or tests: docs, the spec and pb's own state, and test sources. A follow-up whose fixes
- * touched only these has nothing new to attack: the spec pass reads them, and checks a changed test was not weakened.
- */
-export const isProseOrTestPath = (file: string): boolean =>
-  /\.(md|mdx|rst|adoc)$/i.test(file) ||
-  /^\.pi\//.test(file) ||
-  /(^|\/)(test|tests|__tests__|__mocks__)\//.test(file) ||
-  /\.(test|spec)\.[cm]?[jt]sx?$/.test(file) ||
-  /(Test|Tests|IT)\.(java|kt)$/.test(file) ||
-  /_test\.(go|py)$|(^|\/)test_[^/]*\.py$/.test(file);
-
-/** A file that is prose only: docs, and the spec and pb's own state under .pi/. */
-export const isProsePath = (file: string): boolean => /\.(md|mdx|rst|adoc)$/i.test(file) || /^\.pi\//.test(file);
-
-/** The part of a unified diff that changes code: each file's block kept only when it is not prose or tests. */
-export const codeOnlyDiff = (diff: string): string =>
-  diff
-    .split(/(?=^diff --git )/m)
-    .filter((block) => {
-      const file = block.match(/^diff --git a\/(\S+) b\//)?.[1];
-      return !file || !isProseOrTestPath(file);
-    })
-    .join("");
-
-/** Noise words for comparing two fixes: shared filler must not count as overlap. */
-const FIX_STOPWORDS = new Set(
-  "a,an,the,to,of,in,on,and,or,for,with,that,this,it,as,at,by,be,is,are,was,were,so,either,neither,not,no,nor,than,then,from,into,over,under,its,their,they,them,you,your,our,will,would,should,could,can,just,only,also,when,what,which,who,how,all,any,each,per,such,via,using,use,add,made,keep,left,still,more,most,between,without,within".split(","),
-);
-
-/** Significant tokens of a fix: lowercased, split on non-alphanumerics and snake_case, filler dropped. */
-const fixTokens = (fix?: string): Set<string> =>
-  new Set((fix ?? "").toLowerCase().split(/[\W_]+/).filter((w) => w.length > 1 && !FIX_STOPWORDS.has(w)));
-
-/** How far apart two reports of one defect may cite it: the spec and adversarial passes point at neighbouring lines. */
-export const MERGE_LINE_WINDOW = 3;
-/** Shared significant fix words, as a share of the shorter fix, that make two nearby findings one defect. */
-const MERGE_FIX_OVERLAP = 0.5;
-/**
- * A lower bar for fixes that also name the same code: two prescriptions for one defect share its identifiers
- * (`sameCommuteId`, `toLowerCase`), while two different remedies at one line share only ordinary words.
- */
-const MERGE_FIX_OVERLAP_WITH_CODE = 0.35;
-const MERGE_SHARED_IDENTIFIERS = 2;
-
-/** The code identifiers a fix names: camelCase, snake_case, dotted or called names, as written. */
-const fixIdentifiers = (fix?: string): Set<string> =>
-  new Set((fix ?? "").match(/\b(?:[a-z]+[A-Z]\w*|[A-Za-z]+_\w+|\w+\.\w+|\w+(?=\())/g) ?? []);
-
-/**
- * Merge findings with the same concrete fix: same file, lines at most MERGE_LINE_WINDOW apart, plus fix
- * prescriptions that substantially overlap (near-duplicate fixes for one defect, e.g. filed twice at
- * different priorities, or by the spec pass and the adversarial pass at neighbouring lines). Keeps the highest priority (with its prescription) and joins titles,
- * so nothing reported is lost — only the duplication. Findings without a file, without a
- * fix, or with genuinely different prescriptions stay split: the model is separately
- * instructed to merge same-defect findings itself (which also covers same defect with a
- * different fix); this backstop catches identical prescriptions the instruction missed.
- */
-export function mergeFindings(findings: Finding[]): Finding[] {
-  const rank = { P0: 0, P1: 1, P2: 2, P3: 3 } as const;
-  const out: Finding[] = [];
-  for (const f of findings) {
-    const ft = fixTokens(f.fix);
-    const same =
-      f.file === undefined
-        ? undefined
-        : out.find((o) => {
-            if (o.file !== f.file) return false;
-            const near = o.line === undefined || f.line === undefined ? o.line === f.line : Math.abs(o.line - f.line) <= MERGE_LINE_WINDOW;
-            if (!near) return false;
-            const ot = fixTokens(o.fix);
-            if (!ft.size || !ot.size) return false;
-            const overlap = [...ft].filter((w) => ot.has(w)).length / Math.min(ft.size, ot.size);
-            if (overlap >= MERGE_FIX_OVERLAP) return true;
-            const oi = fixIdentifiers(o.fix);
-            const sharedCode = [...fixIdentifiers(f.fix)].filter((w) => oi.has(w)).length;
-            return overlap >= MERGE_FIX_OVERLAP_WITH_CODE && sharedCode >= MERGE_SHARED_IDENTIFIERS;
-          });
-    if (!same) {
-      out.push({ ...f });
-      continue;
-    }
-    if (rank[f.priority] < rank[same.priority]) {
-      same.priority = f.priority;
-      same.fix = f.fix;
-    }
-    // A defect the change is responsible for is not outside it, whichever copy was seen first.
-    if (!f.outside) delete same.outside;
-    same.map ??= f.map;
-    if (!same.title.includes(f.title)) same.title = `${same.title} / ${f.title}`;
-  }
-  return out;
-}
-

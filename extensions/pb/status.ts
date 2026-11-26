@@ -1,0 +1,58 @@
+/**
+ * /pb:check runs the gate on demand: on the active change, or on any uncommitted change made with plain Pi
+ * (it never formats your own work there). /pb:status says where the active change stands and what's next.
+ */
+import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
+import { changeState, readActive, readGate, readReview } from "./change.ts";
+import { readConfig } from "./config.ts";
+import { gateReport, runGate } from "./gate.ts";
+import { currentVerdict } from "./report.ts";
+import { activeChange, changeRepos, cmd, post } from "./session.ts";
+import { commitTree, head, projectRepo, siblingRepos, treeId } from "./workspace.ts";
+
+export function registerStatus(pi: ExtensionAPI) {
+  pi.registerCommand(cmd("check"), {
+    description: "Run pb's gate now: on the active change, or on any uncommitted change",
+    handler: async (_args, ctx) => {
+      if (!ctx.isIdle()) return ctx.ui.notify("Pi is busy: wait for the current turn to finish.", "warning");
+      const { config, notes } = readConfig(ctx.cwd);
+      if (notes.length) ctx.ui.notify(`pb config: ${notes.join("; ")}`, "warning");
+      const change = activeChange(ctx.cwd);
+      const repos = change
+        ? changeRepos(ctx.cwd, change.lock)
+        : [projectRepo(ctx.cwd), ...siblingRepos(ctx.cwd)].flatMap((repo) => {
+            const base = head(repo);
+            return base && treeId(repo) !== commitTree(repo, base) ? [{ repo, base }] : [];
+          });
+      if (!repos.length) return ctx.ui.notify("Nothing to check: no uncommitted change here or beside it.", "info");
+      const result = await runGate({ cwd: ctx.cwd, config, repos, lock: change?.lock, brief: change?.brief, format: false, signal: ctx.signal, onProgress: (t) => ctx.ui.setStatus("pb", `pb · gate · ${t}`) });
+      ctx.ui.setStatus("pb", undefined);
+      post(pi, `**pb · check${change ? ` of ${change.name}` : ""}**\n\n${gateReport(result)}`);
+    },
+  });
+
+  pi.registerCommand(cmd("status"), {
+    description: "Where the active change stands, and what's next",
+    handler: async (_args, ctx) => {
+      const active = readActive(ctx.cwd);
+      if (!active) return ctx.ui.notify(`No active change. /${cmd("plan")} <what> starts one; /${cmd("review")} reviews any uncommitted change.`, "info");
+      if (!active.name) return ctx.ui.notify("Planning: the change is locked once you agree with the plan.", "info");
+      const state = changeState(ctx.cwd, active.name);
+      if (!state) return ctx.ui.notify(`${active.name}: its lock is missing or broken.`, "error");
+      const gate = readGate(ctx.cwd, active.name);
+      const review = readReview(ctx.cwd, active.name);
+      const verdict = review ? currentVerdict(review, !!gate.last?.ok) : undefined;
+      const next =
+        state === "locked" ? `/${cmd("build")}` : state === "built" ? `/${cmd("review")}` : state === "fixing" ? "the fix round is running" : verdict === "PASS" ? `/${cmd("commit")}` : `/${cmd("fix")} or /${cmd("commit")}`;
+      post(
+        pi,
+        [
+          `**pb · ${active.name}** — ${state}${verdict ? ` · ${verdict}` : ""}`,
+          gate.last ? gateReport(gate.last).split("\n")[0] : "The gate hasn't run.",
+          ...(review ? [`Findings: ${review.findings.length} (${review.findings.filter((f) => f.status === "open" || f.status === "left").length} open).`] : []),
+          `Next: ${next}.`,
+        ].join("\n"),
+      );
+    },
+  });
+}

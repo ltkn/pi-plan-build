@@ -1,0 +1,23 @@
+words: 193
+
+[pb:fix order-cancel] Fix these review findings, one at a time, in order.
+
+For a bug:
+1. Write a regression test that fails now because of the bug.
+2. Call pb_red with the finding's number and a command that runs that test: pb must see it fail.
+3. Fix the code.
+For a test gap (the code may be right, but nothing tests it):
+1. Write the missing test.
+2. Call pb_probe_check with the finding's number and a command that runs that test: pb breaks the code with the reviewer's probe, and your test must fail, then pass once pb restores the code.
+A finding no test can cover: give the reason in pb_done's `untested`.
+When every finding is handled, call pb_done: pb reruns each proof (it must pass now) and the whole gate.
+
+Findings:
+1. [P1 bug] src/order/cancel.ts:12 — a shipped order can be cancelled
+   Fix: guard the transition with WHERE status = 'PENDING'
+   Test: cancel a shipped order: expect 409
+2. [P2 gap] src/order/cancel.ts:20 — the audit row is never checked
+   Fix: assert the audit row
+   Probe: in src/order/cancel.ts, `audit(order)` → `void 0`
+
+The human's direction: keep the API as it is

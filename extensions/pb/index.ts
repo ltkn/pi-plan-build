@@ -1,80 +1,59 @@
 /**
- * pi-plan-build (pb): plan a feature with Pi, turn it into a spec, build it task by task
- * behind checks the harness runs, and have it reviewed with fresh eyes.
+ * pi-plan-build (pb): plan a change with Pi, lock its acceptance tests, build it behind a gate pb runs, and
+ * have it attacked by a fresh reviewer whose claims are checked before anyone acts on them.
  *
- *   /pb:plan <what you want> plan together; the project's files stay untouched (/pb:plan <spec>: continue one)
- *   /pb:approach [idea]    in planning: hear how Pi would approach it (chat only: no writes, no dialogs)
- *   /pb:compact            planning: write the plan to its spec and reset to it; build: compact to the build's state
- *   /pb:spec [which]       write or revise the spec(s) from the discussion
- *   /pb:build [name]       build a spec in a fresh session (--here: in this one); resumes after a pause
- *   /pb:spec-review [name] the pre-build review on its own: fresh eyes on a ready spec, nothing built
- *   /pb:review [focus]     fresh, independent review against the spec, or of any uncommitted change
- *   /pb:deps [scope]       check dependencies and propose upgrades, as a change of their own
- *   /pb:undo [id]          restore the files, and rewind the conversation, to before a task
- *   /pb:stats [all]        tasks, attempts, checks, tokens and cache per spec
- *   /pb:archive [--force] [name]  move a finished spec out of the way; --force puts an abandoned one away
- *                          without asking or mapping (a live build is refused either way), and the closing
- *                          line names what the tree still holds
- *   /pb:standards [stack]  write the current standards into this project's AGENTS.md (java | vue | rust | plain | yours)
- *   /pb:status             every spec and where it stands
- *   /pb:help [topic]       what to do next
+ *   /pb:plan <what>     plan together; the workspace stays untouched until the plan is locked
+ *   /pb:approach [idea] while planning: how Pi would approach it
+ *   /pb:build [--here]  build the locked change in a fresh session (also resumes a paused build)
+ *   /pb:check           run the gate now, on the change or any uncommitted change
+ *   /pb:review [intent] the adversarial review (of the change, or any uncommitted change)
+ *   /pb:fix [ids]       fix review findings, each proven
+ *   /pb:undo [base]     the change's files back to the last green gate, or the base
+ *   /pb:commit          commit the change, after you confirm in an editor
+ *   /pb:status          where the change stands
  *
- *
- * The implementation is split by role; kit.ts holds the shared machinery, so the trust
- * boundaries (the build's approval gate, the read-only review, the fix numbering) stay
- * legible one module at a time:
- *   plan.ts       /pb:plan, /pb:approach, /pb:deps — the baseline and the planning guard
- *   spec-tools.ts pb_write_spec, pb_update_spec, pb_record_decision and /pb:spec
- *   spec-review.ts the spec review and /pb:spec-review
- *   build-loop.ts a task's handout, checks and next step: pb_task_done, pb_tests_red, the coherence pass
- *   build-start.ts /pb:build: the build-start screen, launching, the pending-build offer, resume
- *   review-flow.ts pb_report_findings, the review passes and /pb:review
- *   fix.ts        pb_fix_done, the fix-lap loop and /pb:fix
- *   hooks.ts      pi's event hooks (compaction, checkpoints, planning protections) and /pb:compact
- *   ask.ts        pb_ask (the one question tool); fresh-tools.ts pb_explore and pb_try
- *   undo.ts       /pb:undo; archive.ts /pb:archive; commit.ts /pb:commit; map-flow.ts the project map
- *   misc.ts       /pb:stats, /pb:standards, /pb:status, /pb:help
+ *   plan.ts planning and pb_lock · build.ts the build session and pb_done · gate.ts the gate · review.ts and
+ *   probe.ts the review and its probes · fix.ts the fix round · workspace.ts every git operation ·
+ *   change.ts the change's state on disk
  */
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
-import { bindKit, refreshAfterCommands, registerNextShortcut } from "./kit.ts";
-import { registerRenderers } from "./render.ts";
-import { registerAsk } from "./ask.ts";
-import { registerArchive } from "./archive.ts";
+import { registerBuild } from "./build.ts";
 import { registerCommit } from "./commit.ts";
 import { registerFix } from "./fix.ts";
-import { registerBuildLoop } from "./build-loop.ts";
-import { registerBuildStart } from "./build-start.ts";
-import { registerSpecReview } from "./spec-review.ts";
-import { registerSpecTools } from "./spec-tools.ts";
-import { registerFreshTools } from "./fresh-tools.ts";
-import { registerHooks } from "./hooks.ts";
-import { registerMapFlow } from "./map-flow.ts";
-import { registerMisc } from "./misc.ts";
 import { registerPlan } from "./plan.ts";
-import { registerReviewFlow } from "./review-flow.ts";
+import { recoverPendingProbe } from "./probe.ts";
+import { registerReview } from "./review.ts";
+import { forgetDispatch, sessionOf, takeDispatch } from "./session.ts";
+import { registerStatus } from "./status.ts";
 import { registerUndo } from "./undo.ts";
-
-export { sessionGone, ASK_DESCRIPTION } from "./kit.ts";
+import { dropPrivateIndexes } from "./workspace.ts";
 
 export default function pb(pi: ExtensionAPI) {
-  bindKit(pi);
-  // Before any module registers a command: each one then refreshes the "where you are, what's next" footer.
-  refreshAfterCommands(pi);
-  registerNextShortcut(pi);
-  registerRenderers(pi);
-  registerHooks(pi);
-  registerAsk(pi);
-  registerFreshTools(pi);
   registerPlan(pi);
-  registerSpecTools(pi);
-  registerBuildLoop(pi);
-  registerSpecReview(pi);
-  registerBuildStart(pi);
-  registerReviewFlow(pi);
+  registerBuild(pi);
+  registerReview(pi);
   registerFix(pi);
-  registerMapFlow(pi);
-  registerArchive(pi);
-  registerCommit(pi);
   registerUndo(pi);
-  registerMisc(pi);
+  registerCommit(pi);
+  registerStatus(pi);
+
+  // The next step after a lock (the build) or a green gate (the review), dispatched once the run that earned it
+  // has settled, exactly as if the human had typed it. A run Esc stopped leaves the choice to whoever pressed it.
+  pi.on("agent_settled", (e, ctx) => {
+    const session = sessionOf(ctx);
+    if (!session) return;
+    const command = takeDispatch(session);
+    if (command && !e.aborted) pi.sendUserMessage(command, { expandPromptTemplates: true });
+  });
+
+  pi.on("session_start", (_e, ctx) => {
+    const note = recoverPendingProbe(ctx.cwd);
+    if (note) ctx.ui.notify(note, "warning");
+  });
+
+  pi.on("session_shutdown", (_e, ctx) => {
+    const session = sessionOf(ctx);
+    if (session) forgetDispatch(session);
+    dropPrivateIndexes();
+  });
 }

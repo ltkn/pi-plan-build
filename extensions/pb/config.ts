@@ -1,0 +1,163 @@
+/**
+ * `.pi/pb/config.json`. A key pb doesn't know is named, never ignored silently, and a value of the wrong
+ * type falls back to its default with a note, so a typo can't switch a check off unnoticed.
+ */
+import * as fs from "node:fs";
+import * as path from "node:path";
+import { PROJECT, SIBLING_NAME } from "./workspace.ts";
+import { STATE_DIR } from "./change.ts";
+
+/** A command setting: "auto" detects it, null disables it, anything else is the command. */
+export type CommandSetting = string | null;
+
+export interface RepoCommands {
+  format: CommandSetting;
+  build: CommandSetting;
+  test: CommandSetting;
+  lint: CommandSetting;
+  /** "auto", or the analyzer commands to run (each gets the changed files appended) */
+  analyzers: "auto" | string[];
+}
+
+export interface RoleModel {
+  model?: string;
+  thinking?: string;
+}
+
+export interface Config {
+  commands: Record<string, RepoCommands>;
+  lock: "auto" | "confirm";
+  autoFix: boolean;
+  maxProbes: number;
+  maxAttempts: number;
+  commandTimeoutSec: number;
+  gateTimeoutSec: number;
+  reviewer: RoleModel;
+  planner: RoleModel;
+  extra: { plan?: string; build?: string; review?: string };
+}
+
+export const DEFAULT_REPO_COMMANDS: RepoCommands = { format: "auto", build: "auto", test: "auto", lint: "auto", analyzers: "auto" };
+
+export const DEFAULT_CONFIG: Config = {
+  commands: {},
+  lock: "auto",
+  autoFix: true,
+  maxProbes: 5,
+  maxAttempts: 3,
+  commandTimeoutSec: 1800,
+  gateTimeoutSec: 1800,
+  reviewer: {},
+  planner: {},
+  extra: {},
+};
+
+const KNOWN = new Set(Object.keys(DEFAULT_CONFIG));
+
+const isRecord = (v: unknown): v is Record<string, unknown> => !!v && typeof v === "object" && !Array.isArray(v);
+
+const commandSetting = (v: unknown, fallback: CommandSetting, key: string, notes: string[]): CommandSetting => {
+  if (v === undefined) return fallback;
+  if (v === null) return null;
+  if (typeof v === "string" && v.trim() && !/[\u0000-\u001F]/.test(v)) return v.trim();
+  notes.push(`${key} must be a command, "auto" or null`);
+  return fallback;
+};
+
+const roleModel = (v: unknown, key: string, notes: string[]): RoleModel => {
+  if (v === undefined) return {};
+  if (!isRecord(v)) {
+    notes.push(`${key} must be an object { model, thinking }`);
+    return {};
+  }
+  const out: RoleModel = {};
+  for (const [k, val] of Object.entries(v)) {
+    if ((k === "model" || k === "thinking") && typeof val === "string" && /^[\w./:-]{1,200}$/.test(val)) out[k] = val;
+    else notes.push(`${key}.${k} is not a model or thinking level pb knows`);
+  }
+  return out;
+};
+
+const seconds = (v: unknown, fallback: number, key: string, notes: string[]) => {
+  if (v === undefined) return fallback;
+  if (typeof v === "number" && Number.isFinite(v) && v >= 0) return Math.floor(v);
+  notes.push(`${key} must be a number of seconds (0 = no limit)`);
+  return fallback;
+};
+
+export function readConfig(cwd: string): { config: Config; notes: string[] } {
+  const notes: string[] = [];
+  const file = path.join(cwd, STATE_DIR, "config.json");
+  let raw: unknown = {};
+  if (fs.existsSync(file)) {
+    try {
+      raw = JSON.parse(fs.readFileSync(file, "utf8"));
+    } catch (e) {
+      notes.push(`config.json is not valid JSON (${(e as Error).message}): pb uses its defaults`);
+      raw = {};
+    }
+  }
+  if (!isRecord(raw)) raw = {};
+  const r = raw as Record<string, unknown>;
+  for (const key of Object.keys(r)) if (!KNOWN.has(key)) notes.push(`unknown key "${key}"`);
+  const commands: Record<string, RepoCommands> = {};
+  if (isRecord(r.commands)) {
+    for (const [repo, value] of Object.entries(r.commands)) {
+      if (repo !== PROJECT && !SIBLING_NAME.test(repo)) {
+        notes.push(`commands."${repo}": a repository is "." or "../<name>"`);
+        continue;
+      }
+      if (!isRecord(value)) {
+        notes.push(`commands."${repo}" must be an object`);
+        continue;
+      }
+      for (const k of Object.keys(value)) if (!(k in DEFAULT_REPO_COMMANDS)) notes.push(`unknown key "commands.${repo}.${k}"`);
+      const analyzers = value.analyzers;
+      commands[repo] = {
+        format: commandSetting(value.format, "auto", `commands."${repo}".format`, notes),
+        build: commandSetting(value.build, "auto", `commands."${repo}".build`, notes),
+        test: commandSetting(value.test, "auto", `commands."${repo}".test`, notes),
+        lint: commandSetting(value.lint, "auto", `commands."${repo}".lint`, notes),
+        analyzers:
+          analyzers === undefined || analyzers === "auto"
+            ? "auto"
+            : Array.isArray(analyzers) && analyzers.every((a) => typeof a === "string" && a.trim())
+              ? analyzers.map((a) => (a as string).trim())
+              : (notes.push(`commands."${repo}".analyzers must be "auto" or a list of commands`), "auto"),
+      };
+    }
+  } else if (r.commands !== undefined) notes.push("commands must be an object keyed by repository");
+  const extra: Config["extra"] = {};
+  if (isRecord(r.extra)) {
+    for (const [k, v] of Object.entries(r.extra)) {
+      if ((k === "plan" || k === "build" || k === "review") && typeof v === "string") extra[k] = v;
+      else notes.push(`extra.${k} is not a role pb knows (plan, build, review)`);
+    }
+  }
+  const lock = r.lock === undefined ? "auto" : r.lock === "auto" || r.lock === "confirm" ? r.lock : (notes.push('lock must be "auto" or "confirm"'), "auto");
+  const autoFix = r.autoFix === undefined ? true : typeof r.autoFix === "boolean" ? r.autoFix : (notes.push("autoFix must be true or false"), true);
+  const count = (key: "maxProbes" | "maxAttempts", min: number) => {
+    const v = r[key];
+    if (v === undefined) return DEFAULT_CONFIG[key];
+    if (typeof v === "number" && Number.isInteger(v) && v >= min && v <= 50) return v;
+    notes.push(`${key} must be a whole number from ${min} to 50`);
+    return DEFAULT_CONFIG[key];
+  };
+  return {
+    config: {
+      commands,
+      lock,
+      autoFix,
+      maxProbes: count("maxProbes", 0),
+      maxAttempts: count("maxAttempts", 1),
+      commandTimeoutSec: seconds(r.commandTimeoutSec, DEFAULT_CONFIG.commandTimeoutSec, "commandTimeoutSec", notes),
+      gateTimeoutSec: seconds(r.gateTimeoutSec, DEFAULT_CONFIG.gateTimeoutSec, "gateTimeoutSec", notes),
+      reviewer: roleModel(r.reviewer, "reviewer", notes),
+      planner: roleModel(r.planner, "planner", notes),
+      extra,
+    },
+    notes,
+  };
+}
+
+export const repoCommands = (config: Config, repo: string): RepoCommands => config.commands[repo] ?? DEFAULT_REPO_COMMANDS;

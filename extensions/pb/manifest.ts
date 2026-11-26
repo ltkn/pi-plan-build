@@ -3,7 +3,6 @@
  * stack and commands. The project's files are untrusted input: a pipe or device planted under a
  * manifest's name must not hang a command, and a huge file must not be read whole.
  */
-import { execFileSync } from "node:child_process";
 import * as fs from "node:fs";
 import * as path from "node:path";
 
@@ -57,7 +56,7 @@ export function packageScript(cwd: string, name: string): string | undefined {
   return typeof script === "string" && script.trim() && !/no (test|lint) specified/.test(script) ? script : undefined;
 }
 
-/* ------------------------------------- dependencies a change adds ------------------------------------- */
+/* ------------------------------------- dependencies a manifest declares ------------------------------------- */
 
 const sectionKeys = (text: string, isSection: (header: string) => boolean) => {
   const names: string[] = [];
@@ -141,28 +140,8 @@ export function dependenciesIn(file: string, text: string): string[] {
   return [];
 }
 
-/** At most this many changed manifests are compared: a change touching more is not a dependency question. */
-const MANIFEST_LIMIT = 50;
+/** A manifest whose dependencies pb compares (`dependenciesIn` reads each of these). */
+export const isDependencyManifest = (file: string): boolean => /^(package\.json|Cargo\.toml|go\.mod|pom\.xml|build\.gradle(\.kts)?|pyproject\.toml|requirements[\w.-]*\.txt)$/.test(path.basename(file));
 
-/**
- * The dependencies a change adds, per manifest: each changed manifest's names now, minus its names at `base`
- * (a manifest new since then counts every name it declares). Read through readManifest, and from git with a
- * bounded output and time, so a hostile file can neither hang the review nor fill it.
- */
-export function addedDependencies(cwd: string, base: string | undefined, changed: string[]): { file: string; names: string[] }[] {
-  const out: { file: string; names: string[] }[] = [];
-  for (const file of changed.filter(isDependencyManifest).slice(0, MANIFEST_LIMIT)) {
-    let before = "";
-    try {
-      before = execFileSync("git", ["show", `${base ?? "HEAD"}:${file}`], { cwd, encoding: "utf8", maxBuffer: MANIFEST_BYTES * 2, timeout: 5000, stdio: ["ignore", "pipe", "ignore"] });
-    } catch {
-      before = ""; // new since the base
-    }
-    const had = new Set(dependenciesIn(file, before));
-    const names = [...new Set(dependenciesIn(file, readManifest(path.join(cwd, file)) ?? ""))].filter((n) => !had.has(n));
-    if (names.length) out.push({ file, names });
-  }
-  return out;
-}
-
-const isDependencyManifest = (file: string) => /^(package\.json|Cargo\.toml|go\.mod|pom\.xml|build\.gradle(\.kts)?|pyproject\.toml|requirements[\w.-]*\.txt)$/.test(path.basename(file));
+/** A lockfile: its change means installed versions moved. */
+export const isLockfile = (file: string): boolean => /^(package-lock\.json|npm-shrinkwrap\.json|pnpm-lock\.yaml|yarn\.lock|bun\.lockb?|Cargo\.lock|poetry\.lock|uv\.lock|Pipfile\.lock|go\.sum|gradle\.lockfile)$/.test(path.basename(file));

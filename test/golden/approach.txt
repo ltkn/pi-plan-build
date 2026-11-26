@@ -1,27 +1,20 @@
-words: 310
+words: 212
 
 [pb:approach]
 
 Infer the idea from our discussion (usually there is just one). If several are on the table, expand each briefly, compare them, and recommend one with why.
 
-Ground it first: the files and roles involved, the existing code to imitate (by path, not pasted), and the constraints found. Check the project map in AGENTS.md first: its whole-project headings, then the area notes its "Area notes" list names for the folders you touch (each is that folder's AGENTS.md); explore only what they don't answer. Broad questions go to pb_explore, anything needing running code to pb_try. Don't change the project's files.
+Ground it first: the files and roles involved, the existing code to imitate (by path, not pasted), and the constraints found. Check the project map in AGENTS.md first, if it has one: its whole-project headings, then the area notes for the folders you touch; explore only what they don't answer. Don't change the project's files.
 
 Reply with exactly:
 
 - Understanding — the change in 2–3 sentences.
 - Approach — the seams as they must end up (signatures, API with errors, data and migrations, events, which side owns each); everything behind them is left to the build.
 - Non-goals — each as "Not doing X, because …", plus what stays untouched.
-- Test strategy — the behaviours to prove (abuse cases included), red-proofable; no tasks.
+- Acceptance tests — the behaviours the lock would prove, through the real entry point, abuse cases included.
 - Alternatives — each defined fully before it is rejected: what it is, pros/cons, then why not.
 - Risks — only what applies from the walk.
 - Assumptions — each marked as such, to confirm.
-- Open questions — undecided, each with its options and your recommendation. List them only: do not call pb_ask.
+- Open questions — undecided, each with its options and your recommendation.
 
-No code, no task breakdown; keep it in proportion to the change.
-
-End your reply with this block, verbatim:
-
-**What now** — the plan is ready to discuss, nothing is built yet
-- Steer it in words: agree, disagree, or answer its questions. Example: *"go with option B, but keep the old endpoint"*
-- `/pb:build` — writes the spec, has it reviewed, and builds it in a fresh session
-- `/pb:spec` — only writes the spec, to read it before anything is built · more: `/pb:help plan`
+No code; keep it in proportion to the change.

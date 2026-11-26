@@ -1,0 +1,24 @@
+words: 75
+
+# Change: Admins can cancel a pending order
+
+## Brief
+# Admins can cancel a pending order
+
+## Goal
+A pending order can be cancelled by an admin; any other order refuses with 409.
+
+## Decisions
+- 409 for a non-pending order: the client shows its message.
+
+## Locked acceptance tests (proven by pb)
+- src/order/cancel.test.ts
+- ../web/src/cancel.test.ts
+
+## The gate
+Gate: GREEN
+
+## The change (its diff from the base)
+```diff
++ cancel()
+```

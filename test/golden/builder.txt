@@ -1,0 +1,28 @@
+words: 260
+
+[pb:build order-cancel] Build this change. The plan is settled: the brief says what and why, and the locked acceptance tests define done.
+
+# Admins can cancel a pending order
+
+## Goal
+A pending order can be cancelled by an admin; any other order refuses with 409.
+
+## Decisions
+- 409 for a non-pending order: the client shows its message.
+
+Locked acceptance tests (read-only; they must pass):
+- src/order/cancel.test.ts
+- ../web/src/cancel.test.ts
+Run them: `npx vitest run src/order/cancel.test.ts`
+Run them in ../web: `npx vitest run src/cancel.test.ts`
+
+Contract fixtures (locked; both sides use the same file):
+- fixtures/order.json = ../web/fixtures/order.json
+
+How to work:
+- Read the Pointers, then the tests; reuse what the codebase already has, and follow the engineering standards in AGENTS.md.
+- Make the locked tests pass, and keep the project's own build, tests and lint green. Add your own tests where the change needs more than the acceptance tests prove.
+- Edit an existing file with `edit`: pb refuses a `write` that rewrites an existing file of more than 200 lines.
+- A locked test you believe is wrong: call pb_lock_change with the test, its new content and why, then carry on with the rest. The human decides when you call pb_done. Never work around a locked test.
+- Don't ask questions: take the sensible reading, and name what you assumed when you call pb_done.
+- When you believe it's done, call pb_done. pb formats, builds, runs the tests, lint, analyzers and its own checks, and sends every failure back at once, so don't run the full suite yourself first.

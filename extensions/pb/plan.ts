@@ -1,335 +1,302 @@
-/** The planning flow: /pb:plan, /pb:approach, /pb:deps, the baseline, and the planning protections. */
+/**
+ * Planning: /pb:plan and /pb:approach, the planner's role on every planning turn, the guard that keeps
+ * planning from changing the workspace, and pb_lock, which turns the agreed plan into a brief and locked,
+ * red acceptance tests, then dispatches the build. Agreeing the plan in the conversation is the approval.
+ */
+import * as fs from "node:fs";
 import * as path from "node:path";
-import type {
-  ExtensionAPI,
-  ExtensionCommandContext,
-  ExtensionContext
- } from "@earendil-works/pi-coding-agent";
-import { inWorktree, snapshot } from "./checkpoint.ts";
-import { approachPrompt, continuePlanPrompt, depsPrompt, planPrompt } from "./prompts.ts";
-import { missingPaths, readMap } from "./map.ts";
-import { blockFingerprints, parseSpec, setStatus } from "./spec.ts";
+import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
+import { type Active, type LockedFile, appendLog, changeDir, clearActive, liveElsewhere, now, readActive, readLock, sha256, writeActive, writeBrief, writeLock } from "./change.ts";
+import { runCommand } from "./command.ts";
+import { readConfig } from "./config.ts";
+import { isTestPath } from "./diff-checks.ts";
+import { runTests } from "./gate.ts";
+import { safeBlock, safeLine } from "./markdown.ts";
 import { KEBAB_NAME } from "./names.ts";
-import { agentDir, findStandards, isUserTemplate, presetNote, projectStack, sectionFor, usesDatabase, writeStandards } from "./standards.ts";
-import { type VerifyResult, Store, cap, gitHead, now } from "./store.ts";
-import { dependencyCommands, runVerify } from "./verify.ts";
-import { MODEL_ARG_CAP, baselineSessions, cmd, commands, instruct, liftPlanning, noSnapshotWarning, normSpecArg, planTitle, post, reviewPlanningChanges, runtime, sessionGone, sessionModel, specCompletions, stackLabel, standardsFor, syncTasks, applyPlanner, plannerSettings, specRepoSnapshots } from "./kit.ts";
-import { unfinishedPhase } from "./phase.ts";
+import { PLANNER_SECTION, approachPrompt, planPrompt, plannerSection } from "./prompts.ts";
+import { Type } from "./schema.ts";
+import { cmd, dispatchAfterRun, post, roleOf, sessionOf } from "./session.ts";
+import { remoteWriteRefusal, suspiciousCommand } from "./shell-rules.ts";
+import { stackCommands } from "./stack.ts";
+import { type Located, type Repo, PROJECT, absolutePath, changedFiles, locate, parseShownPath, projectRepo, repoByName, shownPath, siblingRepo, siblingRepos, snapshot, treeId } from "./workspace.ts";
 
-export const offerStandards = async (ctx: ExtensionContext, store: Store) => {
-  if (!ctx.hasUI || store.asked("standards")) return;
-  const found = findStandards(ctx.cwd);
-  const stack = projectStack(ctx.cwd);
-  const database = usesDatabase(ctx.cwd);
-  const shared = !!found && path.dirname(found.file) !== path.resolve(ctx.cwd);
-  // A shared section is enough unless this project's own adds to it (a stack's or the database's
-  // rules, which a shared section must never carry): then the project is offered its own.
-  if (found && !(shared && (stack || database) && !sectionFor(stack, database).includes(found.text))) return;
-  store.markAsked("standards");
-  const HERE =
-    stack === "vue"
-      ? "Add pb's frontend standards to this project's AGENTS.md"
-      : stack && isUserTemplate(stack)
-        ? `Add your ${stack} standards to this project's AGENTS.md`
-        : "Add pb's engineering standards to this project's AGENTS.md";
-  const ALL = `Add them to ${path.join(agentDir(), "AGENTS.md")} (all projects)`;
-  const covers =
-    stack && isUserTemplate(stack)
-      ? `your ${stack} template`
-      : `quality, no overengineering, dependencies, comments without history, tests, security${stack === "vue" ? ", the page's role, backend refusals, browser security, Vue" : `${database ? ", database consistency" : ""}${stack === "java" ? ", Java 25" : stack === "rust" ? ", Rust" : ""}`}`;
-  const title = found
-    ? `This project only gets the standards in ${found.file}, not its own (${stackLabel(stack)}). Pi loads both files, so that section stays in force next to this project's: keep the shared AGENTS.md free of stack-specific rules`
-    : `Engineering standards (${covers})${presetNote(stack) ? `. ${presetNote(stack)}` : ""}`;
-  const choice = await ctx.ui.select(title, stack || database ? [HERE, "No thanks"] : [HERE, ALL, "No thanks"]);
-  if (choice !== HERE && choice !== ALL) return;
-  const file = choice === HERE ? path.join(ctx.cwd, "AGENTS.md") : path.join(agentDir(), "AGENTS.md");
-  writeStandards(file, stack, choice === HERE && database);
-  ctx.ui.notify(`Added to ${file}${stack ? ` (${stackLabel(stack)})` : ""}. Pi loads them into every session from now on. /${cmd("standards")} rewrites pb's section, so a change of yours inside it lasts until then${presetNote(stack) ? `; ${presetNote(stack)}` : "."}`, "info");
-};
+const MAX_TEST_FILES = 12;
+const MAX_FIXTURES = 6;
+const MAX_FILE_CHARS = 300_000;
+const MAX_BRIEF_CHARS = 40_000;
+const MAX_RED_ROUNDS = 2;
 
-/** Continue planning a spec in a fresh session, seeded from it: clean context, exact checkpoint. */
+/** Apply the configured planner model and thinking, when set and known to Pi. */
+async function applyPlannerModel(pi: ExtensionAPI, ctx: ExtensionContext, planner: { model?: string; thinking?: string }) {
+  if (planner.thinking) pi.setThinkingLevel(planner.thinking as Parameters<ExtensionAPI["setThinkingLevel"]>[0]);
+  if (!planner.model) return;
+  const [provider, ...rest] = planner.model.split("/");
+  const model = rest.length ? ctx.modelRegistry.find(provider, rest.join("/")) : undefined;
+  if (model) await pi.setModel(model);
+  else ctx.ui.notify(`pb: planner.model "${planner.model}" is not a model Pi knows (provider/id).`, "warning");
+}
+
+/** The files a lock wrote, removed again when the lock doesn't go through, so planning leaves the tree as it was. */
+class Written {
+  private files: string[] = [];
+  private dirs: string[] = [];
+
+  write(file: string, content: string) {
+    const created = fs.mkdirSync(path.dirname(file), { recursive: true });
+    if (created) this.dirs.push(created);
+    fs.writeFileSync(file, content, { flag: "wx" });
+    this.files.push(file);
+  }
+
+  rollback() {
+    for (const f of this.files) fs.rmSync(f, { force: true });
+    for (const d of this.dirs.reverse()) fs.rmSync(d, { recursive: true, force: true });
+    this.files = [];
+    this.dirs = [];
+  }
+}
+
+interface LockFile {
+  at: Located;
+  shown: string;
+  content: string;
+}
 
 export function registerPlan(pi: ExtensionAPI) {
-  const startBaseline = (ctx: ExtensionContext, store: Store, command: string, say?: (content: string) => void): boolean => {
-    const session = ctx.sessionManager.getSessionFile();
-    // One baseline per session: re-planning here reuses the one in flight, a second planning session gets its own.
-    if (session) {
-      if (baselineSessions.has(session)) return false;
-      baselineSessions.add(session);
-    }
-    const origin = session;
-    const cfg = store.config();
-    const head = gitHead(ctx.cwd);
-    // Outside git there is no worktree to isolate the run: it shares the working copy, so its
-    // artifacts (coverage, caches) may show up as planning changes — reviewPlanningChanges will list them.
-    if (!head) ctx.ui.notify("Not a git repo, so the baseline runs in the working copy; its test artifacts may show as planning changes.", "warning");
-    // In a worktree at the captured HEAD: the planner's own builds in the working copy can't collide with it.
-    // Lint and the project's own checks ride along, so a red final gate never surprises: red there
-    // warns (it never blocks alone), red suite blocks via the usual question.
-    const { lintCmd, extraCmds } = commands(ctx.cwd, store);
-    runtime.checking += 1;
-    void inWorktree(
-      ctx.cwd,
-      async (dir) => {
-        const r = await runVerify(command, dir, cfg.verifyTimeoutSec, cfg.testOutputCap);
-        const lint = lintCmd ? await runVerify(lintCmd, dir, cfg.verifyTimeoutSec, cfg.testOutputCap) : null;
-        const extra: VerifyResult[] = [];
-        for (const cmd of extraCmds) extra.push(await runVerify(cmd, dir, cfg.verifyTimeoutSec, cfg.testOutputCap));
-        return { r, lint, extra };
-      },
-      head ?? "HEAD",
-    )
-      .then(({ r, lint, extra }) => {
-        store.saveBaseline({ ...r, head, lint, extra }, origin ?? undefined);
-        const poster =
-          say ??
-          ((content: string) => {
-            try {
-              if (ctx.sessionManager.getSessionFile() !== origin) return;
-            } catch {
-              return;
-            }
-            post(content);
-          });
-        try {
-          const extras = [...(lint ? [`lint \`${lintCmd}\` → ${lint.summary.split("\n")[0]}`] : []), ...extra.map((e) => `\`${e.command}\` → ${e.summary.split("\n")[0]}`)];
-          poster(
-            `**Baseline** (the test suite on the last commit): ${r.ok ? r.summary : `${r.summary}\n\nThe final check runs the whole suite, so it fails until this is fixed.`}${extras.length ? `\n\nAlso ran for the final gate:\n- ${extras.join("\n- ")}` : ""}`,
-          );
-        } catch {
-          // the session was replaced meanwhile: baseline.json still has the result
-        }
-      })
-      .finally(() => {
-        runtime.checking -= 1;
-        if (session) baselineSessions.delete(session);
-      });
-    return true;
-  };
-
-  /** Why pb can't list what changed while planning when no snapshot was taken. */
-
-  const warnStaleMap = (ctx: ExtensionContext) => {
-    const gone = missingPaths(ctx.cwd, readMap(ctx.cwd));
-    if (gone.length)
-      ctx.ui.notify(
-        `The project map in AGENTS.md names ${gone.length} path(s) that no longer exist (${gone.slice(0, 3).join(", ")}${gone.length > 3 ? ", …" : ""}): /${cmd("map")} refreshes it.`,
-        "warning",
-      );
-  };
-
-  /** Start planning mode for this session (the snapshot shows later what changed while it was on). */
-
-  const startPlanning = (ctx: ExtensionContext, store: Store, request?: string): boolean => {
-    const session = ctx.sessionManager.getSessionFile();
-    if (!session) {
-      // Every planning guard keys off the session file (edit/write block, undo snapshots, checkpointing): without it,
-      // "the project's files stay untouched" would be a promise pb can't keep, so planning doesn't start.
-      ctx.ui.notify("No session file for this session, so the planning protections can't run. Start Pi with a saved session and try again.", "error");
-      return false;
-    }
-    const planning = store.planning(session);
-    const existing = planning?.snapshot;
-    const checkpoints = store.config().checkpoints;
-    const snap = existing ? undefined : checkpoints ? snapshot(ctx.cwd, "pb: start of planning") : undefined;
-    const names = [...new Set(store.specNames().flatMap((n) => parseSpec(store.readSpec(n) ?? "").spec?.repos ?? []))];
-    const repos = planning?.repoSnapshots ?? (checkpoints ? specRepoSnapshots(ctx.cwd, names, "pb: start of planning") : []);
-    // The verbatim request is recorded (an explicit arg wins, otherwise whatever is already there survives),
-    // so the checkpoint summary keeps what was asked even after a long discussion.
-    store.setPlanning(session, true, existing ?? snap?.commit, request ?? planning?.request, repos);
-    store.detachSession(session);
-    ctx.ui.setWidget("pb-plan", ["planning · /pb:plan off"]);
-    if (!existing && !snap?.commit) ctx.ui.notify(noSnapshotWarning(checkpoints), "warning");
-    return true;
-  };
-
-  /**
-   * Files that changed in the project while this session was planning (bash can write where edit and
-   * write are blocked). Asks whether to keep or restore them; false = cancel.
-   */
-
-  const continuePlan = async (ctx: ExtensionCommandContext, store: Store, name: string) => {
-    let md = store.readSpec(name)!;
-    const oldSession = ctx.sessionManager.getSessionFile();
-    // Files the old planning session's bash wrote are reviewed before we move on.
-    if (!(await reviewPlanningChanges(ctx, store))) return;
-    // A finished plan reopened: the spec says so while it is replanned, or the next /pb:build would build it mid-replan.
-    if (parseSpec(md).spec?.status === "ready") {
-      const reopened = setStatus(md, "planning");
-      if (parseSpec(reopened).spec) {
-        md = reopened;
-        store.writeSpec(name, md);
-        store.event(name, { type: "spec", update: "status", status: "planning" });
-        ctx.ui.notify(`\`${name}\` was Status: ready; set back to planning while we replan it.`, "info");
-      }
-    }
-    // The new session plans on the planner's settings: the old session's planning run already chose them;
-    // otherwise they are chosen now. The handover carries them over, and the new record what to put back.
-    const planner =
-      store.planning(oldSession ?? "")?.planner ??
-      plannerSettings({ thinking: pi.getThinkingLevel() as string | undefined, model: sessionModel(ctx) }, store.config().planner);
-    store.setCarry({ model: planner.appliedModel ?? sessionModel(ctx), thinking: planner.appliedThinking ?? (pi.getThinkingLevel() as string | undefined), spec: name, parent: oldSession ?? undefined });
-    let newSessionFile: string | undefined;
-    const result = await ctx.newSession({
-      parentSession: oldSession,
-      setup: async (sm) => {
-        sm.appendSessionInfo(`plan: ${name}`);
-      },
-      withSession: async (c) => {
-        // Only `c` from here on: the captured pi and ctx belong to the replaced session.
-        // Snapshot here, in the new session's working copy: the old session's tree may differ.
-        const ns = new Store(c.cwd);
-        const checkpoints = ns.config().checkpoints;
-        const snap = checkpoints ? snapshot(c.cwd, "pb: start of planning") : undefined;
-        const repos = checkpoints ? specRepoSnapshots(c.cwd, parseSpec(md).spec?.repos ?? [], "pb: start of planning") : [];
-        const session = c.sessionManager.getSessionFile();
-        newSessionFile = session ?? undefined;
-        if (session) {
-          ns.setPlanning(session, true, snap?.commit, store.planning(oldSession ?? "")?.request, repos);
-          ns.setPlannerSettings(session, planner);
-        }
-        if (session) c.ui.setWidget("pb-plan", ["planning · /pb:plan off"]);
-        if (!snap?.commit) c.ui.notify(noSnapshotWarning(checkpoints), "warning");
-        // Same staleness check as /pb:plan: the map may have rotted since the old session.
-        warnStaleMap(c);
-        if (session) ns.markSeen(name, session, blockFingerprints(md)); // seeded with the spec: it has seen it
-        const p = ns.progress(name);
-        if (p) ns.saveProgress({ ...p, writtenIn: session });
-        else {
-          const parsed = parseSpec(md).spec;
-          if (parsed && session) ns.saveProgress({ spec: name, phase: "written", writtenIn: session, tasks: syncTasks(parsed, []), edited: false, updatedAt: now() });
-        }
-        // A fresh session gets a fresh baseline, not the previous session's result.
-        const { cfg, testCmd } = commands(c.cwd, ns);
-        const baseline = cfg.baseline && !!testCmd;
-        if (baseline) startBaseline(c, ns, testCmd!, (content) => c.sendMessage({ customType: "pb", content, display: true }, { triggerTurn: false }));
-        await c.sendMessage(
-          {
-            customType: "pb",
-            content: `▶ Planning **${name}** on, from ${ns.rel("specs", name, "spec.md")} (the project's files stay untouched).${baseline ? ` Running \`${testCmd}\` in the background for a baseline.` : ""}\nThis session: "plan: ${name}" · back to it with /resume, or \`pi --session ${c.sessionManager.getSessionId()}\` · \`/${cmd("plan")}\` off ends planning`,
-            display: true,
-          },
-          { triggerTurn: false },
-        );
-        void c.sendMessage({ customType: "pb-instruction", content: continuePlanPrompt(name, md, ""), display: false }, { triggerTurn: true });
-      },
-    }).catch((e) => {
-      store.clearCarry(); // a throw must not leave the handover behind either
-      throw e;
-    });
-    if (result.cancelled) {
-      store.clearCarry(); // its handover must not leak into a later, unrelated new session
-      if (!sessionGone(ctx)) ctx.ui.notify("Cancelled.", "info");
-      return;
-    }
-    if (oldSession && newSessionFile && oldSession !== newSessionFile && store.planning(oldSession) && store.specsOfPlanning(oldSession).length === 0) {
-      store.setPlanning(oldSession, false);
-    }
-  };
-
   pi.registerCommand(cmd("plan"), {
-    description: "Plan something with Pi: /pb:plan <describe what you want to build or change, in your own words>, or /pb:plan <spec> to continue planning a spec in a fresh session. Pi can run anything to investigate but won't touch the project's files. /pb:plan off ends that",
-    getArgumentCompletions: (prefix: string) => [{ value: "off", label: "off" }, ...specCompletions(prefix)].filter((c) => c.value.startsWith(prefix)),
+    description: "Plan a change with Pi. The project's files stay untouched; agreeing the plan locks its acceptance tests and starts the build.",
     handler: async (args, ctx) => {
-      const arg = args.trim();
-      const store = new Store(ctx.cwd);
-      const session = ctx.sessionManager.getSessionFile();
-      if (arg === "off") {
-        if (!session || !store.planningSessions().includes(session)) return ctx.ui.notify("Not in planning mode.", "info");
-        if (!(await liftPlanning(ctx, store))) return;
-        return ctx.ui.notify("Planning mode off: Pi can change the project's files again.", "info");
+      const what = args.trim();
+      if (!what) return ctx.ui.notify(`What do you want to change? /${cmd("plan")} <what>`, "warning");
+      if (!ctx.isIdle()) return ctx.ui.notify("Pi is busy: wait for the current turn to finish.", "warning");
+      const session = sessionOf(ctx);
+      if (!session) return ctx.ui.notify("pb needs a saved session to plan in.", "warning");
+      const active = readActive(ctx.cwd);
+      if (active && liveElsewhere(active, session)) return ctx.ui.notify(`Another Pi process is working on ${active.name ?? "a plan"} in this project.`, "warning");
+      if (active?.name) {
+        if (!ctx.hasUI) return ctx.ui.notify(`${active.name} is still active: commit it with /${cmd("commit")} first.`, "warning");
+        const ok = await ctx.ui.confirm(`Start a new plan?`, `${active.name} is still active. A new plan leaves its files as they are, and pb stops tracking it.`);
+        if (!ok) return;
       }
-      if (!arg)
-        return ctx.ui.notify(`Describe what you want, in your own words, e.g.\n/${cmd("plan")} let admins cancel an order while it is still pending, and notify the customer`, "warning");
-      if (KEBAB_NAME.test(arg) && store.readSpec(arg)) {
-        const phase = store.progress(arg)?.phase ?? "written";
-        if (phase === "written") {
-          if (!ctx.isIdle()) return ctx.ui.notify("Pi is busy. Wait for the current turn to finish.", "warning");
-          return continuePlan(ctx, store, arg);
-        }
-        const next = unfinishedPhase(phase)
-          ? `\`/${cmd("build")} ${arg}\` continues the unfinished build, \`/${cmd("spec")} ${arg}\` revises its spec`
-          : `\`/${cmd("review")} ${arg}\` reviews it, \`/${cmd("spec")} ${arg}\` revises its spec`;
-        return ctx.ui.notify(
-          `\`${arg}\` is not being planned (its phase is ${phase}): ${next}. To plan something new, describe it in your own words.`,
-          "warning",
-        );
-      }
-      // A near-miss spec name silently starting a new plan costs a duplicate spec downstream:
-      // redirect in the same style as the phase-mismatch message above.
-      const near = normSpecArg(arg);
-      if (near !== arg && near !== "off" && KEBAB_NAME.test(near)) {
-        const hit = store.specNames().filter((n) => n === near);
-        if (hit.length === 1 && store.readSpec(hit[0])) {
-          return ctx.ui.notify(
-            `\`${arg}\` isn't a spec name (spec names are lowercase with hyphens). Did you mean \`${hit[0]}\`? \`/${cmd("plan")} ${hit[0]}\` continues it; to plan something new, describe it in your own words.`,
-            "warning",
-          );
-        }
-      }
-      // A name makes the planning session easy to find again in /resume, e.g. after a crash.
-      if (!ctx.isIdle()) return ctx.ui.notify("Pi is busy. Wait for the current turn to finish.", "warning");
-      const title = planTitle(arg);
-      const { cfg, testCmd } = commands(ctx.cwd, store);
-
-      await offerStandards(ctx, store);
-
-      // After the standards offer: its AGENTS.md isn't a change made while planning.
-      if (!startPlanning(ctx, store, arg)) return;
-      await applyPlanner(ctx, store);
-      pi.setSessionName(`plan: ${title}`);
-      // A cheap staleness check of the project map, no model call: paths it names that are gone.
-      warnStaleMap(ctx);
-
-      // The baseline costs no tokens: the harness runs the suite while the discussion starts.
-      const baseline = cfg.baseline && !!testCmd;
-      const started = baseline ? startBaseline(ctx, store, testCmd!) : false;
-      instruct(
-        `▶ /${cmd("plan")} — ${title} (the project's files stay untouched)${baseline ? (started ? ` · running \`${testCmd}\` in the background for a baseline` : ` · baseline already running — its result lands here`) : ""}\nThis session: "plan: ${title}" · back to it any time with /resume, or \`pi --session ${ctx.sessionManager.getSessionId()}\` · \`/${cmd("plan")}\` off ends planning\n\n${arg.split("\n").map((l) => `> ${l}`).join("\n")}`,
-        planPrompt(cap(arg, MODEL_ARG_CAP), testCmd, standardsFor(ctx), baseline ? "running" : "none"),
-      );
+      const { config, notes } = readConfig(ctx.cwd);
+      if (notes.length) ctx.ui.notify(`pb config: ${notes.join("; ")}`, "warning");
+      const project = projectRepo(ctx.cwd);
+      const planningSnapshot = snapshot(project, "pb: planning begins");
+      const planningTrees = Object.fromEntries(siblingRepos(ctx.cwd).flatMap((r) => {
+        const tree = treeId(r);
+        return tree ? [[r.name, tree]] : [];
+      }));
+      writeActive(ctx.cwd, { planning: session, pid: process.pid, since: now(), ...(planningSnapshot ? { planningSnapshot } : {}), planningTrees, lockRounds: 0 });
+      await applyPlannerModel(pi, ctx, config.planner);
+      pi.sendUserMessage(planPrompt(what));
     },
   });
 
   pi.registerCommand(cmd("approach"), {
-    description: "In a planning session: hear how Pi would approach the implementation — architecture, seams, non-goals, test strategy, alternatives, risks, open questions (listed, not asked). Optional: which idea to expand",
+    description: "While planning: hear how Pi would approach the change (optional: one idea to expand).",
     handler: async (args, ctx) => {
-      const store = new Store(ctx.cwd);
-      const session = ctx.sessionManager.getSessionFile();
-      if (!session || !store.planningSessions().includes(session))
-        return ctx.ui.notify(`/${cmd("approach")} is for planning sessions: run /${cmd("plan")} first, then ask for the approach mid-discussion.`, "warning");
-      if (!ctx.isIdle()) return ctx.ui.notify("Pi is busy. Wait for the current turn to finish.", "warning");
-      const focus = args.trim();
-      const shown = planTitle(focus);
-      instruct(
-        `▶ /${cmd("approach")}${shown ? ` — ${shown}` : ""} (chat only: nothing is written)`,
-        approachPrompt(focus, standardsFor(ctx)),
-      );
+      if (roleOf(readActive(ctx.cwd), sessionOf(ctx)) !== "planning") return ctx.ui.notify(`/${cmd("approach")} works in a planning session: start one with /${cmd("plan")} <what>.`, "warning");
+      if (!ctx.isIdle()) return ctx.ui.notify("Pi is busy: wait for the current turn to finish.", "warning");
+      pi.sendUserMessage(approachPrompt(args));
     },
   });
 
-  pi.registerCommand(cmd("deps"), {
-    description: "Check dependencies (versions, deprecations) and propose upgrades as a change of their own. Optional: which ones",
-    handler: async (args, ctx) => {
-      const store = new Store(ctx.cwd);
-      if (!ctx.isIdle()) return ctx.ui.notify("Pi is busy. Wait for the current turn to finish.", "warning");
-      await offerStandards(ctx, store);
-      if (!startPlanning(ctx, store, args.trim() ? `/pb:deps ${args.trim()}` : "/pb:deps")) return;
-      await applyPlanner(ctx, store);
-      pi.setSessionName(`deps: ${planTitle(args.trim()) || "all"}`);
-      // Same staleness check as /pb:plan: the investigation starts from the map.
-      warnStaleMap(ctx);
-      // Same baseline as /pb:plan: an upgrade is judged against the suite as it is today, run at no token cost.
-      const { cfg, testCmd } = commands(ctx.cwd, store);
-      const baseline = cfg.baseline && !!testCmd;
-      const started = baseline ? startBaseline(ctx, store, testCmd!) : false;
-      instruct(
-        `▶ /${cmd("deps")}${args.trim() ? ` — ${planTitle(args.trim())}` : ""} (the project's files stay untouched)${baseline ? (started ? ` · running \`${testCmd}\` in the background for a baseline` : " · baseline already running — its result lands here") : ""}`,
-        depsPrompt(cap(args.trim(), MODEL_ARG_CAP), { testCmd, standards: standardsFor(ctx), baseline: baseline ? "running" : "none", tools: dependencyCommands(ctx.cwd) }),
-      );
-    },
+  // The planner's role is a system-prompt section on every planning turn, so it holds through a long
+  // discussion; Pi patches only a changed section, so the cached prefix survives turn to turn.
+  pi.on("before_agent_start", (e, ctx) => {
+    const sections = e.systemPromptOptions.sections as Record<string, string>;
+    if (roleOf(readActive(ctx.cwd), sessionOf(ctx)) === "planning") sections[PLANNER_SECTION] = plannerSection(readConfig(ctx.cwd).config.extra.plan);
+    else delete sections[PLANNER_SECTION];
   });
 
-  // Planning mode, first layer: edit/write inside the project are blocked synchronously.
-  // Anything else that can write (bash, other tools) is caught by reviewPlanningChanges at the end of planning.
+  pi.on("tool_call", (e, ctx) => {
+    if (roleOf(readActive(ctx.cwd), sessionOf(ctx)) !== "planning") return;
+    const ev = e as { toolName: string; input: Record<string, unknown> };
+    if (ev.toolName === "write" || ev.toolName === "edit") {
+      const target = typeof ev.input.path === "string" ? ev.input.path : "";
+      if (locate(ctx.cwd, target)) return { block: true, reason: "Planning changes no file in the project or the repositories beside it. pb_lock writes the acceptance tests once we agree; everything else is the build's." };
+    }
+    if (ev.toolName === "bash") {
+      const refused = remoteWriteRefusal(String(ev.input.command ?? ""));
+      if (refused) return { block: true, reason: `Planning changes nothing outside this machine either: this command looks like ${refused}. Read-only commands are fine.` };
+    }
+    return undefined;
+  });
+
+  pi.registerTool({
+    name: "pb_lock",
+    label: "Lock the plan",
+    description: "Once the human agrees with the plan: lock it as a brief and red acceptance tests, then pb starts the build. Follow the lock rules of the planning instructions.",
+    parameters: Type.Object({
+      name: Type.String({ description: "the change's name: lowercase letters, digits and hyphens" }),
+      title: Type.String({ description: "one line" }),
+      brief: Type.String({ description: "markdown: ## Goal, ## Decisions, ## Out of scope, ## Not covered by tests, ## Pointers, ## Facts" }),
+      tests: Type.Array(Type.Object({ path: Type.String({ description: "a new test file: from the project root, or ../<repo>/<path>" }), content: Type.String() })),
+      commands: Type.Array(Type.Object({ repo: Type.String({ description: '"." for the project, ../<name> for a sibling' }), command: Type.String({ description: "runs exactly that repository's acceptance test files" }) })),
+      fixtures: Type.Optional(Type.Array(Type.Object({ source: Type.String(), copies: Type.Array(Type.String()), content: Type.String() }))),
+      repos: Type.Optional(Type.Array(Type.String({ description: "../<name>" }))),
+    }),
+    async execute(_id, params, signal, _onUpdate, ctx) {
+      const session = sessionOf(ctx);
+      const active = readActive(ctx.cwd);
+      if (!active || roleOf(active, session) !== "planning") throw new Error(`pb_lock locks a plan from its planning session (/${cmd("plan")}).`);
+      if (active.name && readLock(ctx.cwd, active.name)) throw new Error(`${active.name} is already locked: it is the build's now.`);
+      const { config } = readConfig(ctx.cwd);
+
+      const problems: string[] = [];
+      const name = params.name.trim();
+      if (!KEBAB_NAME.test(name)) problems.push(`name "${safeLine(name).slice(0, 60)}": use lowercase letters, digits and hyphens`);
+      else if (fs.existsSync(changeDir(ctx.cwd, name))) problems.push(`name "${name}" is taken by an earlier change: choose another`);
+      const title = safeLine(params.title);
+      if (!title || title.length > 120) problems.push("title: one line of at most 120 characters");
+      const brief = safeBlock(params.brief).trim();
+      if (brief.length > MAX_BRIEF_CHARS) problems.push(`brief: at most ${MAX_BRIEF_CHARS} characters`);
+      const goal = brief.match(/^##\s+Goal\s*\n([\s\S]*?)(?=^##\s|$(?![\s\S]))/m)?.[1]?.trim();
+      if (!goal) problems.push("brief: a ## Goal section with the goal in a few lines");
+
+      const seen = new Set<string>();
+      const parseNew = (shown: unknown, what: string, content: string): LockFile | undefined => {
+        const at = parseShownPath(ctx.cwd, shown);
+        if (!at) return void problems.push(`${what} "${safeLine(String(shown)).slice(0, 100)}": not a path in the project or a repository beside it`);
+        const s = shownPath(at.repo.name, at.rel);
+        if (seen.has(s)) return void problems.push(`${what} ${s}: named twice`);
+        seen.add(s);
+        if (fs.existsSync(absolutePath(at))) return void problems.push(`${what} ${s}: exists already; acceptance tests and fixtures go in new files of their own`);
+        if (!content || content.length > MAX_FILE_CHARS) return void problems.push(`${what} ${s}: content must be 1 to ${MAX_FILE_CHARS} characters`);
+        return { at, shown: s, content };
+      };
+      if (!params.tests.length || params.tests.length > MAX_TEST_FILES) problems.push(`tests: 1 to ${MAX_TEST_FILES} files`);
+      const tests = params.tests.slice(0, MAX_TEST_FILES).flatMap((t) => {
+        const f = parseNew(t.path, "test", t.content);
+        if (f && !isTestPath(f.at.rel)) return void problems.push(`test ${f.shown}: name it as the project's test runner finds tests (e.g. *.test.ts, *Test.java, test_*.py)`), [];
+        return f ? [f] : [];
+      });
+      if ((params.fixtures ?? []).length > MAX_FIXTURES) problems.push(`fixtures: at most ${MAX_FIXTURES}`);
+      const fixtures = (params.fixtures ?? []).slice(0, MAX_FIXTURES).flatMap((x) => {
+        if (!x.copies.length || x.copies.length > 4) return void problems.push(`fixture ${safeLine(x.source)}: 1 to 4 copies`), [];
+        const source = parseNew(x.source, "fixture", x.content);
+        const copies = x.copies.map((c) => parseNew(c, "fixture copy", x.content));
+        return source && copies.every(Boolean) ? [{ source, copies: copies as LockFile[] }] : [];
+      });
+      const named = (params.repos ?? []).map((r) => {
+        const repo = siblingRepo(ctx.cwd, r);
+        if (!repo) problems.push(`repos "${safeLine(r).slice(0, 60)}": not a git repository beside the project (../<name>)`);
+        return repo;
+      });
+      const testRepos = new Set(tests.map((t) => t.at.repo.name));
+      const commands = params.commands.map((c) => ({ repo: c.repo.trim(), command: c.command.trim() }));
+      for (const c of commands) {
+        if (!testRepos.has(c.repo)) problems.push(`command for "${safeLine(c.repo).slice(0, 60)}": no acceptance test is in that repository`);
+        if (!c.command || c.command.length > 2000 || /[\u0000-\u001F]/.test(c.command)) problems.push(`command for ${c.repo}: one line of at most 2000 characters`);
+      }
+      for (const r of testRepos) {
+        const n = commands.filter((c) => c.repo === r).length;
+        if (n !== 1) problems.push(`commands: ${r === PROJECT ? "the project" : r} needs exactly one command for its acceptance tests (has ${n})`);
+      }
+      if (problems.length) throw new Error(`Not locked:\n${problems.map((p) => `- ${p}`).join("\n")}`);
+
+      const suspicious = commands.filter((c) => suspiciousCommand(c.command));
+      if (suspicious.length) {
+        const list = suspicious.map((c) => `\`${c.command}\``).join(", ");
+        if (!ctx.hasUI) throw new Error(`Not locked: ${list} chains shells or reaches the network, and nobody is here to approve running it. Rewrite it as one plain command.`);
+        const ok = await ctx.ui.confirm("Run these test commands?", `The planner's test commands chain shells or reach the network:\n${suspicious.map((c) => `${c.repo}: ${c.command}`).join("\n")}\n\npb runs them on your machine to see the tests fail.`);
+        if (!ok) throw new Error(`Not locked: the human declined to run ${list}. Rewrite it as one plain command.`);
+      }
+
+      // The change's repositories, each measured from a snapshot taken before pb writes anything.
+      const repos = new Map<string, Repo>([[PROJECT, projectRepo(ctx.cwd)]]);
+      for (const f of [...tests, ...fixtures.flatMap((x) => [x.source, ...x.copies])]) repos.set(f.at.repo.name, f.at.repo);
+      for (const r of named) if (r) repos.set(r.name, r);
+      const bases: { name: string; base: string }[] = [];
+      for (const repo of repos.values()) {
+        const base = snapshot(repo, `pb: base of ${name}`);
+        if (!base) throw new Error(`Not locked: pb could not snapshot ${repo.name === PROJECT ? "the project" : repo.name} (a git repository with at least one commit?).`);
+        bases.push({ name: repo.name, base });
+      }
+
+      const written = new Written();
+      try {
+        for (const x of fixtures) for (const f of [x.source, ...x.copies]) written.write(absolutePath(f.at), f.content);
+        for (const t of tests) written.write(absolutePath(t.at), t.content);
+        for (const repo of new Set(tests.map((t) => t.at.repo))) {
+          const mine = tests.filter((t) => t.at.repo === repo).map((t) => t.at.rel);
+          for (const command of stackCommands(repo.root, repo.name, config).formatFor(mine)) await runCommand(command, repo.root, { timeoutSec: config.gateTimeoutSec, signal });
+        }
+
+        const passing: string[] = [];
+        for (const c of commands) {
+          const repo = repos.get(c.repo)!;
+          const r = await runTests(c.command, repo, config.gateTimeoutSec, signal);
+          if (r.result.timedOut || r.result.aborted) throw new Error(`Not locked: \`${c.command}\` ${r.result.timedOut ? "timed out" : "was stopped"}, which proves nothing about the tests. Make it run quickly, then call pb_lock again.`);
+          if (r.result.ok) passing.push(`all of \`${c.command}\``);
+          else passing.push(...(r.passed ?? []));
+        }
+        const rounds = (active.lockRounds ?? 0) + (passing.length ? 1 : 0);
+        if (passing.length && rounds <= MAX_RED_ROUNDS) {
+          writeActive(ctx.cwd, { ...active, lockRounds: rounds });
+          throw new Error(`Not locked: these tests already pass, so they don't test the change: ${passing.join(", ")}. Rewrite them to fail for the behaviour that is missing, or drop them, then call pb_lock again (round ${rounds} of ${MAX_RED_ROUNDS}).`);
+        }
+
+        if (config.lock === "confirm" && ctx.hasUI) {
+          const LOCK = "Lock and build";
+          const BACK = "Back to planning";
+          const choice = await ctx.ui.select(`Lock ${name}? ${tests.length} acceptance test file${tests.length === 1 ? "" : "s"}: ${tests.map((t) => t.shown).join(", ")}${passing.length ? ` (still passing: ${passing.join(", ")})` : ""}`, [LOCK, BACK, "Stop"]);
+          if (choice === BACK) throw new Error("Not locked: the human wants to keep planning. Ask what they want changed.");
+          if (choice !== LOCK) {
+            written.rollback();
+            clearActive(ctx.cwd);
+            return { content: [{ type: "text", text: "The human stopped this plan. Stop here." }], details: undefined, terminate: true };
+          }
+        }
+
+        const hash = (f: LockFile): LockedFile => ({ path: f.shown, sha256: sha256(fs.readFileSync(absolutePath(f.at))) });
+        const project = projectRepo(ctx.cwd);
+        const projectBase = bases.find((b) => b.name === PROJECT)!.base;
+        const changedWhilePlanning = [
+          ...(active.planningSnapshot ? changedFiles(project, active.planningSnapshot, projectBase).filter((f) => !f.startsWith(".pi/")) : []),
+          ...Object.entries(active.planningTrees ?? {}).flatMap(([repoName, tree]) => {
+            const repo = repoByName(ctx.cwd, repoName);
+            return repo && treeId(repo) !== tree && !repos.has(repoName) ? [`${repoName} (changed)`] : [];
+          }),
+        ];
+        const others = siblingRepos(ctx.cwd).flatMap((r) => {
+          if (repos.has(r.name)) return [];
+          const tree = treeId(r);
+          return tree ? [{ name: r.name, tree }] : [];
+        });
+        writeBrief(ctx.cwd, name, `# ${title}\n\n${brief}\n`);
+        writeLock(ctx.cwd, {
+          name,
+          title,
+          lockedAt: now(),
+          tests: tests.map(hash),
+          fixtures: fixtures.map((x) => ({ source: x.source.shown, copies: x.copies.map((c) => c.shown) })),
+          fixtureFiles: fixtures.flatMap((x) => [x.source, ...x.copies]).map(hash),
+          commands,
+          repos: bases,
+          others,
+          changedWhilePlanning,
+          passingAtLock: passing,
+          requests: [],
+        });
+        const next: Active = { ...active, name, lockRounds: 0 };
+        writeActive(ctx.cwd, next);
+        appendLog(ctx.cwd, { type: "lock", change: name, tests: tests.length, repos: bases.map((b) => b.name), passingAtLock: passing.length });
+        post(
+          pi,
+          [
+            `**pb · locked ${tests.length} test file${tests.length === 1 ? "" : "s"}** for ${name}: ${tests.map((t) => t.shown).join(", ")}.`,
+            ...(passing.length ? [`Still passing after ${MAX_RED_ROUNDS} rewrites, locked anyway (the review is told): ${passing.join(", ")}.`] : []),
+            ...(changedWhilePlanning.length ? [`Changed while planning, not part of the change: ${changedWhilePlanning.join(", ")}.`] : []),
+            "The build starts in a fresh session.",
+          ].join("\n"),
+        );
+        if (session) dispatchAfterRun(session, `/${cmd("build")} ${name}`);
+        return { content: [{ type: "text", text: "Locked. pb starts the build in a fresh session: stop here." }], details: undefined, terminate: true };
+      } catch (e) {
+        written.rollback();
+        throw e;
+      }
+    },
+  });
 }

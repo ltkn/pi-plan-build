@@ -1,7 +1,7 @@
 {
   "name": "pi-plan-build",
-  "version": "1.44.0",
-  "description": "Plan → spec → build → review for the Pi coding agent: plan together, build each feature task by task behind checks the harness runs, then an independent, double-checked review.",
+  "version": "2.0.0",
+  "description": "Plan \u2192 lock \u2192 build \u2192 review for the Pi coding agent: the plan ends in locked acceptance tests, pb runs the gate, and a fresh adversarial reviewer's claims are checked by probes.",
   "type": "module",
   "license": "MIT",
   "keywords": [
@@ -9,8 +9,8 @@
     "pi",
     "pi-extension",
     "coding-agent",
-    "spec",
     "plan",
+    "acceptance-tests",
     "review",
     "workflow"
   ],
@@ -26,9 +26,6 @@
     "CHANGELOG.md",
     "!extensions/**/AGENTS.md"
   ],
-  "bin": {
-    "pb-report": "./extensions/pb/report-cli.mjs"
-  },
   "pi": {
     "extensions": [
       "./extensions/pb/index.ts"
