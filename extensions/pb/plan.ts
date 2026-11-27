@@ -6,7 +6,7 @@
 import * as fs from "node:fs";
 import * as path from "node:path";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
-import { type Active, type LockedFile, appendLog, changeDir, clearActive, liveElsewhere, now, readActive, readLock, sha256, writeActive, writeBrief, writeLock } from "./change.ts";
+import { type Active, type LockedFile, STATE_DIR, appendLog, changeDir, clearActive, liveElsewhere, now, readActive, readLock, sha256, writeActive, writeBrief, writeLock } from "./change.ts";
 import { runCommand } from "./command.ts";
 import { readConfig } from "./config.ts";
 import { isTestPath } from "./diff-checks.ts";
@@ -36,24 +36,87 @@ async function applyPlannerModel(pi: ExtensionAPI, ctx: ExtensionContext, planne
   else ctx.ui.notify(`pb: planner.model "${planner.model}" is not a model Pi knows (provider/id).`, "warning");
 }
 
-/** The files a lock wrote, removed again when the lock doesn't go through, so planning leaves the tree as it was. */
+/**
+ * The files a lock writes, removed again when the lock doesn't go through, so planning leaves the tree as it
+ * was. They are recorded on disk as they are written: a Pi killed halfway through a lock leaves a record the
+ * next session start cleans up (recoverPendingLock), instead of test files that would block the next lock.
+ */
 class Written {
-  private files: string[] = [];
+  private files: { file: string; sha256: string }[] = [];
   private dirs: string[] = [];
+  private readonly record: string;
+
+  constructor(record: string) {
+    this.record = record;
+  }
 
   write(file: string, content: string) {
     const created = fs.mkdirSync(path.dirname(file), { recursive: true });
     if (created) this.dirs.push(created);
+    this.files.push({ file, sha256: sha256(content) });
+    this.save();
     fs.writeFileSync(file, content, { flag: "wx" });
-    this.files.push(file);
   }
 
   rollback() {
-    for (const f of this.files) fs.rmSync(f, { force: true });
+    for (const f of this.files) fs.rmSync(f.file, { force: true });
     for (const d of this.dirs.reverse()) fs.rmSync(d, { recursive: true, force: true });
+    this.done();
+  }
+
+  /** The lock went through: the files are the change's now. */
+  done() {
     this.files = [];
     this.dirs = [];
+    fs.rmSync(this.record, { force: true });
   }
+
+  private save() {
+    fs.mkdirSync(path.dirname(this.record), { recursive: true });
+    fs.writeFileSync(this.record, JSON.stringify({ files: this.files, dirs: this.dirs }));
+  }
+}
+
+const pendingLockRecord = (cwd: string) => path.join(cwd, STATE_DIR, "lock-pending.json");
+
+/** At session start: files an interrupted lock wrote are removed, those changed since left alone and named. */
+export function recoverPendingLock(cwd: string): string | undefined {
+  const record = pendingLockRecord(cwd);
+  if (!fs.existsSync(record)) return undefined;
+  let data: { files?: { file?: unknown; sha256?: unknown }[]; dirs?: unknown[] };
+  try {
+    data = JSON.parse(fs.readFileSync(record, "utf8"));
+  } catch {
+    data = {};
+  }
+  fs.rmSync(record, { force: true });
+  const kept: string[] = [];
+  let removed = 0;
+  for (const f of data.files ?? []) {
+    if (typeof f.file !== "string" || typeof f.sha256 !== "string" || !locate(cwd, f.file)) continue;
+    let content: Buffer;
+    try {
+      content = fs.readFileSync(f.file);
+    } catch {
+      continue;
+    }
+    if (sha256(content) !== f.sha256) {
+      kept.push(f.file);
+      continue;
+    }
+    fs.rmSync(f.file);
+    removed++;
+  }
+  for (const d of [...(data.dirs ?? [])].reverse()) {
+    if (typeof d !== "string" || !locate(cwd, d)) continue;
+    try {
+      fs.rmdirSync(d);
+    } catch {
+      // not empty, or gone: left as it is
+    }
+  }
+  if (!removed && !kept.length) return undefined;
+  return `pb removed ${removed} file${removed === 1 ? "" : "s"} a lock wrote before Pi stopped${kept.length ? `; changed since, so left alone: ${kept.join(", ")}` : ""}.`;
 }
 
 interface LockFile {
@@ -214,7 +277,7 @@ export function registerPlan(pi: ExtensionAPI) {
         bases.push({ name: repo.name, base });
       }
 
-      const written = new Written();
+      const written = new Written(pendingLockRecord(ctx.cwd));
       try {
         for (const x of fixtures) for (const f of [x.source, ...x.copies]) written.write(absolutePath(f.at), f.content);
         for (const t of tests) written.write(absolutePath(t.at), t.content);
@@ -281,6 +344,7 @@ export function registerPlan(pi: ExtensionAPI) {
         });
         const next: Active = { ...active, name, lockRounds: 0 };
         writeActive(ctx.cwd, next);
+        written.done();
         appendLog(ctx.cwd, { type: "lock", change: name, tests: tests.length, repos: bases.map((b) => b.name), passingAtLock: passing.length });
         post(
           pi,

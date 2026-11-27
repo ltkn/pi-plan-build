@@ -22,7 +22,7 @@ import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { registerBuild } from "./build.ts";
 import { registerCommit } from "./commit.ts";
 import { registerFix } from "./fix.ts";
-import { registerPlan } from "./plan.ts";
+import { recoverPendingLock, registerPlan } from "./plan.ts";
 import { recoverPendingProbe } from "./probe.ts";
 import { registerResearch } from "./research.ts";
 import { registerReview } from "./review.ts";
@@ -50,9 +50,9 @@ export default function pb(pi: ExtensionAPI) {
     if (command && !e.aborted) pi.sendUserMessage(command, { expandPromptTemplates: true });
   });
 
+  // A Pi killed mid-probe or mid-lock leaves a record of what to put back; the next session start does it.
   pi.on("session_start", (_e, ctx) => {
-    const note = recoverPendingProbe(ctx.cwd);
-    if (note) ctx.ui.notify(note, "warning");
+    for (const note of [recoverPendingProbe(ctx.cwd), recoverPendingLock(ctx.cwd)]) if (note) ctx.ui.notify(note, "warning");
   });
 
   pi.on("session_shutdown", (_e, ctx) => {

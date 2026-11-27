@@ -29,12 +29,17 @@ export interface PreparedProbe {
 
 const recoveryFile = (cwd: string) => path.join(cwd, STATE_DIR, "probe-pending.json");
 
-const MAX_PROBE_TEXT = 2000;
+/**
+ * A probe's size limits. Its new text runs inside the project's tests, so it carries the same trust as the
+ * builder's own code; a mutation is small, and anything larger is not a probe.
+ */
+const MAX_PROBE_OLD = 2000;
+const MAX_PROBE_NEW = 500;
 
 /** A probe checked against the rules: in a source file of the change, its old text once, on a line the change added. */
 export function prepareProbe(cwd: string, repos: GateRepo[], probe: Probe): PreparedProbe | { invalid: string } {
   if (typeof probe?.old !== "string" || typeof probe.new !== "string" || !probe.old || probe.old === probe.new) return { invalid: "a probe needs an old text and a different new one" };
-  if (probe.old.length > MAX_PROBE_TEXT || probe.new.length > MAX_PROBE_TEXT) return { invalid: `old and new are at most ${MAX_PROBE_TEXT} characters` };
+  if (probe.old.length > MAX_PROBE_OLD || probe.new.length > MAX_PROBE_NEW) return { invalid: `old is at most ${MAX_PROBE_OLD} characters and new at most ${MAX_PROBE_NEW}: a probe is a small mutation` };
   const at = parseShownPath(cwd, probe.file);
   if (!at) return { invalid: "not a path in the project or a repository beside it" };
   const file = shownPath(at.repo.name, at.rel);

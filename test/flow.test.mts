@@ -97,3 +97,16 @@ test("flow: headless, a suspicious test command is refused rather than run", asy
   assert.equal(fs.existsSync(path.join(t.repo, "tests/order.test.mjs")), false);
 });
 
+
+test("flow: a lock interrupted before it was saved leaves no test file behind once Pi starts again", async () => {
+  const t = setup();
+  const { sha256 } = await import("../extensions/pb/change.ts");
+  t.write("tests/order.test.mjs", ORDER_TEST);
+  t.write("tests/edited.test.mjs", "edited by the human\n");
+  const file = (f: string) => path.join(t.repo, f);
+  fs.writeFileSync(file(".pi/pb/lock-pending.json"), JSON.stringify({ files: [{ file: file("tests/order.test.mjs"), sha256: sha256(ORDER_TEST) }, { file: file("tests/edited.test.mjs"), sha256: sha256("what pb wrote") }], dirs: [] }));
+  await t.sessionStart();
+  assert.equal(fs.existsSync(file("tests/order.test.mjs")), false);
+  assert.equal(t.read("tests/edited.test.mjs"), "edited by the human\n");
+  assert.match(t.notes.at(-1) ?? "", /removed 1 file a lock wrote.*left alone: .*edited\.test\.mjs/);
+});
