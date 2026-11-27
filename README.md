@@ -60,7 +60,9 @@ attacks it.
 In any session, two tools answer questions from a fresh context, so the session that asked stays lean:
 **`pb_explore`** reads the code (no shell), **`pb_try`** runs code to settle a question: without database,
 cloud and cluster credentials, never writing to a system outside this machine, and with anything it changes
-in the workspace put back.
+in the workspace put back. Both are bounded by work, not time: a run gets `maxResearchSteps` tool calls, and is
+stopped earlier only when it shows no sign of life for 10 minutes (a hung model server). A slow local model that
+keeps working is never cut off.
 
 ## Changes across repositories
 
@@ -83,7 +85,9 @@ tests pass.
 | `autoFix` | `true` | fix P0/P1 bugs and confirmed gaps once, after the review |
 | `maxProbes` | 5 | probes per review (0: test gaps stay unconfirmed leads) |
 | `maxAttempts` | 3 | red gates in a row before the build pauses |
-| `commandTimeoutSec` · `gateTimeoutSec` · `tryTimeoutSec` | 1800 · 1800 · 900 | one shell command, one gate command, one `pb_try` run (0 = no limit) |
+| `commandTimeoutSec` · `gateTimeoutSec` | 1800 · 1800 | one shell command, one gate command (0 = no limit) |
+| `maxResearchSteps` | 40 | the tool calls one `pb_explore` or `pb_try` run may make; at the limit it answers with what it has |
+| `exploreTimeoutSec` · `tryTimeoutSec` | 0 · 0 | an optional ceiling on one `pb_explore` / `pb_try` run (0 = none) |
 | `reviewer` · `planner` · `explorer` | `{}` | `{ "model": "provider/id", "thinking": "high" }` per role (`explorer`: `pb_explore` and `pb_try`) |
 | `extra` | `{}` | your own instructions per role: `plan`, `build`, `review` |
 

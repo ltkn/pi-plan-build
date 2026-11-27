@@ -39,9 +39,9 @@ const RENDERED: Record<string, string> = {
   compaction: compactionSummary({ lock: LOCK, changed: ["src/order/cancel.ts"], lastGate: "Gate: RED — 1 problem", pendingRequests: [], fixItems: FINDINGS }),
   reviewer: REVIEWER_SYSTEM,
   explorer: EXPLORER_SYSTEM,
-  "explorer-brief": explorerBrief("where are orders cancelled?", "order-cancel"),
+  "explorer-brief": explorerBrief("where are orders cancelled?", 40, "order-cancel"),
   trier: TRY_SYSTEM,
-  "trier-brief": tryBrief("does cancel throw on a shipped order?", "Limits: a command stops after 1800s; the run ends after 900s.", "order-cancel"),
+  "trier-brief": tryBrief("does cancel throw on a shipped order?", "Limits: a command stops after 1800s.", 40, "order-cancel"),
   "review-brief": reviewBrief({ title: LOCK.title, brief: BRIEF, lockedTests: LOCK.tests.map((t) => t.path), gate: "Gate: GREEN", diff: "+ cancel()" }),
 };
 

@@ -8,7 +8,7 @@ import tryGuard, { TRY_GUARD_ENV, TRY_GUARD_EXTENSION } from "../extensions/pb/t
 import { setup } from "./harness.mts";
 
 afterEach(() => {
-  for (const k of ["MOCK_ARGS_OUT", "MOCK_GUARD_OUT", "MOCK_TRY_WRITE", "MOCK_EXPLORE_ANSWER", TRY_GUARD_ENV, "AWS_SECRET_ACCESS_KEY"]) delete process.env[k];
+  for (const k of ["MOCK_RUN", "MOCK_ARGS_OUT", "MOCK_GUARD_OUT", "MOCK_TRY_WRITE", "MOCK_EXPLORE_ANSWER", TRY_GUARD_ENV, "AWS_SECRET_ACCESS_KEY"]) delete process.env[k];
 });
 
 test("explore: answers from a fresh context with read tools only, no shell and no guard", async () => {
@@ -70,4 +70,33 @@ test("try: parallel experiments are put back to the state before the first one, 
   assert.doesNotMatch(fast.text, /put back/, "the first to finish restores nothing while another runs");
   assert.match(slow.text, /put back .*a\.txt/);
   assert.match(slow.text, /b\.txt/);
+});
+
+const scripted = (steps: object[], o: { idleMs?: number; maxToolCalls?: number; timeoutMs?: number } = {}) => {
+  process.env.MOCK_RUN = JSON.stringify(steps);
+  return runFresh({ cwd: ".", role: "test", systemPrompt: "RUNNER TEST", brief: "", prompt: "", tools: ["read"], ...o }).finally(() => delete process.env.MOCK_RUN);
+};
+
+test("limits: a slow model that keeps streaming, or a command still running, is never taken for a hung one", async () => {
+  const streaming = await scripted([{ stream: 400 }, { say: "done" }], { idleMs: 150 });
+  assert.equal(streaming.stoppedBy, undefined);
+  assert.equal(streaming.text, "done");
+  const longCommand = await scripted([{ tool: 400 }, { say: "done" }], { idleMs: 150 });
+  assert.equal(longCommand.stoppedBy, undefined);
+  const hung = await scripted([{ silent: 2000 }, { say: "too late" }], { idleMs: 150 });
+  assert.equal(hung.stoppedBy, "idle");
+  assert.equal(hung.aborted, false, "a limit is not the caller's Esc");
+});
+
+test("limits: work is bounded by tool calls, and the explorer answers with what it had and the files it read", async () => {
+  const run = await scripted([{ calls: 2 }, { calls: 2 }, { say: "never reached" }], { maxToolCalls: 3 });
+  assert.equal(run.stoppedBy, "steps");
+  const t = setup({ config: { maxResearchSteps: 3 } });
+  process.env.MOCK_RUN = JSON.stringify([{ say: "cancel is in src/order.mjs" }, { calls: 2 }, { calls: 2 }, { say: "never reached" }]);
+  const r = await t.tool("pb_explore", { question: "where is cancel?" });
+  delete process.env.MOCK_RUN;
+  assert.equal(r.error, undefined, "an answer, not an error");
+  assert.match(r.text, /used its 3 tool calls before finishing/);
+  assert.match(r.text, /It read: src\/f0.ts, src\/f1.ts/);
+  assert.match(r.text, /What it had so far:\ncancel is in src\/order.mjs/);
 });

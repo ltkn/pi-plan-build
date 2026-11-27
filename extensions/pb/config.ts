@@ -32,8 +32,11 @@ export interface Config {
   maxAttempts: number;
   commandTimeoutSec: number;
   gateTimeoutSec: number;
-  /** pb_try's whole run */
+  /** an optional ceiling on one pb_explore or pb_try run (0 = none: they are bounded by maxResearchSteps) */
+  exploreTimeoutSec: number;
   tryTimeoutSec: number;
+  /** the tool calls one pb_explore or pb_try run may make */
+  maxResearchSteps: number;
   reviewer: RoleModel;
   planner: RoleModel;
   /** pb_explore and pb_try */
@@ -51,7 +54,9 @@ export const DEFAULT_CONFIG: Config = {
   maxAttempts: 3,
   commandTimeoutSec: 1800,
   gateTimeoutSec: 1800,
-  tryTimeoutSec: 900,
+  exploreTimeoutSec: 0,
+  tryTimeoutSec: 0,
+  maxResearchSteps: 40,
   reviewer: {},
   planner: {},
   explorer: {},
@@ -142,11 +147,11 @@ export function readConfig(cwd: string): { config: Config; notes: string[] } {
   }
   const lock = r.lock === undefined ? "auto" : r.lock === "auto" || r.lock === "confirm" ? r.lock : (notes.push('lock must be "auto" or "confirm"'), "auto");
   const autoFix = r.autoFix === undefined ? true : typeof r.autoFix === "boolean" ? r.autoFix : (notes.push("autoFix must be true or false"), true);
-  const count = (key: "maxProbes" | "maxAttempts", min: number) => {
+  const count = (key: "maxProbes" | "maxAttempts" | "maxResearchSteps", min: number, max = 50) => {
     const v = r[key];
     if (v === undefined) return DEFAULT_CONFIG[key];
-    if (typeof v === "number" && Number.isInteger(v) && v >= min && v <= 50) return v;
-    notes.push(`${key} must be a whole number from ${min} to 50`);
+    if (typeof v === "number" && Number.isInteger(v) && v >= min && v <= max) return v;
+    notes.push(`${key} must be a whole number from ${min} to ${max}`);
     return DEFAULT_CONFIG[key];
   };
   return {
@@ -158,7 +163,9 @@ export function readConfig(cwd: string): { config: Config; notes: string[] } {
       maxAttempts: count("maxAttempts", 1),
       commandTimeoutSec: seconds(r.commandTimeoutSec, DEFAULT_CONFIG.commandTimeoutSec, "commandTimeoutSec", notes),
       gateTimeoutSec: seconds(r.gateTimeoutSec, DEFAULT_CONFIG.gateTimeoutSec, "gateTimeoutSec", notes),
+      exploreTimeoutSec: seconds(r.exploreTimeoutSec, DEFAULT_CONFIG.exploreTimeoutSec, "exploreTimeoutSec", notes),
       tryTimeoutSec: seconds(r.tryTimeoutSec, DEFAULT_CONFIG.tryTimeoutSec, "tryTimeoutSec", notes),
+      maxResearchSteps: count("maxResearchSteps", 1, 500),
       reviewer: roleModel(r.reviewer, "reviewer", notes),
       planner: roleModel(r.planner, "planner", notes),
       explorer: roleModel(r.explorer, "explorer", notes),

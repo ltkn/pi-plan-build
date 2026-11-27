@@ -504,4 +504,7 @@ Each step is a commit of its own, with `npm run check` green.
 - **An interrupted lock** (Pi killed between writing the tests and saving the lock) is cleaned up at the next
   session start: files pb wrote and nobody changed are removed.
 - **A probe's new text is capped at 500 characters:** it runs inside the project's tests, with the builder's trust.
-
+- **`pb_explore` and `pb_try` are bounded by work, not time.** A run gets `maxResearchSteps` tool calls (40) and then
+  answers with what it had; it is stopped earlier only when it shows no sign of life for 10 minutes. A streamed token
+  and a command still running both count as life, so a slow local model is never cut off. Overall time limits
+  (`exploreTimeoutSec`, `tryTimeoutSec`) are opt-in.

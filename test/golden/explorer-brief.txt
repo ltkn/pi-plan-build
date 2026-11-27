@@ -1,4 +1,4 @@
-words: 85
+words: 87
 
 # Question
 
@@ -8,7 +8,7 @@ where are orders cancelled?
 
 order-cancel
 
-Budget: read at most ~20 files and stop after ~30 tool steps. If the question needs more, don't keep going: answer what you have and say which sub-question to split off.
+Budget: read at most ~20 files. pb stops you after 40 tool calls, so answer before that: if the question needs more, answer what you have and say which sub-question to split off.
 
 # Return exactly
 

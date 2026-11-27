@@ -1,4 +1,4 @@
-words: 65
+words: 66
 
 # Goal
 
@@ -8,8 +8,8 @@ does cancel throw on a shipped order?
 
 order-cancel
 
-Limits: a command stops after 1800s; the run ends after 900s.
-Budget: stop after ~30 tool steps.
+Limits: a command stops after 1800s.
+Budget: pb stops you after 40 tool calls, so conclude before that.
 
 # Return exactly
 

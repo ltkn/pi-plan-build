@@ -42,10 +42,12 @@ export interface RunOptions {
   /** extra environment for the spawned process, merged over pb's own: the guard's settings */
   env?: Record<string, string>;
   /**
-   * Stop the run after this long without progress (a tool call or a finished message; streamed text alone is not
-   * progress): a run that keeps working is never stopped by it, a stuck one is. Its clock starts with the run's.
+   * Stop the run after this long without any sign of life: no streamed token, no event, and no tool still running
+   * (a running command has its own limit). A slow model that keeps working is never stopped by it; a hung one is.
    */
   idleMs?: number;
+  /** Stop the run once the model asks for more tool calls than this: work bounded by steps, whatever the model's speed. */
+  maxToolCalls?: number;
   signal?: AbortSignal;
   /** Each tool call the fresh model makes, as it happens: the action in words (`describeCall`) and the call itself. */
   onActivity?: (line: string, call: ToolCall) => void;
@@ -77,11 +79,10 @@ export interface RunResult {
   tokens: { input: number; output: number; cacheRead: number; cacheWrite: number; peakContext: number };
   /** wall-clock duration of the call */
   ms: number;
+  /** the caller's signal stopped it */
   aborted: boolean;
-  /** stopped because `timeoutMs` or `idleMs` passed, not because the caller aborted */
-  timedOut: boolean;
-  /** which limit stopped it: the run's total time, or its time without progress */
-  timedOutBy?: "time" | "idle";
+  /** a limit stopped it: the run's total time, its time without any sign of life, or its tool-call budget */
+  stoppedBy?: "time" | "idle" | "steps";
   /** the saved session file (with sessionDir) */
   sessionFile?: string;
 }
@@ -170,7 +171,6 @@ async function runFreshProcess(o: RunOptions): Promise<RunResult> {
     tokens: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, peakContext: 0 },
     ms: 0,
     aborted: false,
-    timedOut: false,
   };
 
   try {
@@ -183,15 +183,14 @@ async function runFreshProcess(o: RunOptions): Promise<RunResult> {
       let closed = false;
       let timer: ReturnType<typeof setTimeout> | undefined;
       let idleTimer: ReturnType<typeof setTimeout> | undefined;
+      /** Tools that started and haven't ended: while one runs, the run is alive. */
+      const running = new Set<string>();
       // Hoisted so the line parser above can call it before this point in the source runs.
       function armIdle() {
-        if (!o.idleMs || o.idleMs <= 0 || closed || o.signal?.aborted) return;
         if (idleTimer !== undefined) clearTimeout(idleTimer);
-        idleTimer = setTimeout(() => {
-          res.timedOut = true;
-          res.timedOutBy ??= "idle";
-          kill();
-        }, o.idleMs);
+        idleTimer = undefined;
+        if (!o.idleMs || o.idleMs <= 0 || closed || o.signal?.aborted || running.size) return;
+        idleTimer = setTimeout(() => stop("idle"), o.idleMs);
       }
 
       const onLine = (line: string) => {
@@ -203,7 +202,9 @@ async function runFreshProcess(o: RunOptions): Promise<RunResult> {
           return;
         }
         if (ev.type === "session") sessionId = ev.id ?? ev.sessionId ?? ev.session_id;
-        if (ev.type !== "message_update") armIdle(); // progress: a tool call, a result, a finished message
+        if (ev.type === "tool_execution_start") running.add(String(ev.toolCallId ?? running.size));
+        if (ev.type === "tool_execution_end") running.delete(String(ev.toolCallId));
+        armIdle(); // any event is a sign of life: a streamed token, a tool starting or ending, a finished message
         // The run's file, named as soon as Pi has written it: the whole transcript, to follow while it runs.
         if (!sessionNamed && o.onSession && o.sessionDir && sessionId && ev.type !== "message_update") {
           const file = sessionFileIn(o.sessionDir, sessionId);
@@ -246,6 +247,7 @@ async function runFreshProcess(o: RunOptions): Promise<RunResult> {
         }
         // Every message's text is kept: answers routinely span turns (analysis, calls, conclusion).
         if (texts.length) res.text = res.text ? `${res.text}\n${texts.join("\n")}` : texts.join("\n");
+        if (o.maxToolCalls && res.toolCalls.length > o.maxToolCalls) stop("steps");
       };
 
       proc.stdout.on("data", (d) => {
@@ -261,9 +263,9 @@ async function runFreshProcess(o: RunOptions): Promise<RunResult> {
         closed = true;
         if (timer) clearTimeout(timer);
         if (idleTimer) clearTimeout(idleTimer);
-        if (o.signal) o.signal.removeEventListener("abort", kill);
+        if (o.signal) o.signal.removeEventListener("abort", onAbort);
         if (buf.trim()) onLine(buf);
-        if (res.aborted) return resolve(1);
+        if (res.aborted || res.stoppedBy) return resolve(1);
         if (signal) {
           res.error = res.error || `killed by ${signal}${stderr.trim() ? `: ${stderr.trim().slice(-2000)}` : ""}`;
           return resolve(1);
@@ -275,11 +277,12 @@ async function runFreshProcess(o: RunOptions): Promise<RunResult> {
         closed = true;
         if (timer) clearTimeout(timer);
         if (idleTimer) clearTimeout(idleTimer);
-        if (o.signal) o.signal.removeEventListener("abort", kill);
+        if (o.signal) o.signal.removeEventListener("abort", onAbort);
         res.error = e.message;
         resolve(1);
       });
-      const kill = () => {
+      /** Stop the process: for a limit (named in the result), or, with none, because the caller aborted. */
+      const stop = (limit?: RunResult["stoppedBy"]) => {
         if (timer) {
           clearTimeout(timer);
           timer = undefined;
@@ -289,7 +292,8 @@ async function runFreshProcess(o: RunOptions): Promise<RunResult> {
           idleTimer = undefined;
         }
         if (closed) return;
-        res.aborted = true;
+        if (limit) res.stoppedBy ??= limit;
+        else res.aborted = true;
         try {
           // Kill the whole process group so grandchildren don't outlive the abort (verify.ts kills the same way).
           if (posix && proc.pid) process.kill(-proc.pid, "SIGTERM");
@@ -308,17 +312,12 @@ async function runFreshProcess(o: RunOptions): Promise<RunResult> {
           }
         }, 5000);
       };
+      const onAbort = () => stop();
       if (o.signal) {
-        if (o.signal.aborted) kill();
-        else o.signal.addEventListener("abort", kill, { once: true });
+        if (o.signal.aborted) onAbort();
+        else o.signal.addEventListener("abort", onAbort, { once: true });
       }
-      if (o.timeoutMs && o.timeoutMs > 0 && !o.signal?.aborted) {
-        timer = setTimeout(() => {
-          res.timedOut = true;
-          res.timedOutBy ??= "time";
-          kill();
-        }, o.timeoutMs);
-      }
+      if (o.timeoutMs && o.timeoutMs > 0 && !o.signal?.aborted) timer = setTimeout(() => stop("time"), o.timeoutMs);
       armIdle();
     });
   } finally {

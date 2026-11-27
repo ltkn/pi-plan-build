@@ -180,7 +180,7 @@ export function registerReview(pi: ExtensionAPI) {
         ms: run.ms,
         outputTokens: run.tokens.output,
       });
-      const missing = parsed ? "" : `The reviewer never reported${run.error ? ` (${safeLine(run.error).slice(0, 300)})` : run.timedOut ? " (it stopped making progress)" : ""}, so there is no verdict.`;
+      const missing = parsed ? "" : `The reviewer never reported${run.error ? ` (${safeLine(run.error).slice(0, 300)})` : run.stoppedBy ? ` (it was stopped: ${run.stoppedBy === "idle" ? "no sign of life" : run.stoppedBy === "steps" ? "out of steps" : "out of time"})` : ""}, so there is no verdict.`;
 
       if (!change) {
         post(pi, [`**pb · review of the uncommitted change — ${verdict}**`, ...(missing ? ["", missing] : []), "", gateReport(gate), ...(findings.length ? ["", ...findingsReport(findings)] : []), "", `Next: fix what matters with Pi, then \`/${cmd("review")}\` again, or \`/${cmd("commit")}\`.`].join("\n"));

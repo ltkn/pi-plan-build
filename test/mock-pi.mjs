@@ -20,6 +20,27 @@ console.log(JSON.stringify({ type: "session", version: 3, id }));
 const system = fs.readFileSync(argv[argv.indexOf("--append-system-prompt") + 1], "utf8");
 const usage = { input: 3000, output: 400, cacheRead: 0, cacheWrite: 0, cost: { total: 0 } };
 const say = (content) => console.log(JSON.stringify({ type: "message_end", message: { role: "assistant", stopReason: "stop", usage, content } }));
+// A scripted event stream, for the runner's own limits, whatever the role: MOCK_RUN is a JSON list of steps —
+// { "stream": ms } tokens every 20 ms · { "silent": ms } nothing at all · { "tool": ms } a tool running that long ·
+// { "calls": n } a message asking for n reads · { "say": text } a final answer.
+if (process.env.MOCK_RUN) {
+  const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+  for (const step of JSON.parse(process.env.MOCK_RUN ?? "[]")) {
+    if (step.stream) for (let t = 0; t < step.stream; t += 20) {
+      console.log(JSON.stringify({ type: "message_update", assistantMessageEvent: { type: "thinking_delta", delta: "." } }));
+      await sleep(20);
+    }
+    if (step.silent) await sleep(step.silent);
+    if (step.tool) {
+      console.log(JSON.stringify({ type: "tool_execution_start", toolCallId: "t1", toolName: "bash" }));
+      await sleep(step.tool);
+      console.log(JSON.stringify({ type: "tool_execution_end", toolCallId: "t1", toolName: "bash" }));
+    }
+    if (step.calls) say(Array.from({ length: step.calls }, (_, i) => ({ type: "toolCall", id: `c${i}`, name: "read", arguments: { path: `src/f${i}.ts` } })));
+    if (step.say) say([{ type: "text", text: step.say }]);
+  }
+  process.exit(0);
+}
 if (system.includes("You are an EXPLORER")) {
   say([{ type: "text", text: process.env.MOCK_EXPLORE_ANSWER ?? "## Answer\ncancel lives in src/order.mjs:1" }]);
   process.exit(0);
