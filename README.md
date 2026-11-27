@@ -1,132 +1,94 @@
 # pi-plan-build
 
-**Plan → spec → build → review for the [Pi coding agent](https://pi.dev).**
+**Plan → lock → build → review for the [Pi coding agent](https://pi.dev).**
 
 ## Introduction
 
-An AI coding agent writes code fast, but left to itself it can drift from what you
-asked for, call its own work done, and review it in the same frame of mind that
-produced it. pb (pi-plan-build) gives that work a shape you can trust:
+An AI coding agent writes code fast, but left to itself it calls its own work done, writes tests that test
+little, and reviews its work in the same frame of mind that produced it. pb (pi-plan-build) puts a program
+between the agent and "done":
 
-1. **Plan together.** You and Pi agree on what to build. Nothing in the project
-   changes yet.
-2. **Write it down.** The agreement becomes a spec: the goal, the decisions and
-   their reasons, the contracts, and small tasks, each with the test that proves it.
-3. **Build from the spec.** A fresh session builds one task at a time. Each task's
-   test must fail before the change and pass after it. **pb**, not the model,
-   runs the checks and decides when the work is done.
-4. **Review with fresh eyes.** A reviewer who never saw the build judges the
-   code against the spec. A second reviewer tries to break it. Findings are
-   numbered, each with a concrete fix, and `/pb:fix` applies them.
+1. **Plan together.** You and Pi agree on what to build. Nothing in the project changes yet.
+2. **Lock it.** Agreeing the plan is the approval: the planner writes a short brief and 3–8 acceptance tests
+   that drive the real entry point, an abuse case among them. pb sees each one fail, then locks them: the
+   build can't change them.
+3. **Build in a fresh session.** The builder knows only the brief and the tests. When it says done, pb runs
+   the gate itself (format, build, the locked tests, the suite, lint, analyzers, test weakening, hygiene) and
+   sends every failure back at once.
+4. **Attack it.** A fresh, read-only reviewer that never saw the build looks for what the tests don't show.
+   A test gap it claims comes with a probe: pb breaks that line and runs the tests, so a claim is dropped
+   when a test catches it. P0/P1 bugs and confirmed gaps are fixed once, each with a proof pb saw fail.
+5. **Commit.** You see the files and the message; pb commits only after you confirm.
 
-Your engineering standards live in AGENTS.md, written once, and every step
-follows them. pb can run unattended: a finished build starts its own review, and
-pb asks you only for decisions that are yours to make.
+You plan and you commit. Nothing in between waits for you, except a test command that chains shells or
+reaches the network, a request to change a locked test, or a gate still red after `maxAttempts`.
 
 ## Install
 
 ```bash
-pi install git:github.com/ltkn/pi-plan-build@v1.44.0   # a tagged release
-pi install /path/to/pi-plan-build                      # a local checkout, loaded in place
+pi install git:github.com/ltkn/pi-plan-build@v2.0.0   # a tagged release
+pi install /path/to/pi-plan-build                     # a local checkout, loaded in place
 ```
 
-Add `.pi/` to your `.gitignore`. pb keeps its run state there.
+Add `.pi/` to your `.gitignore`. pb keeps its run state there. v1 stays installable at `@v1.44.0`.
 
 ## The flow
 
 ```
-/pb:plan let admins cancel a pending order   plan together; the test baseline runs in the background
-/pb:build                                    write the spec, have it reviewed once, then build it task by task
-/pb:review                                   independent review: a spec pass, then an adversarial pass
-/pb:fix 1 3                                  fix findings by number, then /pb:review checks only the fixes
-/pb:commit                                   commit the change (you see the files and the message first)
-/pb:archive                                  keep the spec as history, optionally refresh the project map
+/pb:plan let admins cancel a pending order   plan together; "go ahead" locks it and the build starts by itself
+/pb:status                                   where it stands
+/pb:commit                                   when the report says so
 ```
 
-Every step ends with a header, a **Next:** line naming the one command to run,
-and the evidence behind the result. After a review, a fix run or a commit, pb asks
-the next step as a choice: Enter puts its command in the editor, and one more Enter
-runs it. `alt+n` does the same at any time.
-For a small change, skip the flow: work with Pi as usual, then `/pb:review`.
+For a change you make with plain Pi: `/pb:check` runs the gate on it, `/pb:review <what it should do>`
+attacks it.
 
 ## Commands
 
 | Command | What it does |
 |---|---|
-| `/pb:plan <what>` · `/pb:plan <spec>` | plan a change (project files stay untouched), or resume planning a spec |
+| `/pb:plan <what>` | plan a change; the workspace stays untouched until the plan is locked |
 | `/pb:approach [idea]` | while planning, hear how Pi would approach it |
-| `/pb:spec [name]` | write or revise a spec without building it |
-| `/pb:spec-review [name]` | the pre-build spec review on its own |
-| `/pb:build [name] [--here]` | build from the spec in a fresh session (`--here`: in this one) |
-| `/pb:review [focus] [--full]` | review the change against its spec (or, with no spec, its intent); follow-ups look only at what changed |
-| `/pb:fix [spec] [ids] [direction]` | fix findings in a fresh fenced session; text after the ids directs the fixes |
-| `/pb:commit [spec]` | commit the change's files with a message built from the spec |
-| `/pb:undo` | restore files and conversation to before a task or a fix lap |
-| `/pb:archive [--force]` | archive a finished spec |
-| `/pb:standards [stack]` | write pb's standards section into AGENTS.md (java, vue, rust, plain, or detected) |
-| `/pb:map [focus\|apply\|undo]` | refresh the project map in AGENTS.md |
-| `/pb:deps [which]` | review dependencies and propose upgrades as changes of their own |
-| `/pb:compact` | write the spec and reset the session to it (automatic at `checkpointAt`) |
-| `/pb:status [--json]` · `/pb:stats` · `/pb:help [topic]` | where things stand, run statistics, the guide |
+| `/pb:build [--here]` | build the locked change in a fresh session (`--here`: in this one); resumes a paused build |
+| `/pb:check` | run the gate now, on the change or on any uncommitted change |
+| `/pb:review [intent]` | the adversarial review, of the change or of any uncommitted change |
+| `/pb:fix [ids] [direction]` | fix findings by number, each proven; text after the numbers directs the fixes |
+| `/pb:undo [base]` | the change's files back to the last green gate (`base`: to before the build) |
+| `/pb:commit` | commit the change, per repository, after you confirm in an editor |
+| `/pb:status` | where the change stands, and what's next |
 
-`pb-report [--cwd dir] [--stats] [--review]` prints the same `pb.report/2` JSON as
-`/pb:status --json`, for scripts.
+In any session, two tools answer questions from a fresh context, so the session that asked stays lean:
+**`pb_explore`** reads the code (no shell), **`pb_try`** runs code to settle a question: without database,
+cloud and cluster credentials, never writing to a system outside this machine, and with anything it changes
+in the workspace put back.
 
-## Principles
+## Changes across repositories
 
-- **The spec is the source of truth.** The build starts from the spec, not the
-  chat, and both reviews judge against it. Its Goal, Out of scope, Decisions,
-  Design, Contracts, Migration and rollback, and Threats and abuse bind the
-  build. Once a build starts, its contract is frozen: only you re-approve a
-  change to it, from its diff.
-- **The harness decides when it's done.** The agent's word never ends a task or
-  a build. pb runs the tests, the full suite and lint, and sends failures back.
-- **Tests are proven to test.** A task's test must be seen failing before the
-  behaviour exists.
-- **Fresh eyes.** The spec is reviewed once before the first task. The code is
-  reviewed by a read-only reviewer that never saw the build, then attacked by an
-  adversarial pass. Blocking findings get a second look.
-- **A lean context.** Each task starts from a reset to the spec and the work done
-  so far. Broad questions go to a separate read-only explorer.
-- **Never stops to ask mid-build.** An ambiguity becomes a recorded assumption
-  the reviewer checks. Only a contract that can't be built as written pauses
-  the build.
-- **Undo means undo.** Files and conversation go back together.
-- **Security by default.** Every entry point is treated as abusable, and every
-  review can include an adversarial pass.
+A change can span the project and the git repositories beside it (a backend and its frontend). Acceptance
+tests can live in either; a repository the builder starts editing joins the change. Each repository runs its
+own gate, the review sees one diff, undo and commit cover them all. For the contract between them, the lock
+can hold a **contract fixture**: one file in the repository that provides it (an API response, say) and an
+identical copy in each one that consumes it. The provider's test asserts its real response matches; the
+consumer's tests use the copy. A field renamed on one side then fails the gate, even though each side's own
+tests pass.
 
 ## Configuration
 
-`.pi/pb/config.json`, created on first use. pb names any key it doesn't know
-instead of ignoring it. `~/.pi/agent/pb/config.json` sets `maxConcurrent` and
-`extra` for every project.
+`.pi/pb/config.json`. pb names any key it doesn't know instead of ignoring it.
 
 | Key | Default | Meaning |
 |---|---|---|
-| `verify` · `build` · `lint` | `"auto"` | the test, compile and lint commands (detected; `null` disables) |
-| `extraChecks` | `[]` | more commands for the final check |
-| `taskChecks` | `"end"` | `"each"` also runs a check after every task |
-| `maxAttempts` | 3 | failed checks before a build pauses |
-| `verifyTimeoutSec` · `commandTimeoutSec` · `probeTimeoutSec` | 900 · 1800 · 900 | time limits for checks, one shell command, and one probe (0 = none) |
-| `askTimeoutSec` | 300 | how long a dialog waits before pb goes on with its default |
-| `reviewAfterBuildSec` | 600 | idle time before a finished build or fix run starts its own review (0 = never) |
-| `reviewer` | `{"verify": true, "security": "auto"}` | reviewer model and thinking, second look, adversarial pass (`auto`, `always`, `off`) |
-| `specReviewer` · `planner` · `explorer` | `{}` | model and thinking for each role |
-| `buildModel` | unset | build on another model than the one you planned with |
-| `checkpointAt` | 75 | % of the context window at which planning writes its spec and resets |
-| `buildReset` | `"task"` | reset between tasks (`"task"`), only past `checkpointAt`, or `"never"` |
-| `maxConcurrent` | 0 | cap on parallel background runs (0 = no cap) |
-| `mapOnArchive` | false | refresh the project map on `/pb:archive` |
-| `baseline` · `checkpoints` · `notify` | true | test baseline while planning, undo snapshots, desktop notifications |
-| `specWaitSec` · `testOutputCap` | 0 · 4000 | wait for a slow spec writer; characters of test output shown |
-| `extra` | unset | your own instructions per role: `plan`, `spec`, `build`, `review`, `adversarial`, `map` |
+| `commands` | `{}` | per repository (`"."`, `"../web"`): `format`, `build`, `test`, `lint` (`"auto"` detects, `null` disables, else the command) and `analyzers` (`"auto"` or a list) |
+| `lock` | `"auto"` | `"confirm"` shows the tests for approval before the build |
+| `autoFix` | `true` | fix P0/P1 bugs and confirmed gaps once, after the review |
+| `maxProbes` | 5 | probes per review (0: test gaps stay unconfirmed leads) |
+| `maxAttempts` | 3 | red gates in a row before the build pauses |
+| `commandTimeoutSec` · `gateTimeoutSec` · `tryTimeoutSec` | 1800 · 1800 · 900 | one shell command, one gate command, one `pb_try` run (0 = no limit) |
+| `reviewer` · `planner` · `explorer` | `{}` | `{ "model": "provider/id", "thinking": "high" }` per role (`explorer`: `pb_explore` and `pb_try`) |
+| `extra` | `{}` | your own instructions per role: `plan`, `build`, `review` |
 
-## Learn more
-
-The full guide is [`extensions/pb/guide.md`](extensions/pb/guide.md): the spec
-format, checks, review, fixes, undo and the project map. In Pi, `/pb:help` lists
-its topics and `/pb:help <topic>` shows one.
-[`CHANGELOG.md`](CHANGELOG.md) says what changed in each release.
+pb never installs a tool. An analyzer the project doesn't have (ShellCheck, Semgrep with the project's own
+rules, bandit) reads as "not configured", never as a pass.
 
 ## Development
 
@@ -136,8 +98,8 @@ npm run check        # typecheck + tests against a simulated Pi (no model needed
 pi -e ./             # run Pi with this working copy loaded
 ```
 
-`PI_PB_PI_COMMAND` overrides the `pi` executable for fresh runs (the tests use
-`test/mock-pi.mjs`). `PI_PB_MAX_CONCURRENT` outranks `maxConcurrent`.
+`PI_PB_PI_COMMAND` overrides the `pi` executable for fresh runs (the tests use `test/mock-pi.mjs`).
+[`docs/v2-plan.md`](docs/v2-plan.md) is the design and why; [`CHANGELOG.md`](CHANGELOG.md) what changed.
 
 ## License
 

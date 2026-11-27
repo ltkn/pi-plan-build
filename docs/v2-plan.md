@@ -1,6 +1,6 @@
 # pb v2: plan
 
-Status: agreed. Every decision in section 14 is confirmed.
+Status: implemented in 2.0.0. Section 15 lists where the implementation differs from this plan.
 
 ## Why
 
@@ -212,8 +212,8 @@ The result is `gate.json`: each check with its command, outcome and output (capp
 - **When:** it starts by itself after a green final gate. `/pb:review [intent]` also runs it on demand, on any
   uncommitted change, with or without a plan.
 - **How:** a background `pi` run (`runFresh`, ported). Its tools are `read`, `grep`, `find`, `ls` and
-  `pb_report_findings`. No fresh run in v2 has a shell, so `runFresh` refuses any run that asks for one, and v1's guard
-  layer (fresh-guard, the explorer allowlist, the env scrub) isn't needed.
+  `pb_report_findings`, and no shell. The only fresh run with a shell is `pb_try`'s, and `runFresh` refuses one
+  that doesn't load its guard (section 15).
 - **What it gets:** the brief, the locked tests (what is already proven), the frozen diff of every repo in the change,
   `gate.json` and AGENTS.md.
 - **What it's asked:** what is wrong that the tests don't show. That covers:
@@ -393,7 +393,6 @@ one function only.
 - The review machinery: the spec pass, the verifier, the follow-up machinery, review sessions and carry files, the idle
   timer.
 - Fix-lap spec fencing and re-approval.
-- `pb_explore`, `pb_try` and their guard layer.
 - `pb_ask`.
 - These commands: `/pb:spec`, `/pb:spec-review`, `/pb:map` and the cartographer, `/pb:deps`, `/pb:standards`,
   `/pb:stats`, `/pb:archive`, `/pb:compact`.
@@ -427,7 +426,8 @@ There's no word cap.
 - **Locked tests** can't be changed by the builder or a fix: the hook refuses the edit, the hash check catches a shell
   edit, and a lock change needs your approval of its diff.
 - **Build tools** record only into the change whose build session calls them (v1's ownership rule).
-- **The review** can't mutate what it judges. It has read tools only, and no fresh run has a shell.
+- **The review** can't mutate what it judges. It has read tools only; the only fresh run with a shell is `pb_try`'s,
+  behind its guard.
 - **A probe is pb's action, never the reviewer's.** It is an exact-text change on a line inside the change's own diff,
   never in a test file, at most `maxProbes` of them. pb restores the file from its snapshot whatever happens, and never
   restores over a file edited meanwhile.
@@ -487,3 +487,21 @@ Each step is a commit of its own, with `npm run check` green.
 4. **Acceptance tests are the contract,** and the brief has no Design, Contracts, Migration or Threats sections.
    Contracts live in tests and contract fixtures. Agreed.
 5. **A confirmed test gap is auto-fixed whatever its severity:** it's proven, and at most `maxProbes` are run. Agreed.
+
+## 15. Where the implementation differs
+
+- **`pb_explore` and `pb_try` are back, improved.** Removing them lost real value (135 and 71 calls across the
+  sessions measured). The explorer has read, grep, find and ls and no shell, so it needs no command allowlist.
+  The trier keeps a shell behind a minimal guard (`try-guard.ts`: no credentials, no remote writes, limits), and
+  whatever an experiment changes in the workspace is put back. The planner's investigation steps are v1's again.
+- **v1 was removed first**, in the same commit as the v2 core, rather than at the end: the two shared file names
+  with incompatible contents.
+- **A shell write while planning isn't prevented.** Planning refuses `edit`/`write` and remote writes; files that
+  changed while planning are named in the lock and kept out of the change.
+- **A sibling that changed during the build without pb seeing an edit** is named in the gate's report and left
+  out of the change, with no question: you commit it yourself if it belongs.
+- **`/pb:undo` restores all or nothing**, after showing every file it will put back; there is no per-file choice.
+- **An interrupted lock** (Pi killed between writing the tests and saving the lock) is cleaned up at the next
+  session start: files pb wrote and nobody changed are removed.
+- **A probe's new text is capped at 500 characters:** it runs inside the project's tests, with the builder's trust.
+

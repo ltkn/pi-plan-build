@@ -1,6 +1,18 @@
 # Changelog
 
-## Unreleased
+## 2.0.0
+
+A rewrite. v1's claims and its results had come apart: across 22 specs, its code reviews found no P0 and 11 P1s (7 from the adversarial pass), the spec phase cost the most and caught the least (up to 11 spec reviews for one spec), and review rounds never settled. v2 keeps what found real bugs and replaces prose with programs. The design and its reasons are in `docs/v2-plan.md`.
+
+- **The contract is executable.** Planning ends in `pb_lock`: a short brief (Goal, Decisions, Out of scope, Not covered by tests, Pointers, Facts) and 3–8 acceptance tests in new files, through the real entry point, an abuse case among them. pb runs them and sends back any that already pass; then they are locked. Agreeing the plan is the approval (`lock: "confirm"` brings a dialog back). The spec, its format, its review, its repair laps and re-approvals are gone.
+- **The build runs in a fresh session** from the brief and the locked tests, with no task loop: it works until `pb_done`. Locked tests and pb's state can't be edited; a locked test the builder believes wrong becomes a `pb_lock_change` request you decide after the build. An existing file over 200 lines is edited, never rewritten whole. Compaction is pb's own summary, with no model call.
+- **The gate is pb's**, and it reports every failure at once: formatting (changed files only, never a locked one), build, the locked tests, the suite, lint, the project's analyzers, lock and contract-fixture integrity, weakened tests (fewer cases or assertions, new skip or focus markers), and hygiene (a secret or a conflict marker blocks; debug output and dependency changes are listed). Test failures come from the runner's own report (Surefire/JUnit XML, vitest JSON, pytest): name, message, first frame in the project's code.
+- **One adversarial review, checked by probes.** A fresh read-only reviewer reports bugs and test gaps; each gap comes with a probe pb applies and tests: confirmed, disproved (dropped automatically) or inconclusive. The verdict is pb's. P0/P1 bugs and confirmed gaps are fixed in one round, each proven (`pb_red`: a regression test pb saw fail; `pb_probe_check`: a test that catches the probe), with no second review.
+- **Changes across repositories from the start**: tests and contract fixtures in either repository, a sibling the builder edits joins the change, a gate per repository, one review diff, undo and commit across all.
+- **`pb_explore` and `pb_try`, improved.** The explorer reads with read, grep, find and ls, with no shell and so no command allowlist. The trier's shell runs through a minimal guard (no credentials, no remote writes, limits), and whatever an experiment changes in the workspace is put back.
+- **Removed:** `/pb:spec`, `/pb:spec-review`, `/pb:map` and the cartographer, `/pb:deps`, `/pb:standards`, `/pb:stats`, `/pb:archive`, `/pb:compact`, `pb_ask`, `pb-report`, the runtime guide and its "What now" blocks. State lives in `.pi/pb/changes/<name>/` (four files) and `.pi/pb/log.jsonl`; v1's `.pi/pb/specs/` is left untouched and never read. v1 stays installable at `v1.44.0`.
+
+## 1.44.x, never released (superseded by 2.0.0)
 
 - **A shortened citation is checked, not misread.** A spec cited `` `apps-tax/…/api/IbUploads.java:24` ``, and the write gate answered that the path was not in the project and that a sibling repository's file is cited as `../<repo>/<path>`. Nothing about a sibling applied: the `…` was the problem, and the planner spent a long detour finding that out. The same citation written with `...` was never checked at all.
   - **`…` and `...` shorten a path, and the gate resolves it.** When the named parts fit exactly one project file, the citation is that file's and its line is checked; when they fit none, or several, the refusal says so and names up to three that fit. A shortened path into a sibling repository is refused with "write it in full".
