@@ -32,8 +32,12 @@ export interface Config {
   maxAttempts: number;
   commandTimeoutSec: number;
   gateTimeoutSec: number;
+  /** pb_try's whole run */
+  tryTimeoutSec: number;
   reviewer: RoleModel;
   planner: RoleModel;
+  /** pb_explore and pb_try */
+  explorer: RoleModel;
   extra: { plan?: string; build?: string; review?: string };
 }
 
@@ -47,8 +51,10 @@ export const DEFAULT_CONFIG: Config = {
   maxAttempts: 3,
   commandTimeoutSec: 1800,
   gateTimeoutSec: 1800,
+  tryTimeoutSec: 900,
   reviewer: {},
   planner: {},
+  explorer: {},
   extra: {},
 };
 
@@ -152,8 +158,10 @@ export function readConfig(cwd: string): { config: Config; notes: string[] } {
       maxAttempts: count("maxAttempts", 1),
       commandTimeoutSec: seconds(r.commandTimeoutSec, DEFAULT_CONFIG.commandTimeoutSec, "commandTimeoutSec", notes),
       gateTimeoutSec: seconds(r.gateTimeoutSec, DEFAULT_CONFIG.gateTimeoutSec, "gateTimeoutSec", notes),
+      tryTimeoutSec: seconds(r.tryTimeoutSec, DEFAULT_CONFIG.tryTimeoutSec, "tryTimeoutSec", notes),
       reviewer: roleModel(r.reviewer, "reviewer", notes),
       planner: roleModel(r.planner, "planner", notes),
+      explorer: roleModel(r.explorer, "explorer", notes),
       extra,
     },
     notes,

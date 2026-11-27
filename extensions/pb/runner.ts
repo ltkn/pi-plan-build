@@ -1,12 +1,14 @@
 /**
- * The fresh reviewer runs as a separate `pi` process with no history: it knows only what its brief and the
- * repository tell it. No fresh run has a shell, so none needs a guard: a run that asks for one is refused.
+ * The fresh roles (the reviewer, pb_explore, pb_try) each run as a separate `pi` process with no history: each
+ * knows only what its brief and the repository tell it. Only pb_try gets a shell, and only through its guard:
+ * this is the one place every fresh run passes through, so a run with a shell and no guard is refused here.
  */
 import { spawn } from "node:child_process";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import { VERSION } from "@earendil-works/pi-coding-agent";
+import { TRY_GUARD_ENV, TRY_GUARD_EXTENSION, readTryGuardSettings } from "./try-guard.ts";
 
 /** MCP is a built-in extension that `--no-extensions` does not stop; Pi 1.0.4 added `--no-mcp` to turn it off. */
 const NO_MCP_FROM = "1.0.4";
@@ -37,6 +39,8 @@ export interface RunOptions {
   thinking?: string;
   /** Wall-clock limit for the run (0/unset = none); on expiry the process group is killed and `timedOut` says so. */
   timeoutMs?: number;
+  /** extra environment for the spawned process, merged over pb's own: the guard's settings */
+  env?: Record<string, string>;
   /**
    * Stop the run after this long without progress (a tool call or a finished message; streamed text alone is not
    * progress): a run that keeps working is never stopped by it, a stuck one is. Its clock starts with the run's.
@@ -173,7 +177,7 @@ async function runFreshProcess(o: RunOptions): Promise<RunResult> {
     res.exitCode = await new Promise<number>((resolve) => {
       const inv = piInvocation(args);
       const posix = process.platform !== "win32";
-      const proc = spawn(inv.command, inv.args, { cwd: o.cwd, shell: false, stdio: ["ignore", "pipe", "pipe"], detached: posix });
+      const proc = spawn(inv.command, inv.args, { cwd: o.cwd, shell: false, stdio: ["ignore", "pipe", "pipe"], detached: posix, ...(o.env ? { env: { ...process.env, ...o.env } } : {}) });
       let buf = "";
       let stderr = "";
       let closed = false;
@@ -348,6 +352,8 @@ function sessionFileIn(dir: string, id: string): string | undefined {
 }
 
 export async function runFresh(o: RunOptions): Promise<RunResult> {
-  if (o.tools.some((t) => t === "bash" || t === "powershell")) throw new Error(`A fresh run never gets a shell (${o.role} asked for one).`);
+  if (o.tools.includes("powershell")) throw new Error(`A fresh run never gets PowerShell (${o.role} asked for it).`);
+  if (o.tools.includes("bash") && (!o.extensions?.includes(TRY_GUARD_EXTENSION) || !readTryGuardSettings(o.env?.[TRY_GUARD_ENV])))
+    throw new Error(`A fresh run with a shell must load try-guard.ts and pass its settings in ${TRY_GUARD_ENV} (${o.role} did not).`);
   return runFreshProcess(o);
 }

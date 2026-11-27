@@ -98,3 +98,31 @@ export function commandCap(o: { command: string; asked?: number; shellSec: numbe
   if (cap === undefined) return asked;
   return asked !== undefined && asked < cap ? asked : cap;
 }
+
+/* ------------------------------------------ pb_try's shell ------------------------------------------ */
+
+/** Credentials pb_try's shell never sees: databases, clouds, clusters, registries, agents. Not configurable, on purpose. */
+const DROPPED_ENV = [
+  "DATABASE_URL", "*_DATABASE_URL", "DB_URL", "PGHOST", "PGHOSTADDR", "PGUSER", "PGPASSWORD", "PGDATABASE", "PGSERVICE", "PGSSLKEY",
+  "MYSQL_HOST", "MYSQL_PWD", "MONGO_URL", "MONGODB_URI", "REDIS_URL",
+  "AWS_*", "AZURE_*", "GOOGLE_APPLICATION_CREDENTIALS", "CLOUDSDK_*", "KUBECONFIG", "SSH_AUTH_SOCK", "VAULT_TOKEN", "GH_TOKEN", "GITHUB_TOKEN", "NPM_TOKEN",
+];
+
+/** Credential files the common tools fall back to, pointed at nothing so an unset variable doesn't lead to them. */
+const NEUTRALIZED_FILES = ["KUBECONFIG", "AWS_CONFIG_FILE", "AWS_SHARED_CREDENTIALS_FILE", "PGPASSFILE", "PGSERVICEFILE", "CLOUDSDK_CONFIG"];
+
+const envMatches = (name: string, pattern: string) =>
+  pattern.endsWith("*") ? name.startsWith(pattern.slice(0, -1)) : pattern.startsWith("*") ? name.endsWith(pattern.slice(1)) : name === pattern;
+
+/**
+ * The shell prefix that runs a command without the credentials above (`also` adds names). Pi's own process
+ * keeps its model keys: only the model's shell loses them. POSIX syntax: Pi's bash tool spawns sh everywhere.
+ */
+export function scrubPrefix(env: Record<string, string | undefined>, also: string[] = []): string {
+  const patterns = [...DROPPED_ENV, ...also];
+  const unset = Object.keys(env).filter((n) => /^[A-Za-z_][A-Za-z0-9_]*$/.test(n) && patterns.some((p) => envMatches(n, p)));
+  return `${unset.length ? `unset ${unset.sort().join(" ")}; ` : ""}export ${NEUTRALIZED_FILES.map((n) => `${n}=/dev/null`).join(" ")}; `;
+}
+
+/** What Pi's bash says when its timeout fires. */
+export const TIMED_OUT = /Command timed out after (\d+) seconds/;

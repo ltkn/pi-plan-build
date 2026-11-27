@@ -1,0 +1,17 @@
+words: 85
+
+# Question
+
+where are orders cancelled?
+
+# What is being worked on
+
+order-cancel
+
+Budget: read at most ~20 files and stop after ~30 tool steps. If the question needs more, don't keep going: answer what you have and say which sub-question to split off.
+
+# Return exactly
+
+## Answer — the conclusion first, 5-15 lines
+## Files — `path:line — role`, up to ~20, no pastes; one role is `pattern to imitate` when relevant
+## Uncertainties — what wasn't found, or would need running code

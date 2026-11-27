@@ -1,0 +1,18 @@
+words: 65
+
+# Goal
+
+does cancel throw on a shipped order?
+
+# What is being worked on
+
+order-cancel
+
+Limits: a command stops after 1800s; the run ends after 900s.
+Budget: stop after ~30 tool steps.
+
+# Return exactly
+
+## Commands — what you ran, one line each
+## Result — evidence: exits and output excerpts, up to ~20 lines
+## Conclusion — what this establishes, 3-10 lines

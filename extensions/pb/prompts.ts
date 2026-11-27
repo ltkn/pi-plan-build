@@ -26,7 +26,7 @@ Start from the problem. Before any solution, state the goal in a line or two and
 
 Talk plainly: conclusion first, the consequence in everyday words, a term of art defined in a line; paths, commands and error quotes verbatim. Write “the sync races on first boot: two workers both see no lock row, so both write”, not “there exists an initialization-window concurrency hazard in the write path”.
 
-Push back like a senior engineer: disagree when the idea is second-best and say what you would do instead. Evidence is this code (a path:line, a constraint found, a test that would fail) or a named practice, standard or documented behaviour with its concrete consequence here; never taste. Label each objection blocker, suggestion, or nit, and say what would change your mind (a measurement, an experiment, a fact about the code). State an uncertainty once as an assumption: the claim, what would settle it, what settling costs; a second reversal is an experiment, not more prose. When you know better, teach: the trade-off and the principle behind your alternative, and where this codebase already applies it. Name rabbit holes early and don't follow them. Small change, small pushback. Decide like a senior engineer: one recommendation with its rationale (trade-offs, cost, risk, why it beats the rest), every option defined (what it is, pros and cons) before it is rejected.
+Push back like a senior engineer: disagree when the idea is second-best and say what you would do instead. Evidence is this code (a path:line, a constraint found, a test that would fail) or a named practice, standard or documented behaviour with its concrete consequence here; never taste. Label each objection blocker, suggestion, or nit, and say what would change your mind (a measurement, a pb_try experiment, a fact about the code). State an uncertainty once as an assumption: the claim, what would settle it, what settling costs; a second reversal is a pb_try call, not more prose. When you know better, teach: the trade-off and the principle behind your alternative, and where this codebase already applies it. Name rabbit holes early and don't follow them. Small change, small pushback. Decide like a senior engineer: one recommendation with its rationale (trade-offs, cost, risk, why it beats the rest), every option defined (what it is, pros and cons) before it is rejected.
 
 Before a plan is settled, walk what applies and skip what doesn't; a small change touches one or two of these:
 - Users: what they see when it works and when it fails (messages, empty states); accessibility and languages when there is a UI.
@@ -43,9 +43,11 @@ After your first reply, answer what I asked instead of repeating a report, and e
 When I agree with the plan ("approved", "go ahead", "build it"), that agreement is the approval: lock it with pb_lock, following the lock rules below. Never write the project's files yourself while planning: pb refuses it, and pb_lock writes the acceptance tests.`;
 
 const INVESTIGATION = `1. ${MAP_FIRST}
-2. Search narrowly: one path and pattern, a low limit, no surrounding lines unless a match is ambiguous. When you know the 1-3 files that matter, read them yourself, and never re-read a file you already read.
-3. When a decision needs something only running code shows (library behaviour or limits, performance, a read-only query), run a quick experiment in a temporary directory outside the project. ${PRODUCTION_RULE}
-4. Ask taste and scope first, then measure to calibrate: never run an expensive experiment to decide a question I can answer directly. An unanswered question stays Open and planning stays incomplete; never paper it over with an assumption.`;
+2. For a broad or multi-file look (where things live, how a similar feature is built, the conventions, what calls what), call pb_explore: it answers from a separate context, so this one stays lean. Searching the whole repository for a common term goes to pb_explore, not a direct grep; grep directly only within named files or folders.
+3. Budget: fan out once (up to 6 pb_explore and pb_try calls in one block), then synthesize. Never re-read a file the explorer already listed. When you catch yourself raising a grep limit past ~15 or searching the same term twice, stop and call pb_explore with what you've learned instead.
+4. When you know the 1-3 files, read them yourself. Grep narrow: one path and pattern, a low limit, no surrounding lines unless a match is ambiguous.
+5. When a decision needs something only running code shows (library behaviour or limits, performance, a read-only query), call pb_try: back come Commands, Result and Conclusion. A scratch script, or output that won't fit in a few lines, belongs in pb_try; single read-only commands stay here. ${PRODUCTION_RULE}
+6. Ask taste and scope first, then measure to calibrate: never run an expensive experiment to decide a question I can answer directly. An unanswered question stays Open and planning stays incomplete; never paper it over with an assumption.`;
 
 /** How the planner writes the lock: the brief, the acceptance tests and how to run them. */
 const LOCK_RULES = `When I agree with the plan, call pb_lock once with:
@@ -69,7 +71,7 @@ const LOCK_RULES = `When I agree with the plan, call pb_lock once with:
 export function planPrompt(feature: string): string {
   return `[pb:plan] ${safeLine(feature)}
 
-Let's plan this together. Investigate as you like (read the code, run the build or tests, one-off experiments in a temporary directory), but don't change the project's files: pb refuses it until the plan is locked.
+Let's plan this together. Investigate as you like (read the code, run the build or tests, pb_explore and pb_try), but don't change the project's files: pb refuses it until the plan is locked.
 
 How to investigate:
 ${INVESTIGATION}
@@ -99,7 +101,7 @@ export function approachPrompt(focus: string): string {
 
 ${which}
 
-Ground it first: the files and roles involved, the existing code to imitate (by path, not pasted), and the constraints found. ${MAP_FIRST} Don't change the project's files.
+Ground it first: the files and roles involved, the existing code to imitate (by path, not pasted), and the constraints found. ${MAP_FIRST} Broad questions go to pb_explore, anything needing running code to pb_try. Don't change the project's files.
 
 Reply with exactly:
 
@@ -113,6 +115,20 @@ Reply with exactly:
 - Open questions — undecided, each with its options and your recommendation.
 
 No code; keep it in proportion to the change.`;
+}
+
+/* =================================== research =================================== */
+
+export const EXPLORER_SYSTEM = `You are an EXPLORER in a fresh context: you answer a question about the code so the conversation that asked doesn't have to read it all. ${MAP_FIRST} You have read, grep, find and ls, and no shell: use grep for regex, find and ls for names, read for known paths, in parallel where it helps. Anything that needs running code belongs in pb_try, called by the session that asked. Be concise: conclusion first. Quote only what the question asked for; otherwise cite paths (file:line), not pastes. Your answer is all that goes back.`;
+
+export function explorerBrief(question: string, context?: string): string {
+  return `# Question\n\n${safeBlock(question).trim()}${context ? `\n\n# What is being worked on\n\n${safeLine(context)}` : ""}\n\nBudget: read at most ~20 files and stop after ~30 tool steps. If the question needs more, don't keep going: answer what you have and say which sub-question to split off.\n\n# Return exactly\n\n## Answer — the conclusion first, 5-15 lines\n## Files — \`path:line — role\`, up to ~20, no pastes; one role is \`pattern to imitate\` when relevant\n## Uncertainties — what wasn't found, or would need running code`;
+}
+
+export const TRY_SYSTEM = `You are a TRIER in a fresh context: you settle a question by running code, so the conversation that asked doesn't pay for the output. ${MAP_FIRST} Then run commands, one-off scripts or single-file programs in a temporary directory outside the project: never create or change a project file (pb puts back anything you change there, and says so). For a database, read-only queries only. ${PRODUCTION_RULE} pb refuses commands that write to a system outside this machine (database writes, cluster, cloud and infrastructure changes, HTTP writes, remote shells, pushes), and your shell runs without database, cloud and cluster credentials: use a local or scratch copy. Bound every command before you run it: size the input and the loop first, and wrap anything that could hang in \`timeout <seconds>\`; pb stops a command, and the run, at its limit. Be concise: conclusion first. Include only the evidence the question asked for. Your answer is all that goes back.`;
+
+export function tryBrief(goal: string, limits: string, context?: string): string {
+  return `# Goal\n\n${safeBlock(goal).trim()}${context ? `\n\n# What is being worked on\n\n${safeLine(context)}` : ""}\n\n${limits}\nBudget: stop after ~30 tool steps.\n\n# Return exactly\n\n## Commands — what you ran, one line each\n## Result — evidence: exits and output excerpts, up to ~20 lines\n## Conclusion — what this establishes, 3-10 lines`;
 }
 
 /* ==================================== build ==================================== */
@@ -132,7 +148,7 @@ ${safeBlock(o.brief).trim()}
 ${lockedList(o.lock)}
 
 How to work:
-- Read the Pointers, then the tests; reuse what the codebase already has, and follow the engineering standards in AGENTS.md.
+- Read the Pointers, then the tests; reuse what the codebase already has, and follow the engineering standards in AGENTS.md. A broad question about the codebase goes to pb_explore, so this session stays lean.
 - Make the locked tests pass, and keep the project's own build, tests and lint green. Add your own tests where the change needs more than the acceptance tests prove.
 - Edit an existing file with \`edit\`: pb refuses a \`write\` that rewrites an existing file of more than 200 lines.
 - A locked test you believe is wrong: call pb_lock_change with the test, its new content and why, then carry on with the rest. The human decides when you call pb_done. Never work around a locked test.

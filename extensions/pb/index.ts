@@ -11,10 +11,12 @@
  *   /pb:undo [base]     the change's files back to the last green gate, or the base
  *   /pb:commit          commit the change, after you confirm in an editor
  *   /pb:status          where the change stands
+ *   pb_explore, pb_try  questions answered from a fresh context: by reading the code, or by running code
+ *                       behind a guard (no credentials, no remote writes, what it changes put back)
  *
- *   plan.ts planning and pb_lock · build.ts the build session and pb_done · gate.ts the gate · review.ts and
- *   probe.ts the review and its probes · fix.ts the fix round · workspace.ts every git operation ·
- *   change.ts the change's state on disk
+ *   research.ts pb_explore and pb_try (try-guard.ts guards pb_try's shell) · plan.ts planning and pb_lock ·
+ *   build.ts the build session and pb_done · gate.ts the gate · review.ts and probe.ts the review and its
+ *   probes · fix.ts the fix round · workspace.ts every git operation · change.ts the change's state on disk
  */
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { registerBuild } from "./build.ts";
@@ -22,6 +24,7 @@ import { registerCommit } from "./commit.ts";
 import { registerFix } from "./fix.ts";
 import { registerPlan } from "./plan.ts";
 import { recoverPendingProbe } from "./probe.ts";
+import { registerResearch } from "./research.ts";
 import { registerReview } from "./review.ts";
 import { forgetDispatch, sessionOf, takeDispatch } from "./session.ts";
 import { registerStatus } from "./status.ts";
@@ -29,6 +32,7 @@ import { registerUndo } from "./undo.ts";
 import { dropPrivateIndexes } from "./workspace.ts";
 
 export default function pb(pi: ExtensionAPI) {
+  registerResearch(pi);
   registerPlan(pi);
   registerBuild(pi);
   registerReview(pi);
