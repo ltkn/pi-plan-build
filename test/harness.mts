@@ -133,11 +133,19 @@ export function setup(o: { config?: Record<string, unknown>; sibling?: boolean; 
       return { text: "edited" };
     }
     if (name === "bash") {
+      let result: ToolResult;
       try {
-        return { text: sh(repo, String(params.command)) };
+        result = { text: sh(repo, String(params.command)) };
       } catch (e) {
-        return { text: String((e as { stdout?: string }).stdout ?? ""), error: "exit != 0" };
+        result = { text: String((e as { stdout?: string }).stdout ?? ""), error: "exit != 0" };
       }
+      // Like Pi, every tool_result handler may extend what the model sees.
+      let content = [{ type: "text", text: result.text }];
+      for (const h of r.handlers.tool_result ?? []) {
+        const patch = (await h({ type: "tool_result", toolCallId: "call", toolName: name, input: params, content, isError: !!result.error }, r.ctx)) as { content?: typeof content } | undefined;
+        if (patch?.content) content = patch.content;
+      }
+      return { ...result, text: content.map((c) => c.text).join("") };
     }
     throw new Error(`the harness has no tool ${name}`);
   };
@@ -279,8 +287,7 @@ export const LOCK = (over: Record<string, unknown> = {}) => ({
   name: "order-cancel",
   title: "Admins can cancel a pending order",
   brief: "## Goal\nA pending order can be cancelled; any other order refuses.\n\n## Decisions\n- Throw on a non-pending order: callers must not cancel a shipped one.\n\n## Not covered by tests\nNothing.",
-  tests: [{ path: "tests/order.test.mjs", content: ORDER_TEST }],
-  commands: [{ repo: ".", runner: "node", files: ["tests/order.test.mjs"] }],
+  tests: [{ path: "acceptance/order.mjs", content: ORDER_TEST }],
   ...over,
 });
 

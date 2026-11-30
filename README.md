@@ -21,8 +21,9 @@ between the agent and "done":
    confirmed gaps are fixed once, each with a proof pb saw fail.
 5. **Commit.** You see the files and the message; pb commits only after you confirm.
 
-You plan and you commit. Nothing in between waits for you, except a test command that chains shells or
-reaches the network, a request to change a locked test, or a gate still red after `maxAttempts`.
+You plan and you commit. Nothing in between waits for you, except a command that would write beyond this
+machine, use your logins or change files it shouldn't (pb asks first), a request to change a locked test, or a
+gate still red after `maxAttempts`.
 
 ## Install
 
@@ -59,9 +60,10 @@ attacks it.
 | `/pb:status` | where the change stands, and what's next |
 
 In any session, two tools answer questions from a fresh context, so the session that asked stays lean:
-**`pb_explore`** reads the code (no shell), **`pb_try`** runs code to settle a question: without database,
-cloud and cluster credentials, never writing to a system outside this machine, and with anything it changes
-in the workspace put back. Both are bounded by work, not time: a run gets `maxResearchSteps` tool calls, and is
+**`pb_explore`** reads the code (no shell), **`pb_try`** runs code to settle a question: it writes and runs
+scripts in a scratch copy of the workspace with your installed dependencies linked in, its shell has no
+credentials, and it asks you before a write beyond this machine, a command using your logins (a read-only
+production query included), an install, or a change outside the copy. Both are bounded by work, not time: a run gets `maxResearchSteps` tool calls, and is
 stopped earlier only when it shows no sign of life for 10 minutes (a hung model server). A slow local model that
 keeps working is never cut off.
 

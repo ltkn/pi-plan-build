@@ -6,11 +6,49 @@
 // MOCK_REVIEW (the reviewer): a JSON array of findings to report through report_findings; "silent" reports nothing;
 // "crash" exits non-zero before reporting. Unset reports an empty list.
 // MOCK_BRIEF_OUT / MOCK_ARGS_OUT: files that receive the reviewer's brief and argv.
+// `--mode rpc` (a run whose dialogs reach the caller): the prompt, brief included, comes on stdin; the run ends
+// with `agent_settled` and stays alive until pb closes it, as Pi does. MOCK_TRY_ASK (the trier): a JSON dialog
+// the guard opens before the trier answers; the caller's response is written to MOCK_ASK_OUT.
 // Like Pi, `--tools` replaces the whole tool selection: a report through a tool it doesn't name never happens.
 import * as fs from "node:fs";
 
 const argv = process.argv.slice(2);
-const brief = fs.readFileSync(argv.find((a) => a.startsWith("@")).slice(1), "utf8");
+const rpc = argv[argv.indexOf("--mode") + 1] === "rpc";
+/** RPC records from pb, one JSON object per line. */
+const incoming = [];
+let wake;
+let stdinEnded = false;
+if (rpc) {
+  let buf = "";
+  process.stdin.on("data", (d) => {
+    buf += d.toString();
+    const lines = buf.split("\n");
+    buf = lines.pop() ?? "";
+    for (const l of lines) if (l.trim()) incoming.push(JSON.parse(l));
+    wake?.();
+  });
+  process.stdin.on("end", () => {
+    stdinEnded = true;
+    wake?.();
+  });
+}
+const nextRecord = async (match) => {
+  for (;;) {
+    const at = incoming.findIndex(match);
+    if (at >= 0) return incoming.splice(at, 1)[0];
+    if (stdinEnded) return undefined;
+    await new Promise((r) => (wake = r));
+  }
+};
+const brief = rpc ? (await nextRecord((r) => r.type === "prompt")).message : fs.readFileSync(argv.find((a) => a.startsWith("@")).slice(1), "utf8");
+if (rpc) console.log(JSON.stringify({ id: "pb-prompt", type: "response", command: "prompt", success: true, data: { disposition: "started" } }));
+/** The run is over: in print mode the process exits; over RPC it settles and waits for pb to close it. */
+const finish = async () => {
+  if (!rpc) process.exit(0);
+  console.log(JSON.stringify({ type: "agent_settled" }));
+  await nextRecord(() => false);
+  process.exit(0);
+};
 if (process.env.MOCK_BRIEF_OUT) fs.writeFileSync(process.env.MOCK_BRIEF_OUT, brief);
 if (process.env.MOCK_ARGS_OUT) fs.writeFileSync(process.env.MOCK_ARGS_OUT, argv.join("\n"));
 const id = `mock-${process.pid}-${Date.now()}`;
@@ -46,6 +84,11 @@ if (system.includes("You are an EXPLORER")) {
   process.exit(0);
 }
 if (system.includes("You are a TRIER")) {
+  if (process.env.MOCK_TRY_ASK) {
+    console.log(JSON.stringify({ type: "extension_ui_request", id: "ask-1", ...JSON.parse(process.env.MOCK_TRY_ASK) }));
+    const answer = await nextRecord((r) => r.type === "extension_ui_response" && r.id === "ask-1");
+    if (process.env.MOCK_ASK_OUT) fs.writeFileSync(process.env.MOCK_ASK_OUT, JSON.stringify(answer ?? null));
+  }
   if (process.env.MOCK_GUARD_OUT) fs.writeFileSync(process.env.MOCK_GUARD_OUT, `${process.env.PI_PB_TRY_GUARD ?? ""}\n${argv.join("\n")}`);
   const writes = Object.entries(JSON.parse(process.env.MOCK_TRY_WRITE ?? "{}")).filter(([file]) => brief.includes(file));
   if (brief.includes("hang") && writes.length) {
@@ -62,7 +105,7 @@ if (system.includes("You are a TRIER")) {
   if (writes.length) console.log(JSON.stringify({ type: "tool_execution_end", toolCallId: "mock-write" }));
   if (brief.includes("slow")) await new Promise((r) => setTimeout(r, 300));
   say([{ type: "text", text: "## Conclusion\nIt works." }]);
-  process.exit(0);
+  await finish();
 }
 const mode = process.env.MOCK_REVIEW;
 if (mode === "crash") {

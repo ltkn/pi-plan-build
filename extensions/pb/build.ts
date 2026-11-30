@@ -4,6 +4,7 @@
  * runs the gate and decides what comes next; pb_lock_change; and the compaction summary pb writes itself.
  */
 import * as fs from "node:fs";
+import * as os from "node:os";
 import type { AgentToolResult, ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { type Lock, MAX_REQUEST_CHARS, appendLog, buildAuthority, humanAuthority, liveElsewhere, markLiveSession, now, readActive, readGate, readLock, readReview, sha256, writeActive, writeGate, writeLock } from "./change.ts";
 import { readConfig } from "./config.ts";
@@ -13,13 +14,16 @@ import { capText, safeLine } from "./markdown.ts";
 import { builderPrompt, compactionSummary } from "./prompts.ts";
 import { Type } from "./schema.ts";
 import { activeChange, changeRepos, cmd, dispatchAfterRun, hasRole, post, requireRole, sessionOf } from "./session.ts";
-import { commandCap, EXECUTION_TOOLS } from "./shell-rules.ts";
+import { EXECUTION_TOOLS, commandCap, commandRisk } from "./shell-rules.ts";
 import { stackCommands } from "./stack.ts";
-import { absolutePath, changedFiles, locate, modelPath, repoByName, repoOfShown, shownPath, snapshot } from "./workspace.ts";
+import { lockedTestCommand } from "./test-spec.ts";
+import { absolutePath, changedFiles, locate, modelPath, projectRepo, relOfShown, repoByName, repoOfShown, shownPath, siblingRepos, snapshot, writableIn } from "./workspace.ts";
 
 /** Above this many lines, an existing file is edited, never rewritten whole: a rewrite costs minutes of decode and can drop what it didn't mean to touch. */
 const REWRITE_LINE_LIMIT = 200;
 const GREENS_KEPT = 20;
+const RUN_IT = "Run it";
+const REFUSE_IT = "Refuse";
 
 export const text = (t: string, terminate = false): AgentToolResult<undefined> => ({ content: [{ type: "text", text: t }], details: undefined, ...(terminate ? { terminate: true } : {}) });
 
@@ -38,7 +42,7 @@ const lineCount = (file: string): number => {
 /** The change's own commands, which get the gate's time limit when the builder runs them itself. */
 function gateCommands(cwd: string, lock: Lock): string[] {
   const { config } = readConfig(cwd);
-  const out = lock.commands.map((c) => c.command);
+  const out = lock.tests.flatMap((t) => lockedTestCommand(relOfShown(t.path))?.command ?? []);
   for (const r of lock.repos) {
     const repo = repoByName(cwd, r.name);
     if (!repo) continue;
@@ -103,7 +107,7 @@ export function registerBuild(pi: ExtensionAPI) {
     },
   });
 
-  pi.on("tool_call", (e, ctx) => {
+  pi.on("tool_call", async (e, ctx) => {
     const active = readActive(ctx.cwd);
     if (!active?.name || !hasRole(active, sessionOf(ctx), "build")) return undefined;
     const lock = readLock(ctx.cwd, active.name);
@@ -125,7 +129,18 @@ export function registerBuild(pi: ExtensionAPI) {
     }
     if (EXECUTION_TOOLS.has(ev.toolName)) {
       const { config } = readConfig(ctx.cwd);
-      const cap = commandCap({ command: String(ev.input.command ?? ""), asked: ev.input.timeout as number | undefined, shellSec: config.commandTimeoutSec, gateSec: config.gateTimeoutSec, gateCommands: gateCommands(ctx.cwd, lock) });
+      const command = String(ev.input.command ?? "");
+      // The builder's shell is its own to use inside the change; a remote write, the user's logins, privileges or
+      // a change outside the change's repositories is put to the human first, and refused with nobody to ask.
+      const inChange = new Set(lock.repos.map((r) => r.name));
+      const others = [projectRepo(ctx.cwd), ...siblingRepos(ctx.cwd)].filter((r) => !inChange.has(r.name)).map((r) => r.root);
+      const roots = [...lock.repos.flatMap((r) => repoByName(ctx.cwd, r.name)?.root ?? []), os.tmpdir()];
+      const risk = commandRisk(command, { cwd: ctx.cwd, writable: writableIn(roots, others), installs: false, credentials: false });
+      if (risk) {
+        const choice = ctx.hasUI ? await ctx.ui.select(`The build of ${lock.name} wants to run ${risk.reason}:\n\n${command}`, [RUN_IT, REFUSE_IT]) : undefined;
+        if (choice !== RUN_IT) return { block: true, reason: `The human did not approve ${risk.reason}. Don't look for another way: name what you would run and why when you call pb_done.` };
+      }
+      const cap = commandCap({ command, asked: ev.input.timeout as number | undefined, shellSec: config.commandTimeoutSec, gateSec: config.gateTimeoutSec, gateCommands: gateCommands(ctx.cwd, lock) });
       if (cap !== undefined) ev.input.timeout = cap;
     }
     return undefined;

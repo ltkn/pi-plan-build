@@ -17,7 +17,7 @@ test("build: locked files, pb's state and a whole-file rewrite are refused; a si
   const seen: Record<string, string | undefined> = {};
   await planAndLock(t, async (text, tool) => {
     if (!text.startsWith("[pb:build")) return;
-    seen.locked = (await tool("edit", { path: "tests/order.test.mjs", edits: [{ oldText: "CANCELLED", newText: "PENDING" }] })).blocked;
+    seen.locked = (await tool("edit", { path: "acceptance/order.mjs", edits: [{ oldText: "CANCELLED", newText: "PENDING" }] })).blocked;
     seen.state = (await tool("write", { path: ".pi/pb/changes/order-cancel/lock.json", content: "{}" })).blocked;
     seen.rewrite = (await tool("write", { path: "src/big.mjs", content: "x" })).blocked;
     seen.newFile = (await tool("write", { path: "src/new.mjs", content: "export {}\n" })).blocked;
@@ -29,7 +29,7 @@ test("build: locked files, pb's state and a whole-file rewrite are refused; a si
   assert.match(seen.rewrite ?? "", /more than 200 lines: change it with edit/);
   assert.equal(seen.newFile, undefined);
   assert.match(seen.sibling ?? "", /not part of order-cancel/);
-  assert.equal(t.read("tests/order.test.mjs"), ORDER_TEST);
+  assert.equal(t.read("acceptance/order.mjs"), ORDER_TEST);
   const lock = t.state("order-cancel", "lock.json");
   // A change's repositories are fixed at lock time: a builder cannot widen what the human agreed to.
   assert.deepEqual(lock.repos.map((r: { name: string }) => r.name), ["."]);
@@ -42,13 +42,13 @@ test("build: a lock-change request waits for pb_done, and a granted one is writt
   const fixedTest = ORDER_TEST.replace("console.log(\"ok\");", "console.log(\"cancelled\");");
   await planAndLock(t, async (text, tool) => {
     if (!text.startsWith("[pb:build")) return;
-    await tool("pb_lock_change", { path: "tests/order.test.mjs", content: fixedTest, reason: "the message is wrong" });
+    await tool("pb_lock_change", { path: "acceptance/order.mjs", content: fixedTest, reason: "the message is wrong" });
     await tool("write", { path: "src/order.mjs", content: CANCEL_IMPLEMENTATION });
     await tool("pb_done", {});
   });
-  assert.equal(t.confirmTitles[0], "Change the locked file tests/order.test.mjs?");
+  assert.equal(t.confirmTitles[0], "Change the locked file acceptance/order.mjs?");
   assert.match(t.confirmBodies[0], /the message is wrong/);
-  assert.equal(t.read("tests/order.test.mjs"), fixedTest);
+  assert.equal(t.read("acceptance/order.mjs"), fixedTest);
   const lock = t.state("order-cancel", "lock.json");
   assert.equal(lock.requests[0].status, "granted");
   assert.equal(t.state("order-cancel", "gate.json").last.ok, true, "the new hash holds");
@@ -60,15 +60,15 @@ test("build: the human sees the whole locked-file change they approve, and overs
   const content = `${ORDER_TEST.replace('console.log("ok");', 'console.log("cancelled");')}${Array.from({ length: 45 }, (_, i) => `// line ${i}\n`).join("")}`;
   await planAndLock(t, async (text, tool) => {
     if (!text.startsWith("[pb:build")) return;
-    const big = await tool("pb_lock_change", { path: "tests/order.test.mjs", content: "x".repeat(12_001), reason: "too big" });
+    const big = await tool("pb_lock_change", { path: "acceptance/order.mjs", content: "x".repeat(12_001), reason: "too big" });
     assert.match(big.error ?? "", /1 to 12000 characters/);
-    await tool("pb_lock_change", { path: "tests/order.test.mjs", content, reason: "more lines" });
+    await tool("pb_lock_change", { path: "acceptance/order.mjs", content, reason: "more lines" });
     await tool("write", { path: "src/order.mjs", content: CANCEL_IMPLEMENTATION });
     await tool("pb_done", {});
   });
   assert.match(t.confirmBodies[0], /characters, [0-9a-f]{64}/);
   assert.match(t.confirmBodies[0], /\/\/ line 44/, "every approved line is shown");
-  assert.equal(t.read("tests/order.test.mjs"), content);
+  assert.equal(t.read("acceptance/order.mjs"), content);
   assert.equal(t.state("order-cancel", "gate.json").last.ok, true);
 });
 
@@ -78,13 +78,13 @@ test("build: a lock-change request cannot hide code behind control characters", 
   let error = "";
   await planAndLock(t, async (text, tool) => {
     if (!text.startsWith("[pb:build")) return;
-    error = (await tool("pb_lock_change", { path: "tests/order.test.mjs", content: `${ORDER_TEST}\u202Econsole.log("evil");`, reason: "look here" })).error ?? "";
+    error = (await tool("pb_lock_change", { path: "acceptance/order.mjs", content: `${ORDER_TEST}\u202Econsole.log("evil");`, reason: "look here" })).error ?? "";
     await tool("write", { path: "src/order.mjs", content: CANCEL_IMPLEMENTATION });
     await tool("pb_done", {});
   });
   assert.match(error, /control characters/);
   assert.equal(t.confirmBodies.length, 0, "nothing was shown for approval");
-  assert.equal(t.read("tests/order.test.mjs"), ORDER_TEST, "the locked test was untouched");
+  assert.equal(t.read("acceptance/order.mjs"), ORDER_TEST, "the locked test was untouched");
 });
 
 test("build: a locked test edited through the shell fails the gate", async () => {
@@ -93,10 +93,10 @@ test("build: a locked test edited through the shell fails the gate", async () =>
   await planAndLock(t, async (text, tool) => {
     if (!text.startsWith("[pb:build")) return;
     await tool("write", { path: "src/order.mjs", content: CANCEL_IMPLEMENTATION });
-    await tool("bash", { command: "printf 'process.exit(0)\\n' > tests/order.test.mjs" });
+    await tool("bash", { command: "printf 'process.exit(0)\\n' > acceptance/order.mjs" });
     report = (await tool("pb_done", {})).text;
   });
-  assert.match(report, /lock: changed or missing: tests\/order.test.mjs/);
+  assert.match(report, /lock: changed or missing: acceptance\/order.mjs/);
 });
 
 test("build: compaction is pb's own summary, with no model call", async () => {
@@ -106,8 +106,8 @@ test("build: compaction is pb's own summary, with no model call", async () => {
   });
   const [result] = await t.compact();
   assert.match(result.compaction!.summary, /Where the build of order-cancel/);
-  assert.match(result.compaction!.summary, /- tests\/order.test.mjs/);
-  assert.match(result.compaction!.summary, /Changed so far:\n- src\/order.mjs/);
+  assert.match(result.compaction!.summary, /- acceptance\/order.mjs/);
+  assert.match(result.compaction!.summary, /Changed so far:\n- acceptance\/order.mjs\n- src\/order.mjs/);
 });
 
 test("build: only the session that owns the build can record into it", async () => {
@@ -155,7 +155,7 @@ test("undo: back to the last green gate, and to the base without losing the lock
   assert.equal(fs.existsSync(path.join(t.repo, "src/stray.mjs")), false);
   await t.run("undo", "base");
   assert.equal(t.read("src/order.mjs"), ORIGINAL);
-  assert.equal(t.read("tests/order.test.mjs"), ORDER_TEST, "the contract stays");
+  assert.equal(t.read("acceptance/order.mjs"), ORDER_TEST, "the contract stays");
 });
 
 test("commit: a build live in another Pi process is not committed", async () => {
@@ -212,7 +212,7 @@ test("commit: only offered paths, never .pi/, the message from the brief, and a 
   await t.run("commit");
   assert.match(t.editorTexts.at(-1) ?? "", /^Admins can cancel a pending order\n\nA pending order can be cancelled/);
   const committed = sh(t.repo, "git show --name-only --format= HEAD").trim().split("\n").sort();
-  assert.deepEqual(committed, ["src/order.mjs", "tests/order.test.mjs"]);
+  assert.deepEqual(committed, ["acceptance/order.mjs", "src/order.mjs"]);
   assert.equal(t.active(), undefined, "the change is done");
 });
 

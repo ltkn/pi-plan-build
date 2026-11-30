@@ -14,7 +14,7 @@ import { type Hygiene, hygiene, weakening } from "./diff-checks.ts";
 import { gateWorkspace } from "./gate-workspace.ts";
 import { packageScript } from "./manifest.ts";
 import { safeBlock, safeLine } from "./markdown.ts";
-import { renderLockedFileCommand } from "./test-spec.ts";
+import { lockedTestCommand } from "./test-spec.ts";
 import { stackCommands } from "./stack.ts";
 import { type TestFailure, type TestReport, expectsReport, failureLines, testsFailed, withReport } from "./test-reports.ts";
 import { type Repo, absolutePath, changedFiles, parseShownPath, projectRepo, relOfShown, repoOfShown, shownPath, siblingRepos, snapshot, treeId } from "./workspace.ts";
@@ -196,7 +196,6 @@ export async function runGate(input: GateInput): Promise<GateResult> {
     for (const p of prepared) {
       const copy = workspace.repos[input.repos.findIndex((r) => r.repo.name === p.repo.name)];
       const { stack } = p;
-      const lockedSpec = lock?.commands.find((c) => c.repo === p.repo.name);
       const progress = (what: string) => input.onProgress?.(`${p.repo.name === "." ? "" : `${p.repo.name} · `}${what}`);
 
       const run = async (check: CheckName, command: CommandInput | null, tests = false): Promise<boolean> => {
@@ -223,23 +222,18 @@ export async function runGate(input: GateInput): Promise<GateResult> {
       if (!built) {
         for (const check of ["locked tests", "tests", "lint"] as const) checks.push({ repo: p.repo.name, check, status: "skipped", detail: "the build failed" });
       } else {
-        const testFiles = lockedTestsIn(lock, p.repo.name);
-        if (testFiles.length && !lockedSpec) {
-          checks.push({ repo: p.repo.name, check: "locked tests", status: "failed", detail: `${p.repo.name} has locked tests but no command to run them.` });
-          continue;
-        }
-        // One command per locked test. The files come from lock.tests — the same hashed list the build guard
+        // One `node <file>` per locked test. The files come from lock.tests — the same hashed list the build guard
         // protects — so a name that is not a locked test can never be labelled a "locked tests" proof. Its exit
         // status, not argv text or a report the test process writes, is the proof that the contract ran.
-        for (const file of testFiles) {
-          const rendered = renderLockedFileCommand(lockedSpec!, relOfShown(file.path));
+        for (const file of lockedTestsIn(lock, p.repo.name)) {
+          const rendered = lockedTestCommand(relOfShown(file.path));
           if (!rendered) {
             checks.push({ repo: p.repo.name, check: "locked tests", status: "failed", detail: `pb cannot run ${safeLine(file.path)} on its own.` });
             continue;
           }
           await run("locked tests", argvCommand(rendered.command, rendered.argv), true);
         }
-        if (stack.test && stack.test !== lockedSpec?.command) await run("tests", shellCommand(stack.test), true);
+        if (stack.test) await run("tests", shellCommand(stack.test), true);
         await run("lint", stack.lint ? shellCommand(stack.lint) : null);
       }
 

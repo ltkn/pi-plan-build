@@ -65,6 +65,8 @@ export function decodeTestSpec(raw: unknown): TestSpec | undefined {
   if (!raw || typeof raw !== "object") return undefined;
   const value = raw as { runner?: unknown; files?: unknown };
   if (!isTestRunner(value.runner) || !Array.isArray(value.files) || value.files.length < 1 || value.files.length > 64) return undefined;
+  // `node a b` runs only `a`: the rest are its arguments, so a second file would be named but never run.
+  if (value.runner === "node" && value.files.length !== 1) return undefined;
   const files: string[] = [];
   for (const f of value.files) {
     if (!isTestFile(f)) return undefined;
@@ -82,17 +84,12 @@ export function renderTestCommand(spec: unknown): RenderedTestCommand | undefine
 }
 
 /**
- * One locked file at a time, with project config that can deselect it neutralised. A single command naming
- * many files does not prove they all ran (Node treats later names as argv; pytest can deselect via pytest.ini),
- * and a report is written by the test process itself, so neither can be the gate's proof. Exit status of a
- * command pb renders for exactly one file is.
+ * The command that runs one locked acceptance test: `node <file>` executes that file and nothing else, so its
+ * exit status proves the contract ran. Every framework runner treats a path as a filter that project config
+ * can deselect, and a second file after `node <file>` is only an argument, so each locked file gets its own.
  */
-export function renderLockedFileCommand(spec: TestSpec, file: string): RenderedTestCommand | undefined {
-  // `node <file>` executes that file and nothing else. Every other runner treats the file as a filter, so
-  // project config can deselect it while the command still exits 0. New locks only accept `node`.
-  if (spec.runner !== "node") return undefined;
-  const decoded = decodeTestSpec({ ...spec, files: [file] });
-  if (!decoded) return undefined;
+export function lockedTestCommand(file: string): RenderedTestCommand | undefined {
+  if (!isTestFile(file)) return undefined;
   const argv = ["node", file];
   return { argv, command: argv.map(shown).join(" ") };
 }

@@ -4,12 +4,11 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 import { afterEach, test } from "node:test";
 import { forgetLiveSession, markLiveSession } from "../extensions/pb/change.ts";
-import { argvCommand } from "../extensions/pb/command.ts";
 import { readConfig } from "../extensions/pb/config.ts";
 import { prepareProbe, recoveryFile, runProbe, withProbe } from "../extensions/pb/probe.ts";
 import { testsFailed } from "../extensions/pb/test-reports.ts";
 import { projectRepo, snapshot } from "../extensions/pb/workspace.ts";
-import { CANCEL_IMPLEMENTATION, ORDER_TEST, type Agent, planAndLock, setup, sh } from "./harness.mts";
+import { CANCEL_IMPLEMENTATION, LOCK, ORDER_TEST, type Agent, planAndLock, setup, sh } from "./harness.mts";
 
 afterEach(() => {
   delete process.env.MOCK_REVIEW;
@@ -32,7 +31,7 @@ const build = (fix?: Agent): Agent => async (text, tool, session) => {
 
 const GAP_CONFIRMED = { priority: "P2", kind: "gap", file: "src/order.mjs", line: 3, title: "cancelledBy is never checked", fix: "assert it", probe: { file: "src/order.mjs", old: 'order.actor ?? "admin"', new: '"nobody"' } };
 const GAP_DISPROVED = { priority: "P1", kind: "gap", file: "src/order.mjs", line: 3, title: "the status may not change", fix: "test it", probe: { file: "src/order.mjs", old: 'status: "CANCELLED"', new: 'status: "PENDING"' } };
-const GAP_ON_A_TEST = { priority: "P2", kind: "gap", file: "tests/order.test.mjs", title: "probing a test", fix: "no", probe: { file: "tests/order.test.mjs", old: "CANCELLED", new: "X" } };
+const GAP_ON_A_TEST = { priority: "P2", kind: "gap", file: "acceptance/order.mjs", title: "probing a test", fix: "no", probe: { file: "acceptance/order.mjs", old: "CANCELLED", new: "X" } };
 const GAP_ON_OLD_LINE = { priority: "P2", kind: "gap", file: "README.md", title: "untouched line", fix: "no", probe: { file: "README.md", old: "demo", new: "x" } };
 const BUG = { priority: "P1", kind: "bug", file: "src/order.mjs", line: 2, title: "a cancelled order can be cancelled again", fix: "refuse it", test: "cancel twice" };
 const GAP_BROKEN_BUILD = { priority: "P2", kind: "gap", file: "src/order.mjs", line: 3, title: "a probe that breaks the build", fix: "no", probe: { file: "src/order.mjs", old: 'order.actor ?? "admin"', new: "order.actor ?? (" } };
@@ -57,41 +56,41 @@ test("test reports: a parsed failure is red even when the runner exits 0", () =>
 });
 
 test("probe: a failing JUnit report that exits 0 disproves the gap", async () => {
-  const t = setup();
-  t.write("tests/order.test.mjs", ORDER_TEST);
-  t.write("run-tests.mjs", `import fs from "node:fs";\nimport { spawnSync } from "node:child_process";\nconst r = spawnSync(process.execPath, ["tests/order.test.mjs"], { stdio: "ignore" });\nfs.mkdirSync("target/surefire-reports", { recursive: true });\nfs.writeFileSync("target/surefire-reports/TEST-a.xml", r.status === 0 ? "<testsuite/>" : '<testsuite><testcase classname="app.OrderTest" name="cancels"><failure message="expected CANCELLED"/></testcase></testsuite>');\n`);
+  const t = setup({ config: { commands: { ".": { format: null, build: null, test: "node run-tests.mjs", lint: null, analyzers: [] } } } });
+  t.write("acceptance/order.mjs", ORDER_TEST);
+  t.write("run-tests.mjs", `import fs from "node:fs";\nimport { spawnSync } from "node:child_process";\nconst r = spawnSync(process.execPath, ["acceptance/order.mjs"], { stdio: "ignore" });\nfs.mkdirSync("target/surefire-reports", { recursive: true });\nfs.writeFileSync("target/surefire-reports/TEST-a.xml", r.status === 0 ? "<testsuite/>" : '<testsuite><testcase classname="app.OrderTest" name="cancels"><failure message="expected CANCELLED"/></testcase></testsuite>');\n`);
   const repo = projectRepo(t.repo);
   const base = snapshot(repo, "base")!;
   const original = t.read("src/order.mjs");
   const probe = { at: { repo, rel: "src/order.mjs" }, file: "src/order.mjs", original, probed: original.replace("return order;", 'return { ...order, status: "WRONG" };') };
-  const result = await runProbe({ cwd: t.repo, config: readConfig(t.repo).config, repos: [{ repo, base }], probe, lockCommand: argvCommand("node run-tests.mjs", ["node", "run-tests.mjs"]) });
+  const result = await runProbe({ cwd: t.repo, config: readConfig(t.repo).config, repos: [{ repo, base }], probe });
   assert.equal(result.outcome, "disproved", "a failing test exits 0 but its report still disproves the gap");
   assert.equal(t.read("src/order.mjs"), original, "the probe was restored");
 });
 
 test("probe: a project command's side effects stay in the private copy, never the real tree", async () => {
   const t = setup({ config: { commands: { ".": { format: null, build: null, test: "node side-effect.mjs", lint: null, analyzers: [] } } } });
-  t.write("tests/order.test.mjs", ORDER_TEST);
+  t.write("acceptance/order.mjs", ORDER_TEST);
   t.write("side-effect.mjs", `import fs from "node:fs";\nfs.writeFileSync("probe-side-effect.txt", "written by the reviewer's test script");\n`);
   const repo = projectRepo(t.repo);
   const base = snapshot(repo, "base")!;
   const original = t.read("src/order.mjs");
   const probe = { at: { repo, rel: "src/order.mjs" }, file: "src/order.mjs", original, probed: original.replace("return order;", 'return { ...order, status: "WRONG" };') };
-  const result = await runProbe({ cwd: t.repo, config: readConfig(t.repo).config, repos: [{ repo, base }], probe, lockCommand: argvCommand("node side-effect.mjs", ["node", "side-effect.mjs"]) });
+  const result = await runProbe({ cwd: t.repo, config: readConfig(t.repo).config, repos: [{ repo, base }], probe });
   assert.equal(result.outcome, "confirmed", result.detail);
   assert.equal(fs.existsSync(path.join(t.repo, "probe-side-effect.txt")), false, "a probe's test script cannot write into the working tree");
   assert.equal(t.read("src/order.mjs"), original, "the probe was restored");
 });
 
 test("probe: a probe that runs no tests is inconclusive", async () => {
-  const t = setup();
-  t.write("tests/order.test.mjs", ORDER_TEST);
+  const t = setup({ config: { commands: { ".": { format: null, build: null, test: "node empty-vitest.mjs vitest", lint: null, analyzers: [] } } } });
+  t.write("acceptance/order.mjs", ORDER_TEST);
   t.write("empty-vitest.mjs", `import fs from "node:fs";\nconst out = process.argv.find((a) => a.startsWith("--outputFile.json="))?.split("=")[1];\nif (out) fs.writeFileSync(out, JSON.stringify({ testResults: [] }));\n`);
   const repo = projectRepo(t.repo);
   const base = snapshot(repo, "base")!;
   const original = t.read("src/order.mjs");
   const probe = { at: { repo, rel: "src/order.mjs" }, file: "src/order.mjs", original, probed: original.replace("return order;", 'return { ...order, status: "WRONG" };') };
-  const result = await runProbe({ cwd: t.repo, config: readConfig(t.repo).config, repos: [{ repo, base }], probe, lockCommand: argvCommand("node empty-vitest.mjs vitest", ["node", "empty-vitest.mjs", "vitest"]) });
+  const result = await runProbe({ cwd: t.repo, config: readConfig(t.repo).config, repos: [{ repo, base }], probe });
   assert.equal(result.outcome, "inconclusive");
   assert.match(result.detail, /ran no tests/);
 });
@@ -114,7 +113,7 @@ test("review: a disproved gap is dropped, a probe on a test file or an untouched
   const byTitle = (s: string) => review.findings.find((f: { title: string }) => f.title.startsWith(s));
   assert.equal(byTitle("the status").status, "disproved", "the locked test caught it");
   assert.equal(byTitle("probing a test").probeOutcome, "invalid");
-  assert.match(byTitle("probing a test").probeDetail, /test file/);
+  assert.match(byTitle("probing a test").probeDetail, /locked test/);
   assert.match(byTitle("untouched line").probeDetail, /not on a line this change added/);
   assert.equal(t.read("README.md"), "demo\n", "never applied");
   assert.match(proofs[0], /Proven/);
@@ -122,6 +121,16 @@ test("review: a disproved gap is dropped, a probe on a test file or an untouched
   assert.equal(t.read("src/order.mjs"), SOURCE, "every probe was restored");
   assert.match(t.lastPost(), /PASS \(after the fix round\)/);
   assert.match(t.lastPost(), /fixed — proven by `node tests\/actor.test.mjs`/);
+});
+
+test("review: a probe is run against every locked test, so one caught by the second is disproved, not confirmed", async () => {
+  process.env.MOCK_REVIEW = JSON.stringify([GAP_CONFIRMED]);
+  const t = setup();
+  const actor = `import { cancel } from "../src/order.mjs";\nif (cancel({ status: "PENDING" }).cancelledBy !== "admin") process.exit(1);\n`;
+  await planAndLock(t, build(), LOCK({ tests: [{ path: "acceptance/order.mjs", content: ORDER_TEST }, { path: "acceptance/actor.mjs", content: actor }] }));
+  const finding = t.state("order-cancel", "findings.json").findings[0];
+  assert.equal(finding.status, "disproved", finding.probeDetail);
+  assert.match(finding.probeDetail, /node acceptance\/actor\.mjs/);
 });
 
 test("review: a probe that breaks the build proves nothing", async () => {
@@ -175,12 +184,39 @@ test("review: a bug needs a regression test pb saw fail, and it must pass once f
   assert.equal(finding.status, "fixed");
   assert.deepEqual(finding.proof, { runner: "node", files: ["tests/twice.test.mjs"] });
   const { sha256 } = await import("../extensions/pb/change.ts");
-  const entry = t.state("order-cancel", "lock.json").tests.find((x: { path: string }) => x.path === "tests/twice.test.mjs");
-  assert.ok(entry, "the proof test joined the lock");
-  assert.equal(entry.sha256, sha256(t.read("tests/twice.test.mjs")));
+  const entry = finding.proofFiles.find((x: { path: string }) => x.path === "tests/twice.test.mjs");
+  assert.equal(entry?.sha256, sha256(t.read("tests/twice.test.mjs")), "the proof is bound to the bytes pb saw");
+  assert.deepEqual(t.state("order-cancel", "lock.json").tests.map((x: { path: string }) => x.path), ["acceptance/order.mjs"], "a proof never joins the acceptance tests");
 });
 
-test("review: a suite-level proof still locks every test the fix round wrote", async () => {
+test("review: a proof written for the project's own runner leaves the gate green, since the gate never runs it as a locked test", async () => {
+  process.env.MOCK_REVIEW = JSON.stringify([BUG]);
+  const t = setup();
+  // Passes only under its own runner (\`node --test\`), as a vitest or jest test does: plain \`node <file>\` fails it.
+  const regression = `import test from "node:test";\nimport assert from "node:assert/strict";\nimport { cancel } from "../src/order.mjs";\ntest("an order is cancelled by root", () => {\n  assert.ok(process.env.NODE_TEST_CONTEXT, "run me with node --test");\n  assert.equal(cancel({ status: "PENDING" }).cancelledBy, "root");\n});\n`;
+  const replies: string[] = [];
+  // This suite itself runs under \`node --test\`, whose marker every child would inherit.
+  const inherited = process.env.NODE_TEST_CONTEXT;
+  delete process.env.NODE_TEST_CONTEXT;
+  try {
+    await planAndLock(
+      t,
+      build(async (_text, tool) => {
+        t.write("tests/twice.test.mjs", regression);
+        replies.push((await tool("pb_red", { finding: 1, command: { runner: "node-test", files: ["tests/twice.test.mjs"] } })).text);
+        t.write("src/order.mjs", SOURCE.replace('order.actor ?? "admin"', '"root"'));
+        replies.push((await tool("pb_done", {})).text);
+      }),
+    );
+  } finally {
+    if (inherited !== undefined) process.env.NODE_TEST_CONTEXT = inherited;
+  }
+  assert.match(replies[0], /Seen failing/);
+  assert.equal(t.state("order-cancel", "gate.json").last.ok, true, replies[1]);
+  assert.equal(t.state("order-cancel", "findings.json").findings[0].status, "fixed");
+});
+
+test("review: a suite-level proof is still bound to every test the fix round wrote", async () => {
   process.env.MOCK_REVIEW = JSON.stringify([BUG]);
   const t = setup();
   await planAndLock(
@@ -192,8 +228,8 @@ test("review: a suite-level proof still locks every test the fix round wrote", a
       assert.match(r.text, /Seen failing/);
     }),
   );
-  const entry = t.state("order-cancel", "lock.json").tests.find((x: { path: string }) => x.path === "tests/evidence.test.mjs");
-  assert.ok(entry, "the test is locked even though the command never named it");
+  const proofFiles = t.state("order-cancel", "findings.json").findings[0].proofFiles.map((x: { path: string }) => x.path);
+  assert.ok(proofFiles.includes("tests/evidence.test.mjs"), "bound even though the command never named it");
 });
 
 test("review: a proof that runs no tests proves nothing", async () => {
@@ -269,7 +305,7 @@ test("review: the reviewer gets read tools and report_findings, never a shell, a
   assert.equal(args[args.indexOf("--tools") + 1], "read,grep,find,ls,report_findings");
   assert.ok(args.includes("--no-extensions"));
   const brief = fs.readFileSync(process.env.MOCK_BRIEF_OUT, "utf8");
-  assert.match(brief, /## Locked acceptance tests \(proven by pb\)\n- tests\/order.test.mjs/);
+  assert.match(brief, /## Locked acceptance tests \(proven by pb\)\n- acceptance\/order.mjs/);
   assert.match(brief, /\+  return \{ \.\.\.order, status: "CANCELLED"/);
   assert.match(brief, /Gate: GREEN/);
 });

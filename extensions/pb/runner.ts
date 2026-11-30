@@ -59,7 +59,15 @@ export interface RunOptions {
   onText?: (text: string) => void;
   /** Save the run's session here, to open it later with `pi --session <file>`; unset = not saved. */
   sessionDir?: string;
+  /**
+   * Answers the run's own extension dialogs (its guard asking the human). With it, the run is driven over Pi's RPC
+   * protocol so a dialog can reach the caller; a dialog it can't answer is cancelled. Without it, the run has no UI.
+   */
+  ask?: (dialog: Dialog) => Promise<string | boolean | undefined>;
 }
+
+/** A dialog the fresh run's extension opened: a choice among options, or a yes/no. */
+export type Dialog = { method: "select"; title: string; options: string[] } | { method: "confirm"; title: string; message: string };
 
 export interface ToolCall {
   name: string;
@@ -146,7 +154,8 @@ async function runFreshProcess(o: RunOptions): Promise<RunResult> {
   await fs.promises.writeFile(sysFile, o.systemPrompt, { mode: 0o600 });
   await fs.promises.writeFile(briefFile, o.brief, { mode: 0o600 });
 
-  const args = ["--mode", "json", "-p", ...(o.sessionDir ? ["--session-dir", o.sessionDir] : ["--no-session"]), "--no-extensions"];
+  const rpc = !!o.ask;
+  const args = [...(rpc ? ["--mode", "rpc"] : ["--mode", "json", "-p"]), ...(o.sessionDir ? ["--session-dir", o.sessionDir] : ["--no-session"]), "--no-extensions"];
   // A restricted role must not carry the user's MCP servers: they would be spawned (and, since
   // 1.0.4, their tools kept by `--tools`) inside a process that is meant to see only the brief.
   // Skipped on an older Pi only because an unknown flag would fail every run; the floor is 1.5.
@@ -156,7 +165,9 @@ async function runFreshProcess(o: RunOptions): Promise<RunResult> {
   if (o.thinking) args.push("--thinking", o.thinking);
   if (o.tools.length) args.push("--tools", o.tools.join(","));
   else args.push("--no-tools"); // an empty allowlist means none: omitting the flag would leave Pi's defaults on
-  args.push("--append-system-prompt", sysFile, `@${briefFile}`, o.prompt);
+  // RPC takes its prompt on stdin and no `@file` argument: the brief travels inside the prompt instead.
+  args.push("--append-system-prompt", sysFile);
+  if (!rpc) args.push(`@${briefFile}`, o.prompt);
 
   const started = Date.now();
   let sessionId: string | undefined;
@@ -177,10 +188,18 @@ async function runFreshProcess(o: RunOptions): Promise<RunResult> {
     res.exitCode = await new Promise<number>((resolve) => {
       const inv = piInvocation(args);
       const posix = process.platform !== "win32";
-      const proc = spawn(inv.command, inv.args, { cwd: o.cwd, shell: false, stdio: ["ignore", "pipe", "pipe"], detached: posix, ...(o.env ? { env: { ...process.env, ...o.env } } : {}) });
+      const proc = spawn(inv.command, inv.args, { cwd: o.cwd, shell: false, stdio: ["pipe", "pipe", "pipe"], detached: posix, ...(o.env ? { env: { ...process.env, ...o.env } } : {}) });
+      /** RPC: the run settled (no more work will follow), so its process is stopped as a normal end. */
+      let settled = false;
+      const send = (record: object) => {
+        if (!closed && proc.stdin.writable) proc.stdin.write(`${JSON.stringify(record)}\n`);
+      };
       let buf = "";
       let stderr = "";
       let closed = false;
+      proc.stdin.on("error", () => {}); // a process that already exited cannot take an answer; its close says why
+      if (rpc) send({ id: "pb-prompt", type: "prompt", message: `${o.prompt}\n\n${o.brief}` });
+      else proc.stdin.end(); // print mode reads nothing: its input is closed, as an ignored stdin was
       let timer: ReturnType<typeof setTimeout> | undefined;
       let idleTimer: ReturnType<typeof setTimeout> | undefined;
       /** Tools that started and haven't ended: while one runs, the run is alive. */
@@ -202,6 +221,15 @@ async function runFreshProcess(o: RunOptions): Promise<RunResult> {
           return;
         }
         if (ev.type === "session") sessionId = ev.id ?? ev.sessionId ?? ev.session_id;
+        if (rpc && ev.type === "extension_ui_request") {
+          answerDialog(ev);
+          return;
+        }
+        if (rpc && ev.type === "response" && ev.id === "pb-prompt" && ev.success === false) {
+          res.error = String(ev.error ?? "the run refused its prompt");
+          return end();
+        }
+        if (rpc && ev.type === "agent_settled") return end();
         if (ev.type === "tool_execution_start") running.add(String(ev.toolCallId ?? running.size));
         if (ev.type === "tool_execution_end") running.delete(String(ev.toolCallId));
         armIdle(); // any event is a sign of life: a streamed token, a tool starting or ending, a finished message
@@ -250,6 +278,40 @@ async function runFreshProcess(o: RunOptions): Promise<RunResult> {
         if (o.maxToolCalls && res.toolCalls.length >= o.maxToolCalls) stop("steps");
       };
 
+      /** A dialog waits on the human: the run is alive, not hung, until it is answered. */
+      function answerDialog(ev: { id?: unknown; method?: unknown; title?: unknown; message?: unknown; options?: unknown }) {
+        if (typeof ev.id !== "string" || (ev.method !== "select" && ev.method !== "confirm")) return; // fire-and-forget
+        const id = ev.id;
+        const title = typeof ev.title === "string" ? ev.title : "";
+        const dialog: Dialog | undefined =
+          ev.method === "select" && Array.isArray(ev.options) && ev.options.every((x) => typeof x === "string")
+            ? { method: "select", title, options: ev.options as string[] }
+            : ev.method === "confirm"
+              ? { method: "confirm", title, message: typeof ev.message === "string" ? ev.message : "" }
+              : undefined;
+        if (!dialog || !o.ask) return send({ type: "extension_ui_response", id, cancelled: true });
+        running.add(`dialog:${id}`);
+        armIdle();
+        o.ask(dialog)
+          .then((answer) => {
+            if (answer === undefined) send({ type: "extension_ui_response", id, cancelled: true });
+            else if (dialog.method === "confirm") send({ type: "extension_ui_response", id, confirmed: answer === true });
+            else send({ type: "extension_ui_response", id, value: String(answer) });
+          })
+          .catch(() => send({ type: "extension_ui_response", id, cancelled: true }))
+          .finally(() => {
+            running.delete(`dialog:${id}`);
+            armIdle();
+          });
+      }
+      /** RPC never exits by itself: once the run has settled, close its input and stop it. */
+      function end() {
+        if (settled || closed) return;
+        settled = true;
+        proc.stdin.end();
+        stop("settled");
+      }
+
       proc.stdout.on("data", (d) => {
         buf += d.toString();
         const lines = buf.split("\n");
@@ -266,6 +328,7 @@ async function runFreshProcess(o: RunOptions): Promise<RunResult> {
         if (o.signal) o.signal.removeEventListener("abort", onAbort);
         if (buf.trim()) onLine(buf);
         running.clear();
+        if (settled) return resolve(res.error ? 1 : 0);
         if (res.aborted || res.stoppedBy) return resolve(1);
         if (signal) {
           res.error = res.error || `killed by ${signal}${stderr.trim() ? `: ${stderr.trim().slice(-2000)}` : ""}`;
@@ -283,7 +346,7 @@ async function runFreshProcess(o: RunOptions): Promise<RunResult> {
         resolve(1);
       });
       /** Stop the process: for a limit (named in the result), or, with none, because the caller aborted. */
-      const stop = (limit?: RunResult["stoppedBy"]) => {
+      const stop = (limit?: RunResult["stoppedBy"] | "settled") => {
         if (timer) {
           clearTimeout(timer);
           timer = undefined;
@@ -293,7 +356,8 @@ async function runFreshProcess(o: RunOptions): Promise<RunResult> {
           idleTimer = undefined;
         }
         if (closed) return;
-        if (limit) res.stoppedBy ??= limit;
+        if (limit === "settled") { /* a normal end, not a limit */ }
+        else if (limit) res.stoppedBy ??= limit;
         else res.aborted = true;
         try {
           // Kill the whole process group so grandchildren don't outlive the abort (verify.ts kills the same way).

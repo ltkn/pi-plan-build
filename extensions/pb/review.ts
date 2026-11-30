@@ -12,7 +12,6 @@ import * as path from "node:path";
 import { fileURLToPath } from "node:url";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { type Finding, type ReviewState, STATE_DIR, appendLog, buildAuthority, changeDir, fixAuthority, now, readActive, readGate, writeGate, writeReview } from "./change.ts";
-import { argvCommand } from "./command.ts";
 import { readConfig } from "./config.ts";
 import { autoFixItems, startFixRound } from "./fix.ts";
 import { type GateRepo, type GateResult, gateReport, runGate } from "./gate.ts";
@@ -169,9 +168,7 @@ export function registerReview(pi: ExtensionAPI) {
         }
         probes++;
         status(`probing finding ${f.id}`);
-        const locked = change?.lock.commands.find((c) => c.repo === prepared.at.repo.name);
-        const lockCommand = locked ? argvCommand(locked.command, locked.argv) : undefined;
-        const r = await runProbe({ cwd: ctx.cwd, config, repos, probe: prepared, lock: change?.lock, lockCommand, signal: ctx.signal, owner: sessionOf(ctx) });
+        const r = await runProbe({ cwd: ctx.cwd, config, repos, probe: prepared, lock: change?.lock, signal: ctx.signal, owner: sessionOf(ctx) });
         f.probeOutcome = r.outcome;
         f.probeDetail = r.detail;
         f.status = r.outcome === "confirmed" ? "open" : r.outcome === "disproved" ? "disproved" : "lead";

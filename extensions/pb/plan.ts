@@ -4,30 +4,35 @@
  * red acceptance tests, then dispatches the build. Agreeing the plan in the conversation is the approval.
  */
 import * as fs from "node:fs";
+import * as os from "node:os";
 import * as path from "node:path";
-import type { AgentToolResult, ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
+import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { type Active, type LockedFile, STATE_DIR, appendLog, changeDir, clearActive, humanAuthority, isLiveSession, liveElsewhere, markLiveSession, now, planningAuthority, processAlive, readActive, readLock, sha256, writeActive, writeBrief, writeJson, writeLock } from "./change.ts";
-import { type CommandInput, argvCommand, commandText, outcomeOf, runCommand, shellCommand } from "./command.ts";
+import { argvCommand, runCommand, shellCommand } from "./command.ts";
 import { readConfig } from "./config.ts";
 import { isTestPath } from "./diff-checks.ts";
 import { runTests } from "./gate.ts";
 import { packageScript } from "./manifest.ts";
-import { capText, safeBlock, safeLine } from "./markdown.ts";
+import { safeBlock, safeLine } from "./markdown.ts";
 import { KEBAB_NAME } from "./names.ts";
 import { PLANNER_SECTION, approachPrompt, planPrompt, plannerSection } from "./prompts.ts";
 import { Type } from "./schema.ts";
 import { cmd, dispatchAfterRun, hasRole, post, requireRole, sessionOf } from "./session.ts";
-import { decodeTestSpec, isTestRunner, renderTestCommand } from "./test-spec.ts";
-import { EXECUTION_TOOLS } from "./shell-rules.ts";
+import { lockedTestCommand } from "./test-spec.ts";
+import { EXECUTION_TOOLS, commandCap, commandRisk } from "./shell-rules.ts";
 import { stackCommands } from "./stack.ts";
 import { testsFailed } from "./test-reports.ts";
-import { type Located, type Repo, PROJECT, absolutePath, changedFiles, locate, parseShownPath, projectRepo, repoByName, shownPath, siblingRepo, siblingRepos, snapshot, treeId } from "./workspace.ts";
+import { type Located, type Repo, PROJECT, absolutePath, changedFiles, locate, parseShownPath, projectRepo, repoByName, shownPath, siblingRepo, siblingRepos, snapshot, treeId, writableIn } from "./workspace.ts";
 
 const MAX_TEST_FILES = 12;
 const MAX_FIXTURES = 6;
 const MAX_FILE_CHARS = 300_000;
 const MAX_BRIEF_CHARS = 40_000;
 const MAX_RED_ROUNDS = 2;
+const RUN_IT = "Run it";
+const REFUSE_IT = "Refuse";
+/** What `node <file>` runs without a loader flag: JavaScript, or TypeScript Node strips itself. */
+const ACCEPTANCE_FILE = /\.(?:[cm]?js|[cm]?ts)$/;
 
 /** Apply the configured planner model and thinking, when set and known to Pi. */
 async function applyPlannerModel(pi: ExtensionAPI, ctx: ExtensionContext, planner: { model?: string; thinking?: string }) {
@@ -238,30 +243,6 @@ interface LockFile {
   content: string;
 }
 
-/**
- * The read-only git views a planner needs, as fixed argv: no flag or path is taken from the model as text.
- * A file argument goes through parseShownPath and is placed after `--`, so it can never be read as an option.
- */
-function gitView(cwd: string, operation: string, count: unknown, path: unknown): { root: string; input: CommandInput } | undefined {
-  const at = path === undefined ? undefined : parseShownPath(cwd, path);
-  if (path !== undefined && (!at || (typeof path === "string" && path.startsWith("-")))) return undefined;
-  const repo = at?.repo ?? projectRepo(cwd);
-  const under = at ? ["--", at.rel] : [];
-  const n = typeof count === "number" && Number.isInteger(count) && count >= 1 && count <= 50 ? count : 10;
-  const argv = (...parts: (string | string[])[]): CommandInput => {
-    const words = parts.flatMap((p) => (typeof p === "string" ? [p] : p));
-    return argvCommand(words.join(" "), words, { GIT_LITERAL_PATHSPECS: "1" });
-  };
-  switch (operation) {
-    case "status": return { root: repo.root, input: argv("git", "status", "--short") };
-    case "log": return { root: repo.root, input: argv("git", "log", "--oneline", "-n", String(n), under) };
-    case "diff": return { root: repo.root, input: argv("git", "diff", "--stat", under) };
-    case "branch": return { root: repo.root, input: argv("git", "branch", "--show-current") };
-    case "remote": return { root: repo.root, input: argv("git", "remote", "-v") };
-    default: return undefined;
-  }
-}
-
 export function registerPlan(pi: ExtensionAPI) {
   pi.registerCommand(cmd("plan"), {
     description: "Plan a change with Pi. The project's files stay untouched; agreeing the plan locks its acceptance tests and starts the build.",
@@ -310,38 +291,51 @@ export function registerPlan(pi: ExtensionAPI) {
     else delete sections[PLANNER_SECTION];
   });
 
-  pi.on("tool_call", (e, ctx) => {
+  /** The workspace's trees before each planning command, to name what the command changed. */
+  const treesBefore = new Map<string, Map<string, string>>();
+  const workspaceTrees = (cwd: string) => new Map([projectRepo(cwd), ...siblingRepos(cwd)].flatMap((r) => {
+    const tree = treeId(r);
+    return tree ? [[r.name, tree] as const] : [];
+  }));
+
+  pi.on("tool_call", async (e, ctx) => {
     if (!hasRole(readActive(ctx.cwd), sessionOf(ctx), "planning")) return;
-    const ev = e as { toolName: string; input: Record<string, unknown> };
-    // Planning has no write channel: not in a workspace repository, not outside it, not in pb's own state.
+    const ev = e as { toolName: string; toolCallId?: string; input: Record<string, unknown> };
+    // Planning has no write tool: not in a workspace repository, not outside it, not in pb's own state.
     if (ev.toolName === "write" || ev.toolName === "edit")
       return { block: true, reason: "Planning changes no file. pb_lock writes the acceptance tests once we agree; everything else is the build's." };
-    // A shell string cannot be classified soundly: substitution, assignment, wrappers and scripts are
-    // unbounded ways around any rule. Planning has no execution channel at all; pb_explore and pb_try are it.
-    if (EXECUTION_TOOLS.has(ev.toolName)) return { block: true, reason: "Planning has no shell: read with read/grep/find/ls, and use pb_explore or pb_try for anything that must run." };
+    if (!EXECUTION_TOOLS.has(ev.toolName)) return undefined;
+    if (ev.toolName !== "bash") return { block: true, reason: "Planning's shell is bash." };
+    // The shell is for looking and measuring: a command that changes something outside the temp directory, or
+    // reaches beyond this machine, is put to the human first. A heuristic, so every command is also measured after.
+    const command = String(ev.input.command ?? "");
+    const risk = commandRisk(command, { cwd: ctx.cwd, writable: writableIn([os.tmpdir()], [projectRepo(ctx.cwd), ...siblingRepos(ctx.cwd)].map((r) => r.root)), installs: true, credentials: false });
+    if (risk) {
+      const choice = ctx.hasUI ? await ctx.ui.select(`While planning, Pi wants to run ${risk.reason}:\n\n${command}`, [RUN_IT, REFUSE_IT]) : undefined;
+      if (choice !== RUN_IT) return { block: true, reason: `The human did not approve ${risk.reason}. Planning looks and measures; say what you would run and why, or put it in a pb_try experiment.` };
+    }
+    const { config } = readConfig(ctx.cwd);
+    const cap = commandCap({ command, asked: ev.input.timeout as number | undefined, shellSec: config.commandTimeoutSec, gateSec: config.gateTimeoutSec, gateCommands: [] });
+    if (cap !== undefined) ev.input.timeout = cap;
+    if (ev.toolCallId) treesBefore.set(ev.toolCallId, workspaceTrees(ctx.cwd));
     return undefined;
   });
 
-  pi.registerTool({
-    name: "pb_git",
-    label: "Read git history and status",
-    description: "During planning, inspect git through fixed read-only views: status, log, diff, branch or remote. pb builds the command, so no flag or path can be smuggled in.",
-    parameters: Type.Object({
-      operation: Type.String({ description: "one of status, log, diff, branch, remote" }),
-      count: Type.Optional(Type.Number({ description: "log entries to show, 1 to 50 (default 10)" })),
-      path: Type.Optional(Type.String({ description: "a file or folder in the project or a sibling repository" })),
-    }),
-    async execute(_id, params, signal, _onUpdate, ctx) {
-      const active = readActive(ctx.cwd);
-      if (!active) throw new Error(`No active plan: start one with /${cmd("plan")} <what>.`);
-      requireRole(active, sessionOf(ctx), "planning");
-      const view = gitView(ctx.cwd, params.operation, params.count, params.path);
-      if (!view) throw new Error("pb_git: operation must be status, log, diff, branch or remote, and path must be inside a repository of this workspace.");
-      const r = await runCommand(view.input, view.root, { timeoutSec: readConfig(ctx.cwd).config.commandTimeoutSec, signal });
-      if (r.timedOut || r.aborted) throw new Error(`pb_git ${outcomeOf(r)}.`);
-      const body = `\`${commandText(view.input)}\` ${outcomeOf(r)}\n${capText(r.output || "(no output)", 8000)}`;
-      return { content: [{ type: "text", text: body }], details: undefined } as AgentToolResult<undefined>;
-    },
+  // What a planning command changed in the workspace is named at once: the planner and the human see it, and the
+  // lock keeps it out of the change (changedWhilePlanning) whatever happens to it next.
+  pi.on("tool_result", (ev, ctx) => {
+    const before = treesBefore.get(ev.toolCallId);
+    if (!before) return undefined;
+    treesBefore.delete(ev.toolCallId);
+    const changed = [projectRepo(ctx.cwd), ...siblingRepos(ctx.cwd)].flatMap((repo) => {
+      const was = before.get(repo.name);
+      const now = treeId(repo);
+      if (!was || !now || was === now) return [];
+      return changedFiles(repo, was, now).filter((f) => !f.startsWith(".pi/")).map((f) => shownPath(repo.name, f));
+    });
+    if (!changed.length) return undefined;
+    const note = `\n\n[pb] This command changed files in the workspace: ${changed.slice(0, 20).join(", ")}${changed.length > 20 ? ` and ${changed.length - 20} more` : ""}. Planning leaves the workspace as it is: say so to the human; pb keeps these out of the change.`;
+    return { content: [...ev.content, { type: "text" as const, text: note }] };
   });
 
   pi.registerTool({
@@ -352,8 +346,7 @@ export function registerPlan(pi: ExtensionAPI) {
       name: Type.String({ description: "the change's name: lowercase letters, digits and hyphens" }),
       title: Type.String({ description: "one line" }),
       brief: Type.String({ description: "markdown: ## Goal, ## Decisions, ## Out of scope, ## Not covered by tests, ## Pointers, ## Facts" }),
-      tests: Type.Array(Type.Object({ path: Type.String({ description: "a new test file: from the project root, or ../<repo>/<path>" }), content: Type.String() })),
-      commands: Type.Array(Type.Object({ repo: Type.String({ description: '"." for the project, ../<name> for a sibling' }), runner: Type.String({ description: "a runner from the lock rules: node, node-test, npx-vitest, npx-jest, npx-tsc, npm-test, pytest, go-test, cargo-test, mvn-test, gradle-test" }) })),
+      tests: Type.Array(Type.Object({ path: Type.String({ description: "a new standalone Node script, e.g. acceptance/<behaviour>.mjs: from the project root, or ../<repo>/<path>; pb runs it as `node <path>`" }), content: Type.String() })),
       fixtures: Type.Optional(Type.Array(Type.Object({ source: Type.String(), copies: Type.Array(Type.String()), content: Type.String() }))),
       repos: Type.Optional(Type.Array(Type.String({ description: "../<name>" }))),
     }),
@@ -390,8 +383,11 @@ export function registerPlan(pi: ExtensionAPI) {
       if (!params.tests.length || params.tests.length > MAX_TEST_FILES) problems.push(`tests: 1 to ${MAX_TEST_FILES} files`);
       const tests = params.tests.slice(0, MAX_TEST_FILES).flatMap((t) => {
         const f = parseNew(t.path, "test", t.content);
-        if (f && !isTestPath(f.at.rel)) return void problems.push(`test ${f.shown}: name it as the project's test runner finds tests (e.g. *.test.ts, *Test.java, test_*.py)`), [];
-        return f ? [f] : [];
+        if (!f) return [];
+        if (!ACCEPTANCE_FILE.test(f.at.rel) || !lockedTestCommand(f.at.rel)) return void problems.push(`test ${f.shown}: an acceptance test is a Node script pb runs as \`node <file>\` (.mjs, .cjs, .js, .mts, .cts or .ts)`), [];
+        // The project's own runner would collect a file named like its tests and fail on a plain script.
+        if (isTestPath(f.at.rel)) return void problems.push(`test ${f.shown}: named like the project's own tests, so its test runner would pick it up as a suite; use a path such as acceptance/<behaviour>.mjs`), [];
+        return [f];
       });
       if ((params.fixtures ?? []).length > MAX_FIXTURES) problems.push(`fixtures: at most ${MAX_FIXTURES}`);
       const fixtures = (params.fixtures ?? []).slice(0, MAX_FIXTURES).flatMap((x) => {
@@ -405,27 +401,6 @@ export function registerPlan(pi: ExtensionAPI) {
         if (!repo) problems.push(`repos "${safeLine(r).slice(0, 60)}": not a git repository beside the project (../<name>)`);
         return repo;
       });
-      const testRepos = new Set(tests.map((t) => t.at.repo.name));
-      const commands = params.commands.map((c) => {
-        // pb derives the files from the locked tests; a second list from the planner could disagree with them.
-        const repo = c.repo.trim();
-        const files = tests.filter((t) => t.at.repo.name === repo).map((t) => t.at.rel);
-        const spec = { runner: c.runner.trim(), files };
-        return { repo, spec, rendered: isTestRunner(spec.runner) && files.length ? renderTestCommand(spec) : undefined };
-      });
-      for (const c of commands) {
-        if (!testRepos.has(c.repo)) problems.push(`command for "${safeLine(c.repo).slice(0, 60)}": no acceptance test is in that repository`);
-        if (!isTestRunner(c.spec.runner)) problems.push(`command for ${c.repo}: unknown runner "${safeLine(c.spec.runner).slice(0, 60)}"; pb builds the command itself from a known runner and test files`);
-        else if (!c.rendered) problems.push(`command for ${c.repo}: pb cannot render a runner for that repository's test files`);
-        // Only a command that executes the locked file itself can prove it ran. Framework runners take the
-        // path as a filter and let project config deselect it; their reports are written by test code.
-        if (c.spec.runner !== "node")
-          problems.push(`command for ${c.repo}: ${c.spec.runner} cannot prove the locked test ran; acceptance tests must be runnable directly with \`node <file>\``);
-      }
-      for (const r of testRepos) {
-        const n = commands.filter((c) => c.repo === r).length;
-        if (n !== 1) problems.push(`commands: ${r === PROJECT ? "the project" : r} needs exactly one command for its acceptance tests (has ${n})`);
-      }
       if (problems.length) throw new Error(`Not locked:\n${problems.map((p) => `- ${p}`).join("\n")}`);
 
       // The change's repositories, each measured from a snapshot taken before pb writes anything.
@@ -457,14 +432,13 @@ export function registerPlan(pi: ExtensionAPI) {
         }
         written.refresh();
 
+        // Each acceptance test on its own, as the gate will run it: one that passes already tests nothing new.
         const passing: string[] = [];
-        for (const c of commands) {
-          const repo = repos.get(c.repo)!;
-          const r = await runTests(argvCommand(c.rendered!.command, c.rendered!.argv), repo, config.gateTimeoutSec, signal);
-          if (r.result.timedOut || r.result.aborted) throw new Error(`Not locked: \`${c.rendered!.command}\` ${r.result.timedOut ? "timed out" : "was stopped"}, which proves nothing about the tests. Make it run quickly, then call pb_lock again.`);
-          // Only a fully green command proves the acceptance tests already pass. A red run's other passing
-          // tests say nothing about them, and a failure's name is never a passing test.
-          if (!testsFailed(r.result, r.failures)) passing.push(`all of \`${c.rendered!.command}\``);
+        for (const t of tests) {
+          const command = lockedTestCommand(t.at.rel)!;
+          const r = await runTests(argvCommand(command.command, command.argv), t.at.repo, config.gateTimeoutSec, signal);
+          if (r.result.timedOut || r.result.aborted) throw new Error(`Not locked: \`${command.command}\` ${r.result.timedOut ? "timed out" : "was stopped"}${t.at.repo.name === PROJECT ? "" : ` in ${t.at.repo.name}`}, which proves nothing about the test. Make it run quickly, then call pb_lock again.`);
+          if (!testsFailed(r.result, r.failures)) passing.push(t.shown);
         }
         const rounds = (active.lockRounds ?? 0) + (passing.length ? 1 : 0);
         if (passing.length && rounds <= MAX_RED_ROUNDS) {
@@ -511,8 +485,7 @@ export function registerPlan(pi: ExtensionAPI) {
           tests: tests.map(hash),
           fixtures: fixtures.map((x) => ({ source: x.source.shown, copies: x.copies.map((c) => c.shown) })),
           fixtureFiles: fixtures.flatMap((x) => [x.source, ...x.copies]).map(hash),
-          commands: commands.map((c) => ({ repo: c.repo, ...decodeTestSpec(c.spec)!, argv: c.rendered!.argv, command: c.rendered!.command })),
-          commandInputs,
+                    commandInputs,
           repos: bases,
           others,
           changedWhilePlanning,

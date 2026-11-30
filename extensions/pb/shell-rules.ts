@@ -1,22 +1,13 @@
 /**
  * The rules pb applies to shell commands, in one place. Pure: no Pi, no I/O.
  *
- * - A model-written test command that chains shells or reaches the network is never run without the human.
- * - While planning, a command that writes to a system outside this machine is refused (a heuristic: a script
- *   can still do anything, so this is a guard against the obvious, not a sandbox).
- * - How long a build session's shell command may run.
+ * - Which shell commands the human is asked about before they run (`commandRisk`): a heuristic that names the
+ *   obvious risks (remote writes, logins, changes outside what the session may change), never a sandbox.
+ * - How long a build session's shell command may run, and the credential scrub for pb_try's shell.
  */
 
 /** Every built-in tool that executes a command; guards must cover all of them, not bash alone. */
 export const EXECUTION_TOOLS = new Set(["bash", "powershell"]);
-
-/** A command that chains shells, substitutes, redirects or reaches the network: it needs the human's eyes. */
-export function suspiciousCommand(command: string): boolean {
-  const c = command.trim();
-  if (/[;`$<>|\n]/.test(c)) return true;
-  if (/&/.test(c)) return true;
-  return /\b(curl|wget)\b/.test(c);
-}
 
 /**
  * A shell line as words, with quotes and escapes removed. Operators and redirections stay as their own
@@ -168,7 +159,8 @@ function unwrap(words: string[], depth: number): { leaves: string[][]; unknown: 
   if (!words.length) return { leaves: [], unknown: false, assignment: false, codeBearing: false };
   const exe = exeOf(words);
   if (SHELLS.has(exe) || exe === "eval") {
-    const at = exe === "eval" ? 0 : words.indexOf("-c");
+    // `-c` may sit in a flag cluster (`bash -lc '…'`): the script is still the next word.
+    const at = exe === "eval" ? 0 : words.findIndex((w, i) => i > 0 && /^-[A-Za-z]*c[A-Za-z]*$/.test(w));
     if (at >= 0 && at + 1 < words.length) {
       const leaves: string[][] = [];
       let unknown = false;
@@ -220,35 +212,44 @@ function leafOf(words: string[], unknown: boolean, codeBearing: boolean): Leaf {
   return { exe, rawExe: words[0] ?? "", args, tokens, significant, redirect: words.some((w) => w === "<" || w === ">"), unknown, codeBearing };
 }
 
+/** `A=1 B=2 cmd …`: the variables set for the command, and the command itself. */
+function withoutAssignments(words: string[]): { words: string[]; assigned: string[] } {
+  let at = 0;
+  while (at < words.length && /^[A-Za-z_][A-Za-z0-9_]*=/.test(words[at])) at++;
+  return { words: words.slice(at), assigned: words.slice(0, at).map((w) => w.slice(0, w.indexOf("="))) };
+}
+
 function analyze(command: string): { leaves: Leaf[]; unknown: boolean; assignment: boolean } {
   const leaves: Leaf[] = [];
   let unknown = false;
   let assignment = false;
   for (const part of shellCommands(command)) {
-    const peeled = unwrap(part.words, 0);
-    for (const words of peeled.leaves) leaves.push(leafOf(words, peeled.unknown || part.substitution, peeled.codeBearing));
+    const { words, assigned } = withoutAssignments(part.words);
+    const peeled = unwrap(words, 0);
+    for (const leafWords of peeled.leaves) leaves.push(leafOf(leafWords, peeled.unknown || part.substitution, peeled.codeBearing));
     unknown ||= peeled.unknown || part.substitution;
-    assignment ||= peeled.assignment;
+    assignment ||= peeled.assignment || assigned.length > 0;
   }
   return { leaves, unknown, assignment };
 }
 
 /** Only flags that carry a write method or a body mean an HTTP write; a URL, header or output name never does. */
-const HTTP_DATA_FLAGS = new Set(["-d", "--data", "--data-ascii", "--data-binary", "--data-raw", "--data-urlencode", "--json", "-f", "--form", "--form-string", "-t", "--upload-file", "--post-data", "--post-file"]);
+/** Case matters: curl's `-F` is a form upload and `-T` an upload, while `-f` (fail quietly) and `-t` are not writes. */
+const HTTP_DATA_FLAGS = new Set(["-d", "--data", "--data-ascii", "--data-binary", "--data-raw", "--data-urlencode", "--json", "-F", "--form", "--form-string", "-T", "--upload-file", "--post-data", "--post-file"]);
 
 const httpWrite = (l: Leaf): boolean => {
-  const args = l.args.map((a) => a.toLowerCase());
+  const args = l.args;
   const valueOf = (flag: string): string | undefined => {
     const at = args.indexOf(flag);
     if (at >= 0) return args[at + 1];
     return args.find((a) => a.startsWith(`${flag}=`))?.slice(flag.length + 1);
   };
-  const method = valueOf("-x") ?? valueOf("--request") ?? valueOf("--method");
+  const method = (valueOf("-X") ?? valueOf("--request") ?? valueOf("--method"))?.toLowerCase();
   if (method && HTTP_METHODS.has(method)) return true;
-  if (args.some((a) => HTTP_DATA_FLAGS.has(a) || (a.startsWith("--") && HTTP_DATA_FLAGS.has(a.split("=")[0])))) return true;
+  if (args.some((a) => HTTP_DATA_FLAGS.has(a) || (a.startsWith("--") && HTTP_DATA_FLAGS.has(a.split("=")[0].toLowerCase())))) return true;
   if (l.exe === "http" || l.exe === "https") {
     const first = args.find((a) => !a.startsWith("-"));
-    if (first && HTTP_METHODS.has(first)) return true;
+    if (first && HTTP_METHODS.has(first.toLowerCase())) return true;
   }
   return false;
 };
@@ -256,7 +257,7 @@ const httpWrite = (l: Leaf): boolean => {
 /** The one rule set, applied to a plain leaf: why it writes to a system outside this machine, or undefined. */
 function matchLeaf(l: Leaf): string | undefined {
   // A client whose operation is renamed or supplied through its own config can hide the very write we refuse.
-  if (l.exe === "git" && l.args.some((a) => /^--config-env/.test(a) || /^-c$/i.test(a)) && l.args.some((a) => /alias\./i.test(a)))
+  if (l.exe === "git" && (l.args.some((a) => /^--config-env/.test(a) || /^-c$/i.test(a)) || l.significant[0] === "config") && l.args.some((a) => /alias\./i.test(a)))
     return "a write hidden in git configuration";
   if ((l.exe === "curl" || l.exe === "wget") && l.args.some((a) => /^(-K|--config\b|--config=)/i.test(a)))
     return "a write hidden in a client config file";
@@ -287,121 +288,122 @@ const firstMatch = (leaves: Leaf[]) => {
   return undefined;
 };
 
-/** Why planning may not run this command (it would write outside this machine), or undefined; cautious by design. */
-export function remoteWriteRefusal(command: string): string | undefined {
+/** Why a command writes to a system outside this machine, by its parsed commands or a script inside it, or undefined. */
+function remoteWrite(command: string): string | undefined {
   const found = firstMatch(analyze(command).leaves);
   if (found) return found;
-  return LOOSE_PATTERNS.find((r) => (typeof r.test === "function" ? r.test(command) : r.test.test(command)))?.name;
+  // A script passed as one quoted word (`node -e "…git push…"`, `git config alias.p '!curl -X POST …'`) is read by
+  // the raw patterns too. A plain word never is: a file named `mysql-update.test.mjs` is not a database write.
+  const scripts = shellCommands(command).flatMap((c) => c.words.filter((w) => /\s/.test(w)));
+  for (const text of scripts) {
+    const hit = LOOSE_PATTERNS.find((r) => (typeof r.test === "function" ? r.test(text) : r.test.test(text)));
+    if (hit) return hit.name;
+  }
+  return undefined;
 }
 
-/**
- * The only commands pb runs unattended are local test invocations. An allowlist of their shapes is the safety
- * boundary: shell has unbounded ways to invoke a client, so a denylist can only ever lag behind the next
- * prefix, wrapper or flag. Anything not plainly one of these needs the human's eyes.
- */
-/** Flags that only steer a test runner's output or selection, never load code or change the shell it uses. */
-const SAFE_FLAGS: Record<string, Set<string>> = {
-  node: new Set(["--test", "--test-only", "--test-name-pattern", "--test-skip-pattern", "--test-reporter", "--test-reporter-destination", "--test-timeout", "--test-concurrency"]),
-  npm: new Set(["--silent", "-s", "--no-audit", "--no-fund"]),
-  // A reporter value can name a module to load, and an output path can name any file: neither is safe as data.
-  npx: new Set(["--run", "--silent"]),
+/** Tools that act with the user's own logins: a database, a cloud, a cluster, a forge, a remote host. */
+const REMOTE_TOOLS = new Set([...DB_CLIENTS, ...CLOUD, "nc", "ncat", "netcat", "socat", "telnet", "ftp", "kubectl", "helm", "terraform", "tofu", "pulumi", "gh", "glab", ...REMOTE_SHELL, "docker", "vault", "op", "heroku", "flyctl", "vercel", "netlify", "firebase", "wrangler"]);
+/** Commands that change or remove the paths they name. `targets` says which of their arguments are written. */
+const PATH_WRITERS: Record<string, "all" | "last"> = {
+  rm: "all", rmdir: "all", unlink: "all", shred: "all", truncate: "all", touch: "all", mkdir: "all", tee: "all",
+  chmod: "all", chown: "all", chgrp: "all", chflags: "all", xattr: "all", setfacl: "all",
+  mv: "last", cp: "last", ln: "last", install: "last", rsync: "last", ditto: "last",
 };
-const safeArgs = (args: string[], flags: Set<string>): boolean => args.every((a) => !a.startsWith("-") || flags.has(a.split("=")[0]));
+const INSTALL_VERBS = new Set(["install", "i", "add", "remove", "rm", "uninstall", "un", "ci", "update", "up", "upgrade", "link", "unlink", "prune", "dedupe"]);
+const INSTALLERS = new Set(["npm", "pnpm", "yarn", "bun", "pip", "pip3", "pipx", "uv", "poetry", "gem", "cargo", "go", "brew", "apt", "apt-get", "dnf", "yum", "apk", "port", "composer"]);
+const ELEVATE = new Set(["sudo", "doas", "su", "pkexec"]);
+/** Where logins live: reading them would put a secret into the model's context and its saved transcript. */
+const CREDENTIAL_PATH = /(?:^|[/=~])\.(?:ssh|aws|azure|kube|gnupg|docker|netrc|npmrc|pypirc|pgpass|git-credentials|config\/(?:gh|gcloud|hub|op))(?:\/|$)|(?:^|\/)\.env(?:\.[\w.-]+)?$/;
 
-/** The fixed local test forms a package script may stand for; any other script can be a remote write. */
-const npmTestForm = (args: string[]): boolean =>
-  (args[0] === "test" || args[0] === "ci" || (args[0] === "run" && /^(?:test|check|verify|lint)(?::[\w.-]+)?$/.test(args[1] ?? ""))) && safeArgs(args.slice(1), SAFE_FLAGS.npm);
-
-const RUNNERS: Record<string, (args: string[]) => boolean> = {
-  // Fail closed on flags: a loader or a config/shell flag is arbitrary code, however the command is spelled.
-  node: (a) => {
-    if (!a.length) return false;
-    const first = a[0];
-    if (first.startsWith("-") && first !== "--test" && first !== "--test-only") return false;
-    return safeArgs(first === "--test" || first === "--test-only" ? a.slice(1) : a, SAFE_FLAGS.node);
-  },
-  npm: npmTestForm,
-  npx: (a) => ["vitest", "jest", "tsc", "playwright", "cypress"].includes(a[0] ?? "") && safeArgs(a.slice(1), SAFE_FLAGS.npx),
-  yarn: npmTestForm,
-  pnpm: npmTestForm,
-  bun: npmTestForm,
-  deno: (a) => a[0] === "test" && safeArgs(a.slice(1), SAFE_FLAGS.node),
-  vitest: (a) => safeArgs(a, SAFE_FLAGS.npx),
-  jest: (a) => safeArgs(a, SAFE_FLAGS.npx),
-  tsc: (a) => safeArgs(a, SAFE_FLAGS.node),
-  pytest: (a) => safeArgs(a, new Set(["-q"])),
-  python: (a) => (a[0] === "-m" ? a[1] === "pytest" : !!a[0] && !a[0].startsWith("-")) && safeArgs(a.slice(1), new Set(["-m"])),
-  python3: (a) => (a[0] === "-m" ? a[1] === "pytest" : !!a[0] && !a[0].startsWith("-")) && safeArgs(a.slice(1), new Set(["-m"])),
-  go: (a) => a[0] === "test" && safeArgs(a.slice(1), new Set()),
-  cargo: (a) => a[0] === "test" && safeArgs(a.slice(1), new Set()),
-  mvn: (a) => a.includes("test") && safeArgs(a, new Set(["-B", "-q"])),
-  mvnw: (a) => a.includes("test") && safeArgs(a, new Set(["-B", "-q"])),
-  gradle: (a) => a.includes("test") && safeArgs(a, new Set(["-q"])),
-  gradlew: (a) => a.includes("test") && safeArgs(a, new Set(["-q"])),
-};
-
-/** The project's own build-tool wrapper, at the repository root: the same tool, run from the project. */
-const RUNNER_PATHS = new Set(["./mvnw", "./gradlew"]);
-
-const plainRunner = (leaf: Leaf): boolean =>
-  (leaf.rawExe === leaf.exe || RUNNER_PATHS.has(leaf.rawExe)) && !leaf.redirect && (RUNNERS[leaf.exe]?.(leaf.args) ?? false);
-
-/**
- * The strict form for a command pb is about to run: a known remote write is named, and anything that is not
- * plainly one local test invocation is refused rather than allowed. `exec git push`, `bash -lc`, a leading
- * `FOO=bar`, an unknown wrapper and an interpreter eval are all refused without having to be enumerated.
- */
-export function remoteWriteAtCommand(command: string): string | undefined {
-  const { leaves, unknown, assignment } = analyze(command);
-  const known = firstMatch(leaves);
-  if (known) return known;
-  // A stripped NAME=value can make an interpreter load arbitrary code (NODE_OPTIONS, PYTHONPATH, …):
-  // the resulting leaf is not a command pb can verify, whatever its name.
-  return leaves.length === 1 && !unknown && !assignment && plainRunner(leaves[0]) ? undefined : "a command pb cannot verify as a plain local test";
+export interface RiskContext {
+  /** the directory the command starts in */
+  cwd: string;
+  /** whether a path (absolute, links followed by the caller) may be changed without asking */
+  writable: (absolute: string) => boolean;
+  /** ask before installing or removing packages (they land outside a scratch copy, or in a shared install) */
+  installs: boolean;
+  /** ask before naming a credential file (a session whose transcript is kept apart may say no) */
+  credentials: boolean;
 }
 
-/** A project-defined task or a downloaded file can run code the parser never sees; fail closed on both. */
-const PACKAGE_MANAGERS = new Set(["npm", "yarn", "pnpm", "bun"]);
-const PACKAGE_EXECUTORS = new Set(["npx", "bunx"]);
-const NPX_RUNNERS = new Set(["vitest", "jest", "tsc", "playwright", "cypress"]);
-const npxTestForm = (args: string[]): boolean => NPX_RUNNERS.has(args[0] ?? "") && args.every((a) => !a.startsWith("-") || SAFE_FLAGS.npx.has((a.split("=")[0] ?? "")));
-const DOWNLOAD_CLIENTS = new Set(["curl", "wget"]);
-const DOWNLOAD_OUTPUT_FLAGS = new Set(["-o", "--output", "-O", "--remote-name", "-J", "--remote-header-name", "--output-dir", "--output-document", "--output-file", "--content-disposition"]);
+export interface Risk {
+  /** why the human is asked, in words */
+  reason: string;
+  /** the command acts with the user's logins: approving it means running it with them */
+  needsLogins: boolean;
+}
+
+const resolveFrom = (cwd: string, p: string, home: string | undefined): string => {
+  const expanded = p === "~" ? home ?? p : p.startsWith("~/") && home ? `${home}${p.slice(1)}` : p;
+  if (expanded.startsWith("/")) return expanded;
+  const parts = `${cwd}/${expanded}`.split("/");
+  const out: string[] = [];
+  for (const part of parts) {
+    if (part === "" || part === ".") continue;
+    if (part === "..") out.pop();
+    else out.push(part);
+  }
+  return `/${out.join("/")}`;
+};
 
 /**
- * pb_try may run any local command, so an allowlist of runners would defeat its purpose. What can still be
- * bounded is whether the line is plain enough to judge at all: a substitution, variable, assignment, second
- * command, redirect or wrapped executable can hide a remote write from the parser, so it is refused before
- * the pattern check. A plain `node script.mjs`, `python3 script.py`, `make`, `go test ./...` or allowlisted
- * local test command is left alone; an interpreter flag, a project-defined task and a download to a file
- * are refused, since each can run code the command itself never shows.
+ * Whether a shell command must be put to the human before it runs, and why; undefined runs it. Most commands run:
+ * pipes, `&&`, heredocs, interpreters and the project's own scripts. The human is asked before a write to a system
+ * outside this machine, a command that acts with the user's logins, a change to a path the caller may not write,
+ * an install, privilege elevation, a script piped into a shell, or a credential file. A heuristic over shell
+ * text, never a sandbox: it names the obvious so the human sees it, and everything else stays the caller's trust.
  */
-export function remoteWriteAtExperiment(command: string): string | undefined {
-  const { leaves, unknown, assignment } = analyze(command);
-  const known = firstMatch(leaves);
-  if (known) return known;
-  const plain = leaves.length === 1 && leaves[0];
-  if (
-    !plain ||
-    unknown ||
-    assignment ||
-    plain.redirect ||
-    plain.rawExe !== plain.exe ||
-    /^[A-Za-z_][\w-]*=/.test(plain.rawExe) ||
-    /[$`]/.test(plain.rawExe) ||
-    plain.args.some((a) => /[$`]/.test(a))
-  )
-    return "a command pb cannot verify as a plain local command";
-  if (plain.codeBearing) return "an interpreter flag that can load or run code";
-  if (CODE_RUNNERS.has(plain.exe) && plain.args.some((a) => ["eval", "exec"].includes(a.toLowerCase()))) return "code written as an argument";
-  // awk's program is a positional argument, not a flag; PB never needs it, so fail closed on any program.
-  if (["awk", "gawk"].includes(plain.exe) && plain.args.length) return "a program written as an argument";
-  // Even a fixed `npm test` or bare `make` is a project-defined task: the scratch copy can rewrite the
-  // package script or Makefile before the command runs, so no spelling of them is verifiable from the line.
-  if (PACKAGE_MANAGERS.has(plain.exe)) return "a project-defined task";
-  if (PACKAGE_EXECUTORS.has(plain.exe) && !npxTestForm(plain.args)) return "a downloaded or project-defined task";
-  if (plain.exe === "make") return "a project-defined task";
-  if (DOWNLOAD_CLIENTS.has(plain.exe) && plain.args.some((a) => DOWNLOAD_OUTPUT_FLAGS.has(a.split("=")[0] ?? ""))) return "a download written to a file";
+export function commandRisk(command: string, o: RiskContext, home = process.env.HOME): Risk | undefined {
+  const remote = remoteWrite(command);
+  if (remote) return { reason: remote, needsLogins: true };
+  const parts = shellCommands(command);
+  let cwd = o.cwd;
+  for (const part of parts) {
+    const { words, assigned } = withoutAssignments(part.words);
+    // Git reads its config, credentials and target repository from these: what it then does can't be read here.
+    if (assigned.some((n) => /^(?:GIT_(?:CONFIG|DIR|WORK_TREE|SSH|ASKPASS|EXEC_PATH|PROXY)|SSH_ASKPASS)/.test(n))) return { reason: "git configured from the environment", needsLogins: true };
+    const peeled = unwrap(words, 0);
+    if (ELEVATE.has(exeOf(words))) return { reason: "a command run with elevated privileges", needsLogins: false };
+    for (const leafWords of peeled.leaves) {
+      const leaf = leafOf(leafWords, false, false);
+      const { exe, args } = leaf;
+      if (/[$`]/.test(leaf.rawExe)) return { reason: "a command whose name pb cannot read", needsLogins: false };
+      if (exe === "cd" || exe === "pushd") {
+        const target = args.find((a) => !a.startsWith("-"));
+        cwd = target ? resolveFrom(cwd, target, home) : home ?? cwd;
+        continue;
+      }
+      // A shell reading its script from stdin (`curl … | sh`) runs code no line shows.
+      if (SHELLS.has(exe) && !args.some((a) => a === "-c" || !a.startsWith("-"))) return { reason: "a script piped into a shell", needsLogins: false };
+      if (REMOTE_TOOLS.has(exe)) return { reason: `${exe}, which acts with your logins`, needsLogins: true };
+      // A verb or method supplied by a variable or substitution (`git $x`, `curl -X $(…)`) could be a write.
+      if ((exe === "git" || HTTP_CLIENTS.has(exe)) && (part.substitution || leafWords.some((w) => /[$`]/.test(w)))) return { reason: `${exe} with arguments pb cannot read`, needsLogins: true };
+      if (INSTALLERS.has(exe) && o.installs && args.some((a) => INSTALL_VERBS.has(a))) return { reason: `${exe} changing installed packages`, needsLogins: false };
+      if (o.credentials) {
+        const secret = args.find((a) => CREDENTIAL_PATH.test(a));
+        if (secret) return { reason: `a read of ${secret}, which holds credentials`, needsLogins: false };
+      }
+      const writes = PATH_WRITERS[exe];
+      if (writes && exeOf(words) === "xargs") return { reason: `${exe} on paths read from its input`, needsLogins: false };
+      const operands = args.filter((a) => !a.startsWith("-"));
+      const targets = writes === "all" ? operands : writes === "last" ? operands.slice(-1) : [];
+      if (exe === "dd") targets.push(...args.filter((a) => a.startsWith("of=")).map((a) => a.slice(3)));
+      // find's own words: its long single-dash options are not short-flag clusters. The search roots come first.
+      if (exe === "find" && leafWords.includes("-delete")) targets.push(...leafWords.slice(1, Math.max(1, leafWords.findIndex((w, at) => at > 0 && /^[-(!]/.test(w)))));
+      if (exe === "git") {
+        const at = args.findIndex((a) => a === "-C" || a === "--git-dir" || a === "--work-tree");
+        if (at >= 0 && args[at + 1]) targets.push(args[at + 1]);
+        for (const a of args) if (/^--(?:git-dir|work-tree)=/.test(a)) targets.push(a.slice(a.indexOf("=") + 1));
+      }
+      // Output redirection: the word after `>` is a file the command writes.
+      leafWords.forEach((w, at) => {
+        if (w === ">" && leafWords[at + 1] && leafWords[at + 1] !== ">" && !/^\d*$/.test(leafWords[at + 1])) targets.push(leafWords[at + 1]);
+      });
+      const outside = targets.find((t) => !o.writable(resolveFrom(cwd, t, home)));
+      if (outside) return { reason: `a change to ${outside}, outside what this session may change`, needsLogins: false };
+    }
+  }
   return undefined;
 }
 

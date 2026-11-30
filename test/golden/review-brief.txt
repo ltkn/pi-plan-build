@@ -12,8 +12,8 @@ A pending order can be cancelled by an admin; any other order refuses with 409.
 - 409 for a non-pending order: the client shows its message.
 
 ## Locked acceptance tests (proven by pb)
-- src/order/cancel.test.ts
-- ../web/src/cancel.test.ts
+- acceptance/cancel-order.mjs
+- ../web/acceptance/cancel-order.mjs
 
 ## The gate
 Gate: GREEN

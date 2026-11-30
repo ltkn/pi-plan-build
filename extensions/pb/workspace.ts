@@ -401,3 +401,39 @@ export function changedLines(diff: string): Map<string, { added: { line: number;
   }
   return files;
 }
+
+const realOrNearest = (abs: string): string => {
+  let at = abs;
+  const rest: string[] = [];
+  while (!fs.existsSync(at) && path.dirname(at) !== at) {
+    rest.unshift(path.basename(at));
+    at = path.dirname(at);
+  }
+  try {
+    return path.join(fs.realpathSync(at), ...rest);
+  } catch {
+    return abs;
+  }
+};
+
+/**
+ * Whether a path lies inside one of `roots`, judged after links are followed (the nearest existing ancestor for a
+ * path not created yet), so a linked install or a link out of a root is not inside it; a path inside `except` never
+ * is, even when a root holds it (a workspace kept in the temp directory). `/dev/null` and the standard streams are.
+ */
+export function writableIn(roots: string[], except: string[] = []): (absolute: string) => boolean {
+  const within = (dirs: string[]) => {
+    const real = dirs.map(realOrNearest);
+    return (target: string) => real.some((root) => {
+      const rel = path.relative(root, target);
+      return rel === "" || (!rel.startsWith("..") && !path.isAbsolute(rel));
+    });
+  };
+  const inRoots = within(roots);
+  const inExcept = within(except);
+  return (absolute) => {
+    if (absolute === "/dev/null" || absolute === "/dev/stdout" || absolute === "/dev/stderr") return true;
+    const target = realOrNearest(absolute);
+    return inRoots(target) && !inExcept(target);
+  };
+}

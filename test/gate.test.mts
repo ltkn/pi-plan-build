@@ -54,7 +54,7 @@ test("gate: formatting touches only the change's files, never a locked one", asy
   r.write("src/a.mjs", "a2\n");
   r.write("tests/locked.test.mjs", "locked\n");
   const log = path.join(r.root, "..", `${path.basename(r.root)}-format.log`);
-  const lock = { tests: [{ path: "tests/locked.test.mjs", sha256: "0".repeat(64) }], fixtureFiles: [], fixtures: [], commands: [], others: [] } as unknown as Lock;
+  const lock = { tests: [{ path: "tests/locked.test.mjs", sha256: "0".repeat(64) }], fixtureFiles: [], fixtures: [], others: [] } as unknown as Lock;
   await runGate({ cwd: r.root, config: config({ format: `node -e "require('fs').appendFileSync(process.argv[1], process.argv.slice(2).join(' ') + '\\n')" ${log}` }), repos: [{ repo: r.repo, base: r.base }], lock, format: true });
   assert.equal(fs.readFileSync(log, "utf8").trim(), "src/a.mjs");
 });
@@ -73,7 +73,6 @@ test("gate: formatting is judged on the bytes it leaves, not the ones it replace
       const tree = treeId(s);
       return tree ? [{ name: s.name, tree }] : [];
     }),
-    commands: [{ repo: ".", runner: "node", files: ["tests/check.mjs"], argv: ["node", "tests/check.mjs"], command: "node tests/check.mjs" }],
   } as unknown as Lock;
   const result = await runGate({ cwd: r.root, config: config({ format: "node format.mjs", test: null }), repos: [{ repo: r.repo, base: r.base }], lock, format: true });
   assert.equal(result.checks.some((c) => c.status === "failed"), false, gateReport(result));
@@ -157,51 +156,17 @@ test("gate: a report planted in the tree cannot stand in for this run's tests", 
   assert.equal(fs.readFileSync(path.join(r.root, "target/surefire-reports/TEST-All.xml"), "utf8"), forged, "the gate did not touch the real tree");
 });
 
-test("gate: a suite that never runs the locked test is red, even with green results", async () => {
-  const content = "console.log('ok');\n";
-  const r = repoWith({
-    "src/a.mjs": "export const a = 2;\n",
-    "tests/locked.test.mjs": content,
-    "fake.mjs": `import fs from "node:fs";\nfs.mkdirSync("target/surefire-reports", { recursive: true });\nfs.writeFileSync("target/surefire-reports/TEST-All.xml", '<testsuite><testcase classname="app.Trivial" name="trivial"/></testsuite>');\n`,
-  });
+test("gate: every locked test runs as its own `node <file>`, so a failing second test is never hidden behind the first", async () => {
+  const passes = "console.log('ok');\n";
+  const fails = "process.exit(1);\n";
+  const r = repoWith({ "acceptance/first.mjs": passes, "acceptance/second.mjs": fails });
   const lock: Lock = {
-    name: "x", title: "x", lockedAt: "", tests: [{ path: "tests/locked.test.mjs", sha256: sha256(content) }],
-    fixtures: [], fixtureFiles: [], commands: [{ repo: ".", runner: "npm-test", files: ["tests/locked.test.mjs"], command: "node fake.mjs mvn test", argv: ["node", "fake.mjs", "mvn", "test"] }],
-    commandInputs: [], repos: [{ name: ".", base: r.base }], others: [], changedWhilePlanning: [], passingAtLock: [], requests: [],
-  };
-  const result = await runGate({ cwd: r.root, config: config({ test: "node fake.mjs mvn test" }), repos: [{ repo: r.repo, base: r.base }], lock, format: false });
-  assert.equal(result.ok, false, "green tests that are not the contract are not a pass");
-  assert.match(gateReport(result), /pb cannot run tests\/locked\.test\.mjs on its own/);
-});
-
-test("gate: a report naming a test after the locked file cannot stand in for running it", async () => {
-  const content = "console.log('ok');\n";
-  const r = repoWith({
-    "src/a.mjs": "export const a = 2;\n",
-    "tests/locked.test.mjs": content,
-    "fake.mjs": `import fs from "node:fs";\nfs.mkdirSync("target/surefire-reports", { recursive: true });\nfs.writeFileSync("target/surefire-reports/TEST-All.xml", '<testsuite><testcase classname="app.Trivial" name="locked.test is covered"/></testsuite>');\n`,
-  });
-  const lock: Lock = {
-    name: "x", title: "x", lockedAt: "", tests: [{ path: "tests/locked.test.mjs", sha256: sha256(content) }],
-    fixtures: [], fixtureFiles: [], commands: [{ repo: ".", runner: "npm-test", files: ["tests/locked.test.mjs"], command: "node fake.mjs mvn test", argv: ["node", "fake.mjs", "mvn", "test"] }],
-    commandInputs: [], repos: [{ name: ".", base: r.base }], others: [], changedWhilePlanning: [], passingAtLock: [], requests: [],
-  };
-  const result = await runGate({ cwd: r.root, config: config({ test: "node fake.mjs mvn test" }), repos: [{ repo: r.repo, base: r.base }], lock, format: false });
-  assert.equal(result.ok, false, "a test title is not the identity of a locked test file");
-  assert.match(gateReport(result), /pb cannot run tests\/locked\.test\.mjs on its own/);
-});
-
-test("gate: a locked test with no command in its repository is red, never silently skipped", async () => {
-  const content = "console.log('never runs');\n";
-  const r = repoWith({ "tests/locked.test.mjs": content });
-  const lock: Lock = {
-    name: "x", title: "x", lockedAt: "", tests: [{ path: "tests/locked.test.mjs", sha256: sha256(content) }],
-    fixtures: [], fixtureFiles: [], commands: [], commandInputs: [], repos: [{ name: ".", base: r.base }],
-    others: [], changedWhilePlanning: [], passingAtLock: [], requests: [],
+    name: "x", title: "x", lockedAt: "", tests: [{ path: "acceptance/first.mjs", sha256: sha256(passes) }, { path: "acceptance/second.mjs", sha256: sha256(fails) }],
+    fixtures: [], fixtureFiles: [], commandInputs: [], repos: [{ name: ".", base: r.base }], others: [], changedWhilePlanning: [], passingAtLock: [], requests: [],
   };
   const result = await runGate({ cwd: r.root, config: config({}), repos: [{ repo: r.repo, base: r.base }], lock, format: false });
   assert.equal(result.ok, false);
-  assert.match(gateReport(result), /no command to run them/);
+  assert.match(gateReport(result), /locked tests `node acceptance\/second\.mjs`/);
 });
 
 test("gate: a gitignored installed dependency is available in the private copy", async () => {
@@ -209,7 +174,7 @@ test("gate: a gitignored installed dependency is available in the private copy",
   const content = fs.readFileSync(path.join(r.root, "tests/locked.test.mjs"), "utf8");
   const lock: Lock = {
     name: "x", title: "x", lockedAt: "", tests: [{ path: "tests/locked.test.mjs", sha256: sha256(content) }],
-    fixtures: [], fixtureFiles: [], commands: [{ repo: ".", runner: "node", files: ["tests/locked.test.mjs"], command: "node tests/locked.test.mjs", argv: ["node", "tests/locked.test.mjs"] }],
+    fixtures: [], fixtureFiles: [],
     commandInputs: [], repos: [{ name: ".", base: r.base }], others: [], changedWhilePlanning: [], passingAtLock: [], requests: [],
   };
   const result = await runGate({ cwd: r.root, config: config({}), repos: [{ repo: r.repo, base: r.base }], lock, format: false });

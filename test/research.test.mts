@@ -6,11 +6,11 @@ import * as path from "node:path";
 import { afterEach, test } from "node:test";
 import { privateWorkspace } from "../extensions/pb/research.ts";
 import { runFresh } from "../extensions/pb/runner.ts";
-import tryGuard, { TRY_GUARD_ENV, TRY_GUARD_EXTENSION } from "../extensions/pb/try-guard.ts";
+import tryGuard, { REFUSE, RUN, RUN_WITH_LOGINS, TRY_GUARD_ENV, TRY_GUARD_EXTENSION } from "../extensions/pb/try-guard.ts";
 import { setup, sh } from "./harness.mts";
 
 afterEach(() => {
-  for (const k of ["MOCK_RUN", "MOCK_ARGS_OUT", "MOCK_GUARD_OUT", "MOCK_TRY_WRITE", "MOCK_EXPLORE_ANSWER", TRY_GUARD_ENV, "AWS_SECRET_ACCESS_KEY", "ANTHROPIC_API_KEY", "OPENAI_API_KEY", "GH_TOKEN"]) delete process.env[k];
+  for (const k of ["MOCK_RUN", "MOCK_ARGS_OUT", "MOCK_GUARD_OUT", "MOCK_TRY_WRITE", "MOCK_EXPLORE_ANSWER", "MOCK_TRY_ASK", "MOCK_ASK_OUT", TRY_GUARD_ENV, "AWS_SECRET_ACCESS_KEY", "ANTHROPIC_API_KEY", "OPENAI_API_KEY", "GH_TOKEN"]) delete process.env[k];
 });
 
 test("explore: answers from a fresh context with read tools only, no shell and no guard", async () => {
@@ -39,14 +39,16 @@ test("try: a sibling named app does not collide with the project's scratch folde
   }
 });
 
-test("try: installed dependencies are left out of the scratch copy", async () => {
+test("try: installed dependencies are linked into the scratch copy, never copied or committed", async () => {
   const t = setup();
   fs.mkdirSync(path.join(t.repo, "node_modules/pkg"), { recursive: true });
   fs.writeFileSync(path.join(t.repo, "node_modules/pkg/index.js"), "module.exports = 1;\n");
   const copy = await privateWorkspace(t.repo);
   try {
-    assert.equal(fs.existsSync(path.join(copy.project, "node_modules")), false, "the copy is bounded by source, not by installed packages");
-    assert.equal(fs.existsSync(path.join(t.repo, "node_modules/pkg/index.js")), true, "the real install is untouched");
+    const link = path.join(copy.project, "node_modules");
+    assert.equal(fs.lstatSync(link).isSymbolicLink(), true, "the copy is bounded by source, not by installed packages");
+    assert.equal(fs.realpathSync(link), fs.realpathSync(path.join(t.repo, "node_modules")), "an experiment imports what the project runs");
+    assert.equal(sh(copy.project, "git ls-files node_modules").trim(), "", "the scratch commit holds no install");
   } finally {
     await fs.promises.rm(copy.root, { recursive: true, force: true });
   }
@@ -130,35 +132,30 @@ test("try: the shell comes only with the guard and its settings, and the run is 
   process.env.MOCK_GUARD_OUT = path.join(t.workspace, "guard.txt");
   await t.tool("pb_try", { goal: "does cancel throw on a shipped order?" });
   const [settings, ...args] = fs.readFileSync(process.env.MOCK_GUARD_OUT, "utf8").split("\n");
-  assert.deepEqual(JSON.parse(settings), { commandSec: 30, runSec: 120 });
+  assert.deepEqual(JSON.parse(settings), { commandSec: 30, runSec: 120, protect: [t.repo] });
   assert.equal(args[args.indexOf("-e") + 1], TRY_GUARD_EXTENSION);
-  assert.equal(args[args.indexOf("--tools") + 1], "read,grep,find,ls,bash");
+  assert.equal(args[args.indexOf("--tools") + 1], "read,grep,find,ls,write,edit,bash");
+  assert.equal(args[args.indexOf("--mode") + 1], "rpc", "driven over RPC, so the guard's questions reach the human");
 });
 
-test("try guard: without settings no shell at all; with them no credentials, no remote writes, and no command outlasting its limit", async () => {
+test("try guard: without settings no shell at all; with them no credentials, and no command outlasting its limit", async () => {
   const load = () => {
-    const handlers: Record<string, (e: any) => any> = {};
-    tryGuard({ on: (event: string, h: (e: any) => any) => (handlers[event] = h) } as never);
-    return async (input: Record<string, unknown>, toolName = "bash") => handlers.tool_call({ toolName, input });
+    const handlers: Record<string, (e: any, ctx: any) => any> = {};
+    tryGuard({ on: (event: string, h: (e: any, ctx: any) => any) => (handlers[event] = h) } as never);
+    return async (input: Record<string, unknown>, toolName = "bash") => handlers.tool_call({ toolName, input }, { hasUI: false });
   };
   assert.equal((await load()({ command: "ls" }))?.block, true, "fails closed");
-  process.env[TRY_GUARD_ENV] = JSON.stringify({ commandSec: 30, runSec: 0 });
+  process.env[TRY_GUARD_ENV] = JSON.stringify({ commandSec: 30, runSec: 0, protect: [] });
   process.env.AWS_SECRET_ACCESS_KEY = "secret";
   process.env.ANTHROPIC_API_KEY = "sk-ant-secret";
   process.env.OPENAI_API_KEY = "sk-open-secret";
   process.env.GH_TOKEN = "gh-secret";
   const call = load();
-  assert.match((await call({ command: "git push origin main" }))?.reason ?? "", /never writes to a system outside this machine/);
-  for (const command of ["x=push; git $x origin main", "curl -X $(printf POST) https://x"])
-    assert.match((await call({ command }))?.reason ?? "", /never writes to a system outside this machine/, command);
   assert.equal((await call({ command: "ls" }, "powershell"))?.block, true);
-  for (const path of ["@/etc/passwd", "file:///etc/passwd"])
-    assert.equal((await call({ path }, "read"))?.block, true, `reads through ${path} stay inside the copy`);
-  assert.equal((await call({ path: "package.json" }, "read")), undefined, "an ordinary read still works");
-  const input: Record<string, unknown> = { command: "node bench.mjs", timeout: 600 };
-  assert.equal(await call(input), undefined);
+  const input: Record<string, unknown> = { command: "node bench.mjs | head -5 && echo done", timeout: 600 };
+  assert.equal(await call(input), undefined, "an ordinary experiment runs without a question");
   const command = String(input.command);
-  assert.match(command, /^unset .*ANTHROPIC_API_KEY.*AWS_SECRET_ACCESS_KEY.*OPENAI_API_KEY.*PI_PB_TRY_GUARD.*; export .*; node bench\.mjs$/);
+  assert.match(command, /^unset .*ANTHROPIC_API_KEY.*AWS_SECRET_ACCESS_KEY.*OPENAI_API_KEY.*PI_PB_TRY_GUARD.*; export .*; node bench\.mjs \| head -5 && echo done$/);
   const home = /HOME='([^']+)'/.exec(command)?.[1] ?? "";
   assert.ok(home && fs.existsSync(home) && fs.readdirSync(home).length === 0, "the command uses a fresh empty home");
   assert.ok(command.includes(`XDG_CONFIG_HOME='${home}/.config'`), "config lookups go there too");
@@ -166,6 +163,63 @@ test("try guard: without settings no shell at all; with them no credentials, no 
   assert.match(command, /unset .*\bGH_TOKEN\b/, "a token in the environment is dropped too");
   assert.equal(command.includes(os.homedir()), false, "the real home is never in the prefix");
   assert.equal(input.timeout, 30);
+});
+
+test("try guard: a risky step is put to the human; with nobody to answer it is refused, and logins are lent only when approved", async () => {
+  const real = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "pb-real-ws-")));
+  process.env[TRY_GUARD_ENV] = JSON.stringify({ commandSec: 0, runSec: 0, protect: [real] });
+  process.env.GH_TOKEN = "gh-secret";
+  const handlers: Record<string, (e: any, ctx: any) => any> = {};
+  tryGuard({ on: (event: string, h: (e: any, ctx: any) => any) => (handlers[event] = h) } as never);
+  const asked: string[] = [];
+  const answers: string[] = [];
+  const human = { hasUI: true, ui: { select: async (title: string, options: string[]) => (asked.push(`${title} [${options.join("|")}]`), answers.shift()) } };
+  const call = (input: Record<string, unknown>, toolName = "bash", ctx: unknown = human) => handlers.tool_call({ toolName, input }, ctx);
+
+  assert.match((await call({ command: "git push origin main" }, "bash", { hasUI: false }))?.reason ?? "", /did not approve a push/, "headless: refused");
+  answers.push(REFUSE);
+  assert.match((await call({ command: "psql -c 'insert into t values (1)'" }))?.reason ?? "", /did not approve/);
+  assert.match(asked[0], /a write through a database client[\s\S]*\[Run it with my logins\|Refuse\]/);
+  answers.push(RUN_WITH_LOGINS);
+  const approved: Record<string, unknown> = { command: "psql -c 'select count(*) from orders'" };
+  assert.equal(await call(approved), undefined);
+  assert.equal(approved.command, "psql -c 'select count(*) from orders'", "approved with logins: run as the human, unscrubbed");
+  const again: Record<string, unknown> = { command: "psql -c 'select count(*) from orders'" };
+  assert.equal(await call(again), undefined);
+  assert.equal(asked.length, 2, "one decision is never asked twice");
+
+  const outside = path.join(os.homedir(), "pb-guard-test-file.txt");
+  answers.push(REFUSE);
+  assert.match((await call({ path: outside, content: "x" }, "write"))?.reason ?? "", /did not approve a change to/);
+  assert.equal(await call({ path: path.join(os.tmpdir(), "pb-scratch.mjs"), content: "x" }, "write"), undefined, "the temp directory is the trier's");
+  answers.push(REFUSE);
+  assert.match((await call({ path: path.join(real, "src/a.mjs"), content: "x" }, "write"))?.reason ?? "", /did not approve a change to/, "the real workspace is never the trier's, even in the temp directory");
+  answers.push(REFUSE);
+  assert.match((await call({ path: "~/.aws/credentials" }, "read"))?.reason ?? "", /did not approve a read of/);
+  assert.equal(await call({ path: "package.json" }, "read"), undefined, "an ordinary read still works");
+  answers.push(RUN);
+  const rm: Record<string, unknown> = { command: `rm -f ${outside}` };
+  assert.equal(await call(rm), undefined);
+  assert.match(String(rm.command), /^unset /, "approved without logins: still scrubbed");
+});
+
+test("try: a question from the experiment reaches the human in the session that asked, and their answer goes back", async () => {
+  const t = setup();
+  process.env.MOCK_TRY_ASK = JSON.stringify({ method: "select", title: "pb_try wants to run a push:\n\ngit push", options: [RUN_WITH_LOGINS, REFUSE] });
+  process.env.MOCK_ASK_OUT = path.join(t.workspace, "answer.json");
+  t.answers.select.push(REFUSE);
+  const r = await t.tool("pb_try", { goal: "does the push hook run?" });
+  assert.match(r.text, /It works/);
+  assert.ok(t.selectTitles.some((title) => /pb_try wants to run a push/.test(title)), "the human saw it");
+  assert.deepEqual(JSON.parse(fs.readFileSync(process.env.MOCK_ASK_OUT, "utf8")), { type: "extension_ui_response", id: "ask-1", value: REFUSE });
+});
+
+test("try: with no UI in the session that asked, the experiment's question is cancelled, never approved", async () => {
+  const t = setup({ ui: false });
+  process.env.MOCK_TRY_ASK = JSON.stringify({ method: "select", title: "pb_try wants to run a push", options: [RUN_WITH_LOGINS, REFUSE] });
+  process.env.MOCK_ASK_OUT = path.join(t.workspace, "answer.json");
+  await t.tool("pb_try", { goal: "does the push hook run?" });
+  assert.deepEqual(JSON.parse(fs.readFileSync(process.env.MOCK_ASK_OUT, "utf8")), { type: "extension_ui_response", id: "ask-1", cancelled: true });
 });
 
 test("try: an experiment changes only a private copy of the project and its siblings", async () => {

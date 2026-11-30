@@ -1,7 +1,7 @@
 /**
  * A change's state on disk, under `.pi/pb/changes/<name>/`:
  *   brief.md       the brief the plan agreed
- *   lock.json      the locked tests, contract fixtures, test commands, repositories and their bases
+ *   lock.json      the locked tests, contract fixtures, repositories and their bases
  *   gate.json      the last gate result, consecutive red attempts, and the green snapshots undo returns to
  *   findings.json  the last review: its findings, each probe's outcome, and what became of each
  * plus `.pi/pb/active.json` (the active change and its sessions) and `.pi/pb/log.jsonl` (one line per event).
@@ -13,7 +13,7 @@ import * as crypto from "node:crypto";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { KEBAB_NAME } from "./names.ts";
-import { type TestSpec, decodeTestSpec, renderTestCommand } from "./test-spec.ts";
+import { type TestSpec, decodeTestSpec, lockedTestCommand } from "./test-spec.ts";
 import { COMMIT_ID, PROJECT, isRepoName, isShownPath, relOfShown, repoOfShown } from "./workspace.ts";
 import type { CheckName, CheckOutcome, GateResult } from "./gate.ts";
 import type { TestFailure } from "./test-reports.ts";
@@ -29,13 +29,6 @@ export interface LockedFile {
 export interface ContractFixture {
   source: string;
   copies: string[];
-}
-
-export interface TestCommand extends TestSpec {
-  repo: string;
-  /** the exact argv pb renders from the runner and files, and the text the human saw */
-  argv: string[];
-  command: string;
 }
 
 export interface RepoBase {
@@ -57,11 +50,11 @@ export interface Lock {
   name: string;
   title: string;
   lockedAt: string;
+  /** the acceptance tests: the one list the gate runs, each as `node <file>` */
   tests: LockedFile[];
   fixtures: ContractFixture[];
   /** every fixture file, source and copies, with its hash: locked like the tests */
   fixtureFiles: LockedFile[];
-  commands: TestCommand[];
   /** command-defining inputs (e.g. package.json's test script), hashed at lock time */
   commandInputs: LockedFile[];
   repos: RepoBase[];
@@ -205,16 +198,6 @@ const decodeFixture = (x: unknown): ContractFixture | undefined => {
   return copies === undefined ? undefined : { source: x.source, copies };
 };
 
-const decodeCommand = (x: unknown): TestCommand | undefined => {
-  if (!isRecord(x) || !isRepoName(x.repo)) return undefined;
-  const spec = decodeTestSpec(x);
-  if (!spec) return undefined;
-  const rendered = renderTestCommand(spec)!;
-  const argv = arrayOf(x.argv, (a) => (isString(a) && a.length <= 2000 && !a.includes("\0") ? a : undefined));
-  if (!argv || argv.length !== rendered.argv.length || argv.some((a, i) => a !== rendered.argv[i]) || x.command !== rendered.command) return undefined;
-  return { repo: x.repo, ...spec, argv: rendered.argv, command: rendered.command };
-};
-
 const decodeRepo = (x: unknown): RepoBase | undefined =>
   isRecord(x) && isRepoName(x.name) && isCommit(x.base) ? { name: x.name, base: x.base } : undefined;
 
@@ -244,40 +227,25 @@ export function decodeLock(raw: unknown, name: string): Lock | undefined {
   const tests = arrayOf(raw.tests, decodeLockedFile);
   const fixtures = arrayOf(raw.fixtures, decodeFixture);
   const fixtureFiles = arrayOf(raw.fixtureFiles, decodeLockedFile);
-  const commands = arrayOf(raw.commands, decodeCommand);
   const commandInputs = arrayOf(raw.commandInputs, decodeLockedFile);
   const others = arrayOf(raw.others, decodeOther);
   const changedWhilePlanning = arrayOf(raw.changedWhilePlanning, (x) => (isString(x) ? x : undefined));
   const passingAtLock = arrayOf(raw.passingAtLock, (x) => (isString(x) ? x : undefined));
   const requests = arrayOf(raw.requests, decodeRequest);
-  if (!repos || !tests || !fixtures || !fixtureFiles || !commands || !commandInputs || !others || !changedWhilePlanning || !passingAtLock || !requests) return undefined;
+  if (!repos || !tests || !fixtures || !fixtureFiles || !commandInputs || !others || !changedWhilePlanning || !passingAtLock || !requests) return undefined;
   if (!repos.some((r) => r.name === PROJECT)) return undefined;
   // Every locked path must belong to a repository the lock names: a sibling prefix that isn't one (the project
   // under `../<its own name>`, a folder beside it) would otherwise escape the gate's hash check.
   const named = new Set(repos.map((r) => r.name));
   const inRepos = (shown: string) => named.has(repoOfShown(shown));
   if (!tests.every((t) => inRepos(t.path)) || !fixtureFiles.every((f) => inRepos(f.path))) return undefined;
-  // A locked test with no command in its repository is never run by the gate: that would be a silent green.
-  if (!tests.every((t) => commands.some((c) => c.repo === repoOfShown(t.path)))) return undefined;
-  // The command's file list is derived from lock.tests, never a second source of truth. A lock whose list
-  // differs — an old format or a hand edit — is refused, so no unhashed file can be labelled a locked test.
-  const expected = new Map<string, Set<string>>();
-  for (const t of tests) {
-    const repo = repoOfShown(t.path);
-    const rel = relOfShown(t.path);
-    const set = expected.get(repo) ?? new Set<string>();
-    set.add(rel);
-    expected.set(repo, set);
-  }
-  for (const [repo, files] of expected) {
-    const mine = commands.filter((c) => c.repo === repo);
-    if (mine.length !== 1 || mine[0].files.length !== files.size || mine[0].files.some((f) => !files.has(f))) return undefined;
-  }
+  // Each locked test must be a file `node <file>` can run: the gate renders its command from the path alone.
+  if (!tests.every((t) => lockedTestCommand(relOfShown(t.path)))) return undefined;
   if (!fixtures.every((f) => inRepos(f.source) && f.copies.every(inRepos))) return undefined;
   // A lock-change request may only ever name a locked file (and, for a fixture, its closure); never a fresh path.
   const lockedSet = new Set([...tests.map((t) => t.path), ...fixtureFiles.map((f) => f.path)]);
   if (!requests.every((r) => lockedSet.has(r.path))) return undefined;
-  return { name, title: raw.title, lockedAt: isString(raw.lockedAt) ? raw.lockedAt : "", tests, fixtures, fixtureFiles, commands, commandInputs, repos, others, changedWhilePlanning, passingAtLock, requests };
+  return { name, title: raw.title, lockedAt: isString(raw.lockedAt) ? raw.lockedAt : "", tests, fixtures, fixtureFiles, commandInputs, repos, others, changedWhilePlanning, passingAtLock, requests };
 }
 
 /** A lock read back, or undefined when it's missing or broken; a stored revision that isn't a full commit id is refused. */

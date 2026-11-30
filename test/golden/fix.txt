@@ -1,14 +1,16 @@
-words: 238
+words: 281
 
 [pb:fix order-cancel] Fix these review findings, one at a time, in order.
 
+A proof names its test as `{ runner, files, repo? }`, and pb builds the command from fixed templates. `runner` is one of `node`, `node-test`, `npx-vitest`, `npx-jest`, `npx-tsc`, `npm-test`, `pytest`, `go-test`, `cargo-test`, `mvn-test`, `gradle-test`: use the project's own runner and its usual test location, so the test stays in its suite; `node` takes exactly one file.
+
 For a bug:
 1. Write a regression test that fails now because of the bug.
-2. Call pb_red with the finding's number and `{ runner, files, repo? }` pointing at that test: pb builds the command and must see it fail. Set `repo` when the test lives in a different repository from the finding (`".` or `../<name>`).
+2. Call pb_red with the finding's number and the proof pointing at that test: pb must see it fail. Set `repo` when the test lives in a different repository from the finding (`"."` or `../<name>`).
 3. Fix the code.
 For a test gap (the code may be right, but nothing tests it):
 1. Write the missing test.
-2. Call pb_probe_check with the finding's number and `{ runner, files, repo? }` pointing at that test (`repo` defaults to the probe's repository): pb builds the command, breaks the code with the reviewer's probe, and your test must fail, then pass once pb restores the code.
+2. Call pb_probe_check with the finding's number and the proof pointing at that test (`repo` defaults to the probe's repository): pb breaks the code with the reviewer's probe, and your test must fail, then pass once pb restores the code.
 A finding no test can cover: leave it open, say why in your final message, and carry on; pb keeps it open.
 When every finding is handled, call pb_done: pb reruns each proof (it must pass now) and the whole gate.
 

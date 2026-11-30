@@ -5,7 +5,7 @@ import type { AgentToolResult, ExtensionAPI, ExtensionContext } from "@earendil-
 import { STATE_DIR, readActive } from "./change.ts";
 import { readConfig } from "./config.ts";
 import { EXPLORER_SYSTEM, TRY_SYSTEM, explorerBrief, tryBrief } from "./prompts.ts";
-import { type RunResult, runFresh } from "./runner.ts";
+import { type Dialog, type RunResult, runFresh } from "./runner.ts";
 import { Type } from "./schema.ts";
 import { TRY_GUARD_ENV, TRY_GUARD_EXTENSION, type TryGuardSettings } from "./try-guard.ts";
 import { git, projectRepo, siblingRepos } from "./workspace.ts";
@@ -27,8 +27,7 @@ function copyable(root: string, source: string): boolean {
     const entry = fs.lstatSync(source);
     // No git metadata is copied: a `.git` pointer or a verbatim config with `core.worktree`/`core.hooksPath`
     // would let the trier's git read and write the real workspace. Each copy gets a fresh repository instead.
-    // Installed dependencies are not copied either: an experiment is cheap only while the copy is bounded,
-    // and a trier that needs a package can reach the project's own install by absolute path.
+    // Installed dependencies are linked, not copied (privateWorkspace): an experiment stays cheap to start.
     if (path.basename(source) === ".git" || path.basename(source) === "node_modules") return false;
     if (entry.isSymbolicLink()) {
       const target = fs.realpathSync(source);
@@ -56,10 +55,10 @@ function scratchRepo(copy: string): void {
 }
 
 /**
- * A scratch copy of the project and the repositories beside it. A trier gets no write or edit tool: all its
- * changes come through the shell, whose targets pb cannot know. Running in a copy keeps an experiment's writes
- * out of the workspace, but it is not a sandbox: absolute paths still reach the real files, so the promise is a
- * scratch copy, never isolation.
+ * A scratch copy of the project and the repositories beside it, each with its installed dependencies linked in
+ * from the real repository, so an experiment can import and run what the project runs. Running in a copy keeps
+ * an experiment's writes out of the workspace, but it is not a sandbox: the guard asks before a change outside
+ * the copy (the linked install included), and absolute paths still reach the real files.
  */
 export async function privateWorkspace(cwd: string, signal?: AbortSignal): Promise<{ root: string; project: string }> {
   const root = await fs.promises.mkdtemp(path.join(os.tmpdir(), "pb-try-"));
@@ -75,6 +74,9 @@ export async function privateWorkspace(cwd: string, signal?: AbortSignal): Promi
       await fs.promises.cp(repo.root, copy, { recursive: true, dereference: true, filter: (source) => copyable(real, source) });
       if (signal?.aborted) throw new Error("The experiment was stopped before its scratch copy was ready.");
       scratchRepo(copy);
+      // Linked after the scratch commit, so the install is neither copied nor committed into the scratch repo.
+      const installed = path.join(real, "node_modules");
+      if (fs.existsSync(installed)) await fs.promises.symlink(installed, path.join(copy, "node_modules"), "dir");
     }
   } catch (e) {
     await fs.promises.rm(root, { recursive: true, force: true });
@@ -115,6 +117,17 @@ function outcome(who: string, r: RunResult, steps: number, timeLimit: string): {
   if (r.aborted) return { error: `${who} was stopped.` };
   if (!sofar) return { error: `${who} produced no answer${r.error ? `: ${r.error}` : ""}.` };
   return { text: sofar };
+}
+
+/** One dialog at a time: parallel experiments must not stack questions over each other in the human's UI. */
+let dialogs: Promise<unknown> = Promise.resolve();
+
+/** An experiment's question, put to the human in the session that asked; with no UI there, nobody approves it. */
+function askHuman(ctx: ExtensionContext, dialog: Dialog): Promise<string | boolean | undefined> {
+  if (!ctx.hasUI) return Promise.resolve(undefined);
+  const next = dialogs.then(async (): Promise<string | boolean | undefined> => (dialog.method === "select" ? ctx.ui.select(dialog.title, dialog.options) : ctx.ui.confirm(dialog.title, dialog.message)));
+  dialogs = next.catch(() => undefined);
+  return next;
 }
 
 export function registerResearch(pi: ExtensionAPI) {
@@ -160,13 +173,13 @@ export function registerResearch(pi: ExtensionAPI) {
     name: "pb_try",
     label: "Try",
     description:
-      "When a decision needs something only running code shows (library behaviour or limits, performance, a read-only query), call pb_try with the question to settle: back come Commands, Result and Conclusion. Its shell runs in a scratch copy of the workspace, not a sandbox: commands still run as you, with your environment and filesystem access, so keep secrets out of the experiment. pb refuses its writes to systems outside this machine and stops a command and the run at their limits. Bound the goal: a run gets maxResearchSteps tool calls (40 by default) and one wall clock (tryTimeoutSec, 1 hour by default). Installed dependencies are not copied into the scratch. Several calls can run in parallel.",
+      "Settle a question by running code in a fresh context: library behaviour or limits, performance, how the project's own code or tests behave, a query. The trier writes and runs scripts in a scratch copy of the workspace with the installed dependencies linked in, and back come Commands, Result and Conclusion. It asks the human before a write to a system outside this machine, a command using their logins (a database, cloud or cluster), or a change outside the copy. Bound the goal: a run gets maxResearchSteps tool calls (40 by default) and one wall clock (tryTimeoutSec, 1 hour by default). Several calls can run in parallel.",
     parameters: Type.Object({ goal: Type.String({ description: "the question to settle by running code, specific enough to settle in one go" }) }),
     executionMode: "parallel",
     async execute(_id, params, signal, onUpdate, ctx) {
       const { config } = readConfig(ctx.cwd);
-      const settings: TryGuardSettings = { commandSec: config.commandTimeoutSec, runSec: config.tryTimeoutSec };
-      const limits = `Limits: a command stops after ${settings.commandSec ? `${settings.commandSec}s` : "no limit"}${settings.runSec ? `; the run ends after ${settings.runSec}s` : ""}. Installed dependencies are not copied into the scratch; read them from the real project by absolute path if an experiment needs them.`;
+      const settings: TryGuardSettings = { commandSec: config.commandTimeoutSec, runSec: config.tryTimeoutSec, protect: [projectRepo(ctx.cwd), ...siblingRepos(ctx.cwd)].map((r) => r.root) };
+      const limits = `Limits: a command stops after ${settings.commandSec ? `${settings.commandSec}s` : "no limit"}${settings.runSec ? `; the run ends after ${settings.runSec}s` : ""}.`;
       // One wall clock for the copy and the run: a deadline that starts only when the model starts lets a
       // large copy stall unnoticed. The copy is abortable between repositories; the run keeps its own timer.
       const deadline = settings.runSec > 0 ? Date.now() + settings.runSec * 1000 : undefined;
@@ -194,8 +207,8 @@ export function registerResearch(pi: ExtensionAPI) {
           role: "trier",
           systemPrompt: TRY_SYSTEM,
           brief: tryBrief(params.goal, limits, config.maxResearchSteps, context(ctx.cwd)),
-          prompt: "Settle the goal in the attached file. Scratch files go to a temporary directory outside the project.",
-          tools: ["read", "grep", "find", "ls", "bash"],
+          prompt: "Settle the goal below.",
+          tools: ["read", "grep", "find", "ls", "write", "edit", "bash"],
           extensions: [TRY_GUARD_EXTENSION],
           env: { [TRY_GUARD_ENV]: JSON.stringify(settings) },
           model: modelOf(ctx, config.explorer.model),
@@ -206,11 +219,12 @@ export function registerResearch(pi: ExtensionAPI) {
           signal,
           sessionDir: sessionDir(ctx.cwd),
           onActivity: painter(onUpdate),
+          ask: (dialog) => askHuman(ctx, dialog),
         });
       } finally {
         await fs.promises.rm(copy.root, { recursive: true, force: true });
       }
-      const note = "\n\npb ran this in a scratch copy of the workspace. It is not a sandbox: the experiment still ran as you, with your environment and filesystem access.";
+      const note = "\n\npb ran this in a scratch copy of the workspace. It is not a sandbox: what the human approved ran as them.";
       const result = outcome("The experiment", r, config.maxResearchSteps, `tryTimeoutSec (${settings.runSec}s)`);
       if ("error" in result) throw new Error(`${result.error}${note}`);
       return answer(`${result.text}${note}`);

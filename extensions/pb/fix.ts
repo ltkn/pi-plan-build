@@ -8,7 +8,7 @@
 import * as fs from "node:fs";
 import * as path from "node:path";
 import type { AgentToolResult, ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
-import { type Authority, type Finding, type LockedFile, type ReviewState, appendLog, buildAuthority, fixAuthority, humanAuthority, liveElsewhere, markLiveSession, readActive, readLock, readReview, sha256, writeActive, writeLock, writeReview } from "./change.ts";
+import { type Authority, type Finding, type Lock, type LockedFile, type ReviewState, appendLog, fixAuthority, humanAuthority, liveElsewhere, markLiveSession, readActive, readReview, sha256, writeActive, writeReview } from "./change.ts";
 import { type CommandInput, argvCommand, commandText, runCommand, shellCommand } from "./command.ts";
 import { type Config, readConfig } from "./config.ts";
 import { isTestPath } from "./diff-checks.ts";
@@ -22,7 +22,7 @@ import { activeChange, changeRepos, cmd, post, requireRole, sessionOf } from "./
 import { decodeTestSpec, renderTestCommand } from "./test-spec.ts";
 import { stackCommands } from "./stack.ts";
 import { testsFailed } from "./test-reports.ts";
-import { absolutePath, changedFiles, isRepoName, isShownPath, parseShownPath, relOfShown, repoByName, repoOfShown, shownPath, snapshot } from "./workspace.ts";
+import { absolutePath, changedFiles, isRepoName, isShownPath, parseShownPath, repoByName, repoOfShown, shownPath, snapshot } from "./workspace.ts";
 
 const reply = (t: string, terminate = false): AgentToolResult<undefined> => ({ content: [{ type: "text", text: t }], details: undefined, ...(terminate ? { terminate: true } : {}) });
 
@@ -49,58 +49,21 @@ function proofCommand(raw: unknown): { command: CommandInput; proof: NonNullable
 }
 
 /**
- * A proof is only meaningful while the test it proved stays as pb saw it. Lock every test file the fix round
- * changed, not just the ones named in the command: a suite-level command like `npm test` still binds its tests.
+ * The bytes a proof ran against, so an edit after pb saw it fail (or catch the probe) voids it. That is every
+ * file the proof names, and, in a repository of the change, every test file the change touched: a command that
+ * runs a suite or imports a helper still depends on them. A proof is never a locked acceptance test: it runs
+ * with its own runner, while the gate runs locked tests as `node <file>`.
  */
-function lockProofTests(ctx: ExtensionContext, name: string, spec?: { repo: string; files: string[] }): LockedFile[] {
-  const lock = readLock(ctx.cwd, name);
-  if (!lock) return [];
-  const added: LockedFile[] = [];
-  for (const { repo, base } of changeRepos(ctx.cwd, lock)) {
-    // A repository with no acceptance command cannot hold locked tests (decodeLock enforces it). A proof there
-    // is still bound by proofArtifacts on the finding itself; adding it to lock.tests would make the write throw.
-    if (!lock.commands.some((c) => c.repo === repo.name)) continue;
-    const current = snapshot(repo, "pb: proof tests");
-    if (!current) continue;
-    const rels = new Set(changedFiles(repo, base, current).filter(isTestPath));
-    // Every file the proof names is bound too, even when it isn't named like a test (`node check.mjs`).
-    if (spec && spec.repo === repo.name) for (const file of spec.files) rels.add(file);
-    for (const rel of rels) {
-      const shown = shownPath(repo.name, rel);
-      // Only a path the lock's own decoder accepts may be stored: otherwise one odd test filename makes
-      // readLock/readReview reject the whole state document and bricks the change.
-      if (!isShownPath(shown)) continue;
-      if (lock.tests.some((t) => t.path === shown)) continue;
-      try {
-        added.push({ path: shown, sha256: sha256(fs.readFileSync(absolutePath({ repo, rel }))) });
-      } catch {
-        // a file deleted meanwhile can't join the lock; the gate's lock check names it instead
-      }
-    }
-  }
-  if (added.length) {
-    // A proof's tests join the same list the gate runs: lock.tests is the source, and the command's file list
-    // mirrors it so the lock's read-back equality check still holds.
-    const commands = lock.commands.map((c) => {
-      const files = [...new Set([...c.files, ...added.filter((t) => repoOfShown(t.path) === c.repo).map((t) => relOfShown(t.path))])];
-      const rendered = renderTestCommand({ runner: c.runner, files })!;
-      return { ...c, files, argv: rendered.argv, command: rendered.command };
-    });
-    writeLock(ctx.cwd, { ...lock, tests: [...lock.tests, ...added], commands }, buildAuthority(readActive(ctx.cwd), sessionOf(ctx)));
-  }
-  return added;
-}
-
-/**
- * Bind a proof's files wherever they live, even in a repository that is not part of the change. `lockProofTests`
- * only sweeps `lock.repos`; a proof in another repository would otherwise have no hashes, so an edit after the
- * proof would go unnoticed and a test changed to pass could close the finding.
- */
-function proofArtifacts(cwd: string, spec: { repo: string; files: string[] }): LockedFile[] {
+function proofArtifacts(cwd: string, lock: Lock, spec: { repo: string; files: string[] }): LockedFile[] {
   const repo = repoByName(cwd, spec.repo);
   if (!repo) return [];
-  return spec.files.flatMap((file) => {
+  const rels = new Set(spec.files);
+  const inChange = changeRepos(cwd, lock).find((r) => r.repo.name === repo.name);
+  const current = inChange ? snapshot(repo, "pb: proof files") : undefined;
+  if (inChange && current) for (const rel of changedFiles(repo, inChange.base, current).filter(isTestPath)) rels.add(rel);
+  return [...rels].flatMap((file) => {
     const shown = shownPath(repo.name, file);
+    // Only a path the state's own decoder accepts may be stored: one odd name must not brick findings.json.
     if (!isShownPath(shown)) return [];
     try {
       return [{ path: shown, sha256: sha256(fs.readFileSync(path.join(repo.root, ...file.split("/")))) }];
@@ -155,8 +118,7 @@ export function registerFix(pi: ExtensionAPI) {
       if (!testsFailed(r.result, r.failures)) return reply(`\`${text}\` passes, so it doesn't show the bug. Make the test fail for the bug first (before fixing it), then call pb_red again.`);
       finding.proof = proof;
       finding.proofRepo = repo.name;
-      finding.proofFiles = proofArtifacts(ctx.cwd, { repo: repo.name, files: proof.files });
-      lockProofTests(ctx, change.name, { repo: repo.name, files: proof.files });
+      finding.proofFiles = proofArtifacts(ctx.cwd, change.lock, { repo: repo.name, files: proof.files });
       writeReview(ctx.cwd, change.name, review, fixAuthority(readActive(ctx.cwd), sessionOf(ctx)));
       return reply(`Seen failing: \`${text}\`. Check it fails for the bug, not a typo; then fix the code.`);
     },
@@ -204,8 +166,7 @@ export function registerFix(pi: ExtensionAPI) {
       if (testsFailed(clean.result, clean.failures)) return reply(`\`${text}\` caught the probe, but it also fails without it. Make it pass on the real code, then call pb_probe_check again.`);
       finding.proof = proof;
       finding.proofRepo = testRepo.name;
-      finding.proofFiles = proofArtifacts(ctx.cwd, { repo: testRepo.name, files: proof.files });
-      lockProofTests(ctx, change.name, { repo: testRepo.name, files: proof.files });
+      finding.proofFiles = proofArtifacts(ctx.cwd, change.lock, { repo: testRepo.name, files: proof.files });
       writeReview(ctx.cwd, change.name, review, fixAuthority(readActive(ctx.cwd), sessionOf(ctx)));
       return reply(`Proven: \`${text}\` fails with the probe and passes without it.`);
     },

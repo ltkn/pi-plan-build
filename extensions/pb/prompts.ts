@@ -5,6 +5,8 @@
  */
 import type { Finding, Lock } from "./change.ts";
 import { safeBlock, safeLine } from "./markdown.ts";
+import { TEST_RUNNERS } from "./test-spec.ts";
+import { relOfShown, repoOfShown } from "./workspace.ts";
 
 const extraBlock = (extra?: string) => (extra?.trim() ? `\n\nAlso, from your pb config:\n${extra.trim()}` : "");
 
@@ -46,7 +48,7 @@ const INVESTIGATION = `1. ${MAP_FIRST}
 2. For a broad or multi-file look (where things live, how a similar feature is built, the conventions, what calls what), call pb_explore: it answers from a separate context, so this one stays lean. Searching the whole repository for a common term goes to pb_explore, not a direct grep; grep directly only within named files or folders.
 3. Budget: fan out once (up to 6 pb_explore and pb_try calls in one block), then synthesize. Never re-read a file the explorer already listed. When you catch yourself raising a grep limit past ~15 or searching the same term twice, stop and call pb_explore with what you've learned instead.
 4. When you know the 1-3 files, read them yourself. Grep narrow: one path and pattern, a low limit, no surrounding lines unless a match is ambiguous.
-5. When a decision needs something only running code shows (library behaviour or limits, performance, a read-only query), call pb_try: back come Commands, Result and Conclusion. Planning has no shell: git history, status, diff, branch and remote come from pb_git; anything else that must run belongs in pb_try. ${PRODUCTION_RULE}
+5. When a decision needs something only running code shows (library behaviour or limits, performance, a query): a quick look runs in your own shell (git history, the project's tests, a one-line check); an experiment that writes scripts, installs something or produces long output goes to pb_try, which works in a scratch copy and returns only Commands, Result and Conclusion. Your shell looks and measures: pb asks me before a command that would change the workspace or reach beyond this machine, and names any file a command changed. ${PRODUCTION_RULE}
 6. Ask taste and scope first, then measure to calibrate: never run an expensive experiment to decide a question I can answer directly. An unanswered question stays Open and planning stays incomplete; never paper it over with an assumption.`;
 
 /** How the planner writes the lock: the brief, the acceptance tests and how to run them. */
@@ -59,19 +61,19 @@ const LOCK_RULES = `When I agree with the plan, call pb_lock once with:
   ## Not covered by tests — what the reviewer must check by reading (a visual layout, a deploy script, a race).
   ## Pointers — path:line of the code to imitate and of the code the change will touch.
   ## Facts — what we established that the code doesn't show: a measured behaviour, an API's actual answers, a constraint I stated.
-- tests: 3-8 acceptance tests in the project's own test framework, in new files of their own (pb refuses an existing path), each named for the behaviour it proves:
-  - Through the real entry point: an HTTP request through the real filter chain, the real importer reading a file, the real script. Never an inner class called directly: a unit test can pass while the wiring around it is broken.
+- tests: 3-8 acceptance tests, each a standalone Node script in a new file of its own (pb refuses an existing path), named for the behaviour it proves, e.g. \`acceptance/<behaviour>.mjs\`. pb runs each one as \`node <file>\` from its repository's root, after the project's build, and its exit status is the verdict:
+  - Plain Node: \`node:test\` and \`node:assert\`, no test-framework globals, no loader flags. Not named or placed like the project's own tests (\`*.test.*\`, \`*.spec.*\`, \`test/\`, \`__tests__/\`): its runner would collect the script and fail on it, so pb refuses those paths. TypeScript only where Node runs it unflagged; otherwise import the build's output.
+  - Through the real entry point: start the real server or CLI with \`node:child_process\`, or import the module the entry point uses, and drive it as a caller would. Never an inner class called directly: a unit test can pass while the wiring around it is broken. Stop what it starts and clean up what it writes.
   - At least one abuse case when the change adds or modifies an entry point: what hostile or broken input does there (a caller over the limit, a file whose references form a cycle, a file name carrying shell syntax).
-  - Failing now, for the behaviour that is missing: pb runs them and sends back any that already pass. A test may reference code that doesn't exist yet.
-  - Reusing the project's test helpers and fixtures; each readable on its own.
-- commands: for each repository with tests, one \`{ repo, runner }\`: \`runner\` must be \`node\`, so pb executes each locked test file directly and its exit status proves that file ran; framework runners take the path as a filter and cannot prove it, so they are refused. pb derives the test files from \`tests\` itself; do not supply a \`files\` list. Write acceptance tests as standalone Node scripts that exit non-zero on failure; pb builds \`node <file>\` itself, so no flag, shell, wrapper or outside path can reach the runner.
+  - Failing now, for the behaviour that is missing: pb runs each test and sends back any that already pass. A test may reference code that doesn't exist yet.
+  - Reusing the project's fixtures and data where a plain script can; each readable on its own.
 - fixtures, for a change across repositories: the contract both sides share (an API response, say) as one file in the repository that provides it and an identical copy in each one that consumes it. The provider's tests assert the real response matches it; the consumer's tests use the copy as their mocked response.
 - repos: the sibling repositories (\`../<name>\`) the change will modify, those without tests included.`;
 
 export function planPrompt(feature: string): string {
   return `[pb:plan] ${safeLine(feature)}
 
-Let's plan this together. Investigate as you like (read the code, run the build or tests, pb_explore and pb_try), but don't change the project's files: pb refuses it until the plan is locked.
+Let's plan this together. Investigate as you like (read the code, run git, the build or the tests, pb_explore and pb_try), but don't change the project's files: the plan is locked first.
 
 How to investigate:
 ${INVESTIGATION}
@@ -125,7 +127,13 @@ export function explorerBrief(question: string, steps: number, context?: string)
   return `# Question\n\n${safeBlock(question).trim()}${context ? `\n\n# What is being worked on\n\n${safeLine(context)}` : ""}\n\nBudget: read at most ~20 files. pb stops you after ${steps} tool calls, so answer before that: if the question needs more, answer what you have and say which sub-question to split off.\n\n# Return exactly\n\n## Answer — the conclusion first, 5-15 lines\n## Files — \`path:line — role\`, up to ~20, no pastes; one role is \`pattern to imitate\` when relevant\n## Uncertainties — what wasn't found, or would need running code`;
 }
 
-export const TRY_SYSTEM = `You are a TRIER in a fresh context: you settle a question by running code, so the conversation that asked doesn't pay for the output. ${MAP_FIRST} Then run commands, one-off scripts or single-file programs in the scratch copy pb gives you, or a temporary directory outside it: never write outside the copy. For a database, read-only queries only. ${PRODUCTION_RULE} pb refuses commands that write to a system outside this machine (database writes, cluster, cloud and infrastructure changes, HTTP writes, remote shells, pushes), and your shell starts without database, cloud and cluster credentials from the environment: use a local or scratch copy. Commands still run as the user, with their environment and filesystem access: do not read secrets. Bound every command before you run it: size the input and the loop first, and wrap anything that could hang in \`timeout <seconds>\`; pb stops a command, and the run, at its limit. Be concise: conclusion first. Include only the evidence the question asked for. Your answer is all that goes back.`;
+export const TRY_SYSTEM = `You are a TRIER in a fresh context: you settle a question by running code, so the conversation that asked doesn't pay for the output. ${MAP_FIRST}
+
+You work in a scratch copy of the workspace: the project is your working directory, the repositories beside it are \`../sibling-<name>\`, and the project's installed dependencies are linked in. Change anything in the copy. Write scripts and data with write and edit, in the copy or the system temp directory, and run them with bash: pipes, \`&&\`, heredocs, interpreters and the project's own scripts and tests all work. Prefer a small script over a long one-liner.
+
+Your shell starts without credentials and with an empty home. pb asks the human before a command that writes to a system outside this machine, uses their logins (a database, cloud, cluster or remote host, read-only queries included), changes a file outside the copy (the linked dependencies included), installs packages or reads a credential file. Run it when the goal needs it, with a line saying why just before; if it is refused, don't look for another way: say in your answer what you would run and why. ${PRODUCTION_RULE}
+
+Bound every command before you run it: size the input and the loop first, and wrap anything that could hang in \`timeout <seconds>\`; pb stops a command, and the run, at its limit. Be concise: conclusion first. Include only the evidence the question asked for. Your answer is all that goes back.`;
 
 export function tryBrief(goal: string, limits: string, steps: number, context?: string): string {
   return `# Goal\n\n${safeBlock(goal).trim()}${context ? `\n\n# What is being worked on\n\n${safeLine(context)}` : ""}\n\n${limits}\nBudget: pb stops you after ${steps} tool calls, so conclude before that.\n\n# Return exactly\n\n## Commands — what you ran, one line each\n## Result — evidence: exits and output excerpts, up to ~20 lines\n## Conclusion — what this establishes, 3-10 lines`;
@@ -134,8 +142,13 @@ export function tryBrief(goal: string, limits: string, steps: number, context?: 
 /* ==================================== build ==================================== */
 
 const lockedList = (lock: Lock) => {
-  const lines = ["Locked acceptance tests (read-only; they must pass):", ...lock.tests.map((t) => `- ${t.path}`)];
-  for (const c of lock.commands) lines.push(`Run them${c.repo === "." ? "" : ` in ${c.repo}`}: \`${c.command}\``);
+  const lines = [
+    "Locked acceptance tests (read-only; each must pass when pb runs it as `node <file>` from its repository's root):",
+    ...lock.tests.map((t) => {
+      const repo = repoOfShown(t.path);
+      return `- \`node ${relOfShown(t.path)}\`${repo === "." ? "" : ` in ${repo}`}`;
+    }),
+  ];
   if (lock.fixtures.length) lines.push("", "Contract fixtures (locked; both sides use the same file):", ...lock.fixtures.map((f) => `- ${f.source} = ${f.copies.join(", ")}`));
   return lines.join("\n");
 };
@@ -186,13 +199,15 @@ const findingLine = (f: Finding): string =>
 export function fixPrompt(o: { name: string; items: Finding[]; direction?: string }): string {
   return `[pb:fix ${o.name}] Fix these review findings, one at a time, in order.
 
+A proof names its test as \`{ runner, files, repo? }\`, and pb builds the command from fixed templates. \`runner\` is one of ${TEST_RUNNERS.map((r) => `\`${r}\``).join(", ")}: use the project's own runner and its usual test location, so the test stays in its suite; \`node\` takes exactly one file.
+
 For a bug:
 1. Write a regression test that fails now because of the bug.
-2. Call pb_red with the finding's number and \`{ runner, files, repo? }\` pointing at that test: pb builds the command and must see it fail. Set \`repo\` when the test lives in a different repository from the finding (\`".\` or \`../<name>\`).
+2. Call pb_red with the finding's number and the proof pointing at that test: pb must see it fail. Set \`repo\` when the test lives in a different repository from the finding (\`"."\` or \`../<name>\`).
 3. Fix the code.
 For a test gap (the code may be right, but nothing tests it):
 1. Write the missing test.
-2. Call pb_probe_check with the finding's number and \`{ runner, files, repo? }\` pointing at that test (\`repo\` defaults to the probe's repository): pb builds the command, breaks the code with the reviewer's probe, and your test must fail, then pass once pb restores the code.
+2. Call pb_probe_check with the finding's number and the proof pointing at that test (\`repo\` defaults to the probe's repository): pb breaks the code with the reviewer's probe, and your test must fail, then pass once pb restores the code.
 A finding no test can cover: leave it open, say why in your final message, and carry on; pb keeps it open.
 When every finding is handled, call pb_done: pb reruns each proof (it must pass now) and the whole gate.
 

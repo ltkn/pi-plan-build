@@ -1,4 +1,4 @@
-words: 274
+words: 275
 
 [pb:build order-cancel] Build this change. The plan is settled: the brief says what and why, and the locked acceptance tests define done.
 
@@ -10,11 +10,9 @@ A pending order can be cancelled by an admin; any other order refuses with 409.
 ## Decisions
 - 409 for a non-pending order: the client shows its message.
 
-Locked acceptance tests (read-only; they must pass):
-- src/order/cancel.test.ts
-- ../web/src/cancel.test.ts
-Run them: `npx vitest run src/order/cancel.test.ts`
-Run them in ../web: `npx vitest run src/cancel.test.ts`
+Locked acceptance tests (read-only; each must pass when pb runs it as `node <file>` from its repository's root):
+- `node acceptance/cancel-order.mjs`
+- `node acceptance/cancel-order.mjs` in ../web
 
 Contract fixtures (locked; both sides use the same file):
 - fixtures/order.json = ../web/fixtures/order.json

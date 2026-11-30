@@ -12,14 +12,15 @@
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { type Lock, type Probe, STATE_DIR, isLiveSession, processAlive, sha256, writeJson } from "./change.ts";
-import { type CommandInput, commandText, runCommand, shellCommand } from "./command.ts";
+import { type CommandInput, argvCommand, commandText, runCommand, shellCommand } from "./command.ts";
 import type { Config } from "./config.ts";
 import { isTestPath } from "./diff-checks.ts";
 import { type GateRepo, runTests } from "./gate.ts";
 import { gateWorkspace } from "./gate-workspace.ts";
 import { stackCommands } from "./stack.ts";
+import { lockedTestCommand } from "./test-spec.ts";
 import { testsFailed } from "./test-reports.ts";
-import { type Located, absolutePath, changedLines, diffText, modelPath, parseShownPath, shownPath, snapshot } from "./workspace.ts";
+import { type Located, absolutePath, changedLines, diffText, modelPath, parseShownPath, relOfShown, repoOfShown, shownPath, snapshot } from "./workspace.ts";
 
 /** A probe never runs where a reviewer-written command could touch the real tree or pb's state. */
 const CONFINED = { recover: false };
@@ -180,7 +181,7 @@ export function recoverPendingProbe(cwd: string, session?: string): string | und
  * The probe's verdict: the build must pass with it applied (else nothing is proven); then the scoped tests
  * (the change's locked tests) and, if they stay green, the repository's whole suite.
  */
-export async function runProbe(o: { cwd: string; config: Config; repos: GateRepo[]; probe: PreparedProbe; lock?: Lock; lockCommand?: CommandInput; signal?: AbortSignal; owner?: string }): Promise<{ outcome: ProbeOutcome; detail: string; editedMeanwhile: boolean }> {
+export async function runProbe(o: { cwd: string; config: Config; repos: GateRepo[]; probe: PreparedProbe; lock?: Lock; signal?: AbortSignal; owner?: string }): Promise<{ outcome: ProbeOutcome; detail: string; editedMeanwhile: boolean }> {
   const repo = o.probe.at.repo;
   const stack = stackCommands(repo.root, repo.name, o.config);
   const timeoutSec = o.config.gateTimeoutSec;
@@ -217,9 +218,12 @@ export async function runProbe(o: { cwd: string; config: Config; repos: GateRepo
         const b = await runCommand(shellCommand(stack.build), copy.repo.root, { timeoutSec, signal: o.signal });
         if (!b.ok) return { outcome: "inconclusive", detail: "the build failed with the probe applied, so it proves nothing" };
       }
-      const commands: CommandInput[] = [];
-      if (o.lockCommand) commands.push(o.lockCommand);
-      if (stack.test && stack.test !== (o.lockCommand ? commandText(o.lockCommand) : undefined)) commands.push(shellCommand(stack.test));
+      // Every locked test of the repository, each as the gate runs it, then the project's own suite.
+      const commands: CommandInput[] = (o.lock?.tests ?? []).filter((t) => repoOfShown(t.path) === repo.name).flatMap((t) => {
+        const c = lockedTestCommand(relOfShown(t.path));
+        return c ? [argvCommand(c.command, c.argv)] : [];
+      });
+      if (stack.test) commands.push(shellCommand(stack.test));
       if (!commands.length) return { outcome: "inconclusive", detail: "the repository has no test command" };
       for (const command of commands) {
         const text = commandText(command);
