@@ -14,7 +14,7 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 import { KEBAB_NAME } from "./names.ts";
 import { type TestSpec, decodeTestSpec, renderTestCommand } from "./test-spec.ts";
-import { COMMIT_ID, PROJECT, isRepoName, isShownPath } from "./workspace.ts";
+import { COMMIT_ID, PROJECT, isRepoName, isShownPath, relOfShown, repoOfShown } from "./workspace.ts";
 import type { CheckName, CheckOutcome, GateResult } from "./gate.ts";
 import type { TestFailure } from "./test-reports.ts";
 
@@ -254,12 +254,25 @@ export function decodeLock(raw: unknown, name: string): Lock | undefined {
   if (!repos.some((r) => r.name === PROJECT)) return undefined;
   // Every locked path must belong to a repository the lock names: a sibling prefix that isn't one (the project
   // under `../<its own name>`, a folder beside it) would otherwise escape the gate's hash check.
-  const repoOf = (shown: string) => (shown.startsWith("../") ? shown.split("/").slice(0, 2).join("/") : PROJECT);
   const named = new Set(repos.map((r) => r.name));
-  const inRepos = (shown: string) => named.has(repoOf(shown));
+  const inRepos = (shown: string) => named.has(repoOfShown(shown));
   if (!tests.every((t) => inRepos(t.path)) || !fixtureFiles.every((f) => inRepos(f.path))) return undefined;
   // A locked test with no command in its repository is never run by the gate: that would be a silent green.
-  if (!tests.every((t) => commands.some((c) => c.repo === repoOf(t.path)))) return undefined;
+  if (!tests.every((t) => commands.some((c) => c.repo === repoOfShown(t.path)))) return undefined;
+  // The command's file list is derived from lock.tests, never a second source of truth. A lock whose list
+  // differs — an old format or a hand edit — is refused, so no unhashed file can be labelled a locked test.
+  const expected = new Map<string, Set<string>>();
+  for (const t of tests) {
+    const repo = repoOfShown(t.path);
+    const rel = relOfShown(t.path);
+    const set = expected.get(repo) ?? new Set<string>();
+    set.add(rel);
+    expected.set(repo, set);
+  }
+  for (const [repo, files] of expected) {
+    const mine = commands.filter((c) => c.repo === repo);
+    if (mine.length !== 1 || mine[0].files.length !== files.size || mine[0].files.some((f) => !files.has(f))) return undefined;
+  }
   if (!fixtures.every((f) => inRepos(f.source) && f.copies.every(inRepos))) return undefined;
   // A lock-change request may only ever name a locked file (and, for a fixture, its closure); never a fresh path.
   const lockedSet = new Set([...tests.map((t) => t.path), ...fixtureFiles.map((f) => f.path)]);
@@ -490,6 +503,11 @@ export function writeActive(cwd: string, active: Active, authority: Authority): 
 }
 
 export const clearActive = (cwd: string) => fs.rmSync(path.join(stateDir(cwd), "active.json"), { force: true });
+
+/** An active file that exists but cannot be decoded: no change is unknown, this change is unreadable. */
+export function activeUnreadable(cwd: string): boolean {
+  return fs.existsSync(path.join(stateDir(cwd), "active.json")) && readActive(cwd) === undefined;
+}
 
 /** A process is alive when signal 0 reaches it (EPERM: it exists, owned by someone else). */
 export function processAlive(pid: number): boolean {

@@ -169,6 +169,17 @@ test("commit: a build live in another Pi process is not committed", async () => 
   assert.match(t.notes.at(-1) ?? "", /is still building/);
 });
 
+test("commit: an unreadable active change is never committed as the whole workspace", async () => {
+  const t = setup();
+  await planAndLock(t, async () => {});
+  t.write("notes.txt", "a stray file someone left, not part of the change\n");
+  fs.writeFileSync(path.join(t.repo, ".pi/pb/changes/order-cancel/lock.json"), "{not json");
+  await t.run("commit");
+  assert.equal(t.editorTexts.length, 0, "no editor: pb will not guess which files belong to the change");
+  assert.match(t.notes.at(-1) ?? "", /cannot read the active change/);
+  assert.equal(sh(t.repo, "git show --name-only --format= HEAD").includes("notes.txt"), false);
+});
+
 test("commit: once the change is done, another Pi can commit", async () => {
   process.env.MOCK_REVIEW = "[]";
   const t = setup();

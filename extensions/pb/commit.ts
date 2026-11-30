@@ -6,7 +6,7 @@
  */
 import { randomUUID } from "node:crypto";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
-import { appendLog, changeState, clearActive, readActive } from "./change.ts";
+import { activeUnreadable, appendLog, changeState, clearActive, readActive } from "./change.ts";
 import type { GateRepo } from "./gate.ts";
 import { activeChange, changeRepos, cmd, post } from "./session.ts";
 import { changedFiles, commitTree, git, head, projectRepo, shownPath, siblingRepos, snapshot, treeId } from "./workspace.ts";
@@ -58,6 +58,10 @@ export function registerCommit(pi: ExtensionAPI) {
       const active = readActive(ctx.cwd);
       if (active?.name && ["locked", "fixing"].includes(changeState(ctx.cwd, active.name) ?? ""))
         return ctx.ui.notify(`${active.name} is still building: commit when the gate is green and the review is done.`, "warning");
+      // A named change whose state cannot be read is not "no change": the wide fallback below is for plain Pi,
+      // never for a change pb is tracking. Falling open here would offer every uncommitted file as the change.
+      if (activeUnreadable(ctx.cwd) || (active?.name && !activeChange(ctx.cwd)))
+        return ctx.ui.notify("pb cannot read the active change's state. Fix or undo it before committing; pb will not guess which files belong to the change.", "warning");
       const change = activeChange(ctx.cwd);
       const groups: (GateRepo & { files: string[] })[] = (
         change

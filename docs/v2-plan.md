@@ -247,11 +247,13 @@ The result is `gate.json`: each check with its command, outcome and output (capp
 
 After the review, pb checks every probe before anyone acts on its finding:
 
-1. **pb applies the probe.** The probe's old text must occur exactly once in the file, on a line inside the change's
-   own diff, in a file that isn't a test.
-2. **pb builds and runs the tests.** It runs the scoped tests first: the locked tests and the test files in the change.
-   If they stay green, it runs the repo's full suite.
-3. **pb restores the file** from its snapshot. It does this whatever happened, including a failure or an Esc.
+1. **pb applies the probe in the gate's private copy.** The probe's old text must occur exactly once in the file,
+   on a line inside the change's own diff, in a file that isn't a test or a locked contract file. Nothing in the
+   working tree is touched.
+2. **pb builds and runs the tests in that copy.** It runs the scoped tests first: the locked tests and the test
+   files in the change. If they stay green, it runs the repo's full suite. Any side effect of a project command —
+   generated code, a rewritten script, a lockfile — stays in the copy.
+3. **pb throws the copy away** whatever happened, including a failure or an Esc.
 4. **The outcome:**
 
    | What happened | Result |
@@ -263,8 +265,8 @@ After the review, pb checks every probe before anyone acts on its finding:
 - At most `maxProbes` (5) are run per review, in the order the reviewer ranked them. The rest are listed as unprobed.
 - Probes run one at a time, after the review has finished and before the auto-fix, so nothing else is reading or
   writing the tree.
-- If a probed file changed while its probe ran (because you edited it), pb doesn't restore over your edit. It stops and
-  names the file.
+- If a probed file changed between preparation and application (because you edited it), pb doesn't apply over your
+  edit. It stops and names the file.
 - **The cost:** one scoped test run per probe, plus one full-suite run for each probe that survives the scoped run.
   Typically there are 0–3 probes per change. It needs no tools and works the same in every stack.
 
@@ -467,8 +469,8 @@ Each step is a commit of its own, with `npm run check` green.
 - **Probes find only what the reviewer suspects.** There's no systematic sweep of the changed lines. Mutation testing
   could be added later as an opt-in (`/pb:check --mutation`) for a project that sets up PIT or Stryker. It isn't part
   of 2.0.
-- **A probe changes a file in the working tree** for the length of one test run. The snapshot restore, the rule against
-  overwriting a file edited meanwhile, and the abuse tests on both carry that risk.
+- **A probe runs reviewer-written text inside the project's tests**, in the gate's private copy. Its new text is
+  capped at 500 characters and carries the builder's trust; the copy bounds where a project command can write.
 - **Some behaviour isn't test-shaped:** visual layout, deploy scripts, races. The brief's "Not covered by tests" says
   so, and the review concentrates there.
 - **Entry-point tests run more slowly than unit tests.** That costs CPU time, not model time. In a project whose tests
@@ -493,7 +495,8 @@ Each step is a commit of its own, with `npm run check` green.
 - **`pb_explore` and `pb_try` are back, improved.** Removing them lost real value (135 and 71 calls across the
   sessions measured). The explorer has read, grep, find and ls and no shell, so it needs no command allowlist.
   The trier keeps a shell behind a minimal guard (`try-guard.ts`: no credentials, no remote writes, limits), and
-  whatever an experiment changes in the workspace is put back. The planner's investigation steps are v1's again.
+  runs in a scratch copy with no installed dependencies: whatever an experiment changes stays out of the workspace.
+  The planner's investigation steps are v1's again.
 - **v1 was removed first**, in the same commit as the v2 core, rather than at the end: the two shared file names
   with incompatible contents.
 - **A shell write while planning isn't prevented.** Planning refuses `edit`/`write` and remote writes; files that
@@ -503,8 +506,10 @@ Each step is a commit of its own, with `npm run check` green.
 - **`/pb:undo` restores all or nothing**, after showing every file it will put back; there is no per-file choice.
 - **An interrupted lock** (Pi killed between writing the tests and saving the lock) is cleaned up at the next
   session start: files pb wrote and nobody changed are removed.
-- **A probe's new text is capped at 500 characters:** it runs inside the project's tests, with the builder's trust.
-- **`pb_explore` and `pb_try` are bounded by work, not time.** A run gets `maxResearchSteps` tool calls (40) and then
-  answers with what it had; it is stopped earlier only when it shows no sign of life for 10 minutes. A streamed token
-  and a command still running both count as life, so a slow local model is never cut off. Overall time limits
-  (`exploreTimeoutSec`, `tryTimeoutSec`) are opt-in.
+- **A probe runs in the gate's private copy**, not the working tree: a project command's side effects stop at the copy.
+- **`pb_explore` and `pb_try` are bounded by work, with a wall clock.** A run gets `maxResearchSteps` tool calls (40)
+  and then answers with what it had; it is stopped earlier only when it shows no sign of life for 10 minutes. A
+  streamed token and a command still running both count as life, so a slow local model is never cut off. The wall
+  clock covers the scratch copy as well as the run: `tryTimeoutSec` defaults to 3600s and `exploreTimeoutSec` stays
+  opt-in (0 = none). `pb_try` copies source, not installed dependencies; a trier that needs a package reads the
+  project's own install by absolute path.

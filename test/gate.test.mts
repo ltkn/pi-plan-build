@@ -6,7 +6,7 @@ import * as path from "node:path";
 import { test } from "node:test";
 import { DEFAULT_CONFIG, type Config } from "../extensions/pb/config.ts";
 import { gateReport, runGate } from "../extensions/pb/gate.ts";
-import { projectRepo, snapshot } from "../extensions/pb/workspace.ts";
+import { projectRepo, siblingRepos, snapshot, treeId } from "../extensions/pb/workspace.ts";
 import { type Lock, sha256 } from "../extensions/pb/change.ts";
 import { sh } from "./harness.mts";
 
@@ -57,6 +57,28 @@ test("gate: formatting touches only the change's files, never a locked one", asy
   const lock = { tests: [{ path: "tests/locked.test.mjs", sha256: "0".repeat(64) }], fixtureFiles: [], fixtures: [], commands: [], others: [] } as unknown as Lock;
   await runGate({ cwd: r.root, config: config({ format: `node -e "require('fs').appendFileSync(process.argv[1], process.argv.slice(2).join(' ') + '\\n')" ${log}` }), repos: [{ repo: r.repo, base: r.base }], lock, format: true });
   assert.equal(fs.readFileSync(log, "utf8").trim(), "src/a.mjs");
+});
+
+test("gate: formatting is judged on the bytes it leaves, not the ones it replaced", async () => {
+  const r = repoWith({
+    "src/a.mjs": "a\n",
+    "format.mjs": `import fs from "node:fs";\nfs.writeFileSync(process.argv[2], "c\\n");\n`,
+    "tests/check.mjs": `import fs from "node:fs";\nif (fs.readFileSync("src/a.mjs", "utf8") !== "c\\n") process.exit(1);\n`,
+  });
+  r.write("src/a.mjs", "b\n");
+  const check = path.join(r.root, "tests/check.mjs");
+  const lock = {
+    tests: [{ path: "tests/check.mjs", sha256: sha256(fs.readFileSync(check)) }],
+    fixtureFiles: [], fixtures: [], others: siblingRepos(r.root).flatMap((s) => {
+      const tree = treeId(s);
+      return tree ? [{ name: s.name, tree }] : [];
+    }),
+    commands: [{ repo: ".", runner: "node", files: ["tests/check.mjs"], argv: ["node", "tests/check.mjs"], command: "node tests/check.mjs" }],
+  } as unknown as Lock;
+  const result = await runGate({ cwd: r.root, config: config({ format: "node format.mjs", test: null }), repos: [{ repo: r.repo, base: r.base }], lock, format: true });
+  assert.equal(result.checks.some((c) => c.status === "failed"), false, gateReport(result));
+  assert.equal(result.checks.find((c) => c.check === "locked tests")?.status, "passed", "the locked test saw the formatted bytes");
+  assert.equal(fs.readFileSync(path.join(r.root, "src/a.mjs"), "utf8"), "c\n");
 });
 
 test("gate: hygiene blocks a conflict marker, notes debug output and a dependency the brief names as expected", async () => {

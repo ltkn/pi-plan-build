@@ -27,7 +27,9 @@ function copyable(root: string, source: string): boolean {
     const entry = fs.lstatSync(source);
     // No git metadata is copied: a `.git` pointer or a verbatim config with `core.worktree`/`core.hooksPath`
     // would let the trier's git read and write the real workspace. Each copy gets a fresh repository instead.
-    if (path.basename(source) === ".git") return false;
+    // Installed dependencies are not copied either: an experiment is cheap only while the copy is bounded,
+    // and a trier that needs a package can reach the project's own install by absolute path.
+    if (path.basename(source) === ".git" || path.basename(source) === "node_modules") return false;
     if (entry.isSymbolicLink()) {
       const target = fs.realpathSync(source);
       if (!inside(root, target)) return false;
@@ -59,21 +61,21 @@ function scratchRepo(copy: string): void {
  * out of the workspace, but it is not a sandbox: absolute paths still reach the real files, so the promise is a
  * scratch copy, never isolation.
  */
-export async function privateWorkspace(cwd: string): Promise<{ root: string; project: string }> {
+export async function privateWorkspace(cwd: string, signal?: AbortSignal): Promise<{ root: string; project: string }> {
   const root = await fs.promises.mkdtemp(path.join(os.tmpdir(), "pb-try-"));
   const repos = [projectRepo(cwd), ...siblingRepos(cwd)];
   try {
-    await Promise.all(
-      repos.map(async (repo) => {
-        const real = fs.realpathSync(repo.root);
-        // Links are dereferenced so a write through one can't reach the real workspace; a link that leaves the
-        // repository (credentials, a whole directory, a device) and anything not a file or directory is skipped.
-        // Distinct destinations: a sibling may legitimately be named `app`, like the project's own folder.
-        const copy = path.join(root, repo.name === "." ? "project" : `sibling-${repo.name.slice(3)}`);
-        await fs.promises.cp(repo.root, copy, { recursive: true, dereference: true, filter: (source) => copyable(real, source) });
-        scratchRepo(copy);
-      }),
-    );
+    for (const repo of repos) {
+      if (signal?.aborted) throw new Error("The experiment was stopped before its scratch copy was ready.");
+      const real = fs.realpathSync(repo.root);
+      // Links are dereferenced so a write through one can't reach the real workspace; a link that leaves the
+      // repository (credentials, a whole directory, a device) and anything not a file or directory is skipped.
+      // Distinct destinations: a sibling may legitimately be named `app`, like the project's own folder.
+      const copy = path.join(root, repo.name === "." ? "project" : `sibling-${repo.name.slice(3)}`);
+      await fs.promises.cp(repo.root, copy, { recursive: true, dereference: true, filter: (source) => copyable(real, source) });
+      if (signal?.aborted) throw new Error("The experiment was stopped before its scratch copy was ready.");
+      scratchRepo(copy);
+    }
   } catch (e) {
     await fs.promises.rm(root, { recursive: true, force: true });
     throw e;
@@ -158,14 +160,33 @@ export function registerResearch(pi: ExtensionAPI) {
     name: "pb_try",
     label: "Try",
     description:
-      "When a decision needs something only running code shows (library behaviour or limits, performance, a read-only query), call pb_try with the question to settle: back come Commands, Result and Conclusion. Its shell runs in a scratch copy of the workspace, not a sandbox: commands still run as you, with your environment and filesystem access, so keep secrets out of the experiment. pb refuses its writes to systems outside this machine and stops a command at its limit. Bound the goal: a run gets maxResearchSteps tool calls (40 by default). Several calls can run in parallel.",
+      "When a decision needs something only running code shows (library behaviour or limits, performance, a read-only query), call pb_try with the question to settle: back come Commands, Result and Conclusion. Its shell runs in a scratch copy of the workspace, not a sandbox: commands still run as you, with your environment and filesystem access, so keep secrets out of the experiment. pb refuses its writes to systems outside this machine and stops a command and the run at their limits. Bound the goal: a run gets maxResearchSteps tool calls (40 by default) and one wall clock (tryTimeoutSec, 1 hour by default). Installed dependencies are not copied into the scratch. Several calls can run in parallel.",
     parameters: Type.Object({ goal: Type.String({ description: "the question to settle by running code, specific enough to settle in one go" }) }),
     executionMode: "parallel",
     async execute(_id, params, signal, onUpdate, ctx) {
       const { config } = readConfig(ctx.cwd);
       const settings: TryGuardSettings = { commandSec: config.commandTimeoutSec, runSec: config.tryTimeoutSec };
-      const limits = `Limits: a command stops after ${settings.commandSec ? `${settings.commandSec}s` : "no limit"}${settings.runSec ? `; the run ends after ${settings.runSec}s` : ""}.`;
-      const copy = await privateWorkspace(ctx.cwd);
+      const limits = `Limits: a command stops after ${settings.commandSec ? `${settings.commandSec}s` : "no limit"}${settings.runSec ? `; the run ends after ${settings.runSec}s` : ""}. Installed dependencies are not copied into the scratch; read them from the real project by absolute path if an experiment needs them.`;
+      // One wall clock for the copy and the run: a deadline that starts only when the model starts lets a
+      // large copy stall unnoticed. The copy is abortable between repositories; the run keeps its own timer.
+      const deadline = settings.runSec > 0 ? Date.now() + settings.runSec * 1000 : undefined;
+      const copying = new AbortController();
+      const onAbort = () => copying.abort();
+      if (signal) {
+        if (signal.aborted) copying.abort();
+        else signal.addEventListener("abort", onAbort, { once: true });
+      }
+      const copyTimer = deadline ? setTimeout(() => copying.abort(), Math.max(1, deadline - Date.now())) : undefined;
+      let copy: Awaited<ReturnType<typeof privateWorkspace>>;
+      try {
+        copy = await privateWorkspace(ctx.cwd, copying.signal);
+      } catch (e) {
+        if (copying.signal.aborted && !signal?.aborted) throw new Error(`The experiment's wall clock ran out (tryTimeoutSec ${settings.runSec}s) before its scratch copy was ready.`);
+        throw e;
+      } finally {
+        if (copyTimer) clearTimeout(copyTimer);
+        signal?.removeEventListener("abort", onAbort);
+      }
       let r: RunResult;
       try {
         r = await runFresh({
@@ -179,7 +200,7 @@ export function registerResearch(pi: ExtensionAPI) {
           env: { [TRY_GUARD_ENV]: JSON.stringify(settings) },
           model: modelOf(ctx, config.explorer.model),
           thinking: config.explorer.thinking ?? pi.getThinkingLevel(),
-          timeoutMs: settings.runSec * 1000,
+          timeoutMs: deadline ? Math.max(1, deadline - Date.now()) : 0,
           idleMs: HUNG_MS,
           maxToolCalls: config.maxResearchSteps,
           signal,

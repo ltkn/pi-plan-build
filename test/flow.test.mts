@@ -105,22 +105,23 @@ test("flow: a lock the human sends back rolls its files back even after formatti
   assert.equal(fs.existsSync(path.join(t.repo, "tests/order.test.mjs")), false, "the rejected lock left no file behind");
 });
 
-test("flow: a command that does not run every locked test is refused at lock", async () => {
+test("flow: the command's test files are derived from the locked tests, never supplied by the planner", async () => {
   const t = setup();
-  let error = "";
-  t.agent.script = async (text, tool) => {
-    if (text.startsWith("[pb:plan]"))
-      error =
-        (await tool("pb_lock", LOCK({
-          tests: [
-            { path: "tests/order.test.mjs", content: ORDER_TEST },
-            { path: "tests/other.test.mjs", content: "process.exit(1);\n" },
-          ],
-          commands: [{ repo: ".", runner: "node", files: ["tests/order.test.mjs"] }],
-        }))).error ?? "";
-  };
-  await t.run("plan", "cancel orders");
-  assert.match(error, /does not run the locked test tests\/other\.test\.mjs/);
+  await planAndLock(
+    t,
+    async () => {},
+    LOCK({
+      // A planner that tries to narrow the command to one test cannot leave the other unrun.
+      commands: [{ repo: ".", runner: "node", files: ["tests/order.test.mjs"] }],
+      tests: [
+        { path: "tests/order.test.mjs", content: ORDER_TEST },
+        { path: "tests/other.test.mjs", content: "process.exit(1);\n" },
+      ],
+    }),
+  );
+  assert.deepEqual(t.state("order-cancel", "lock.json").commands[0].files, ["tests/order.test.mjs", "tests/other.test.mjs"]);
+  await t.run("check");
+  assert.match(t.lastPost(), /locked tests/);
 });
 
 test("flow: the locked command selects the locked tests, and its package script is locked too", async () => {
@@ -210,10 +211,10 @@ test("flow: headless, a code-loading flag cannot hide in a test file name", asyn
   const t = setup({ ui: false });
   let error = "";
   t.agent.script = async (text, tool) => {
-    if (text.startsWith("[pb:plan]")) error = (await tool("pb_lock", LOCK({ commands: [{ repo: ".", runner: "node", files: ["--require=/tmp/evil.js"] }] }))).error ?? "";
+    if (text.startsWith("[pb:plan]")) error = (await tool("pb_lock", LOCK({ tests: [{ path: "--require=/tmp/evil.js", content: "process.exit(1);\n" }] }))).error ?? "";
   };
   await t.run("plan", "cancel orders");
-  assert.match(error, /repository-relative paths/);
+  assert.match(error, /name it as the project's test runner/);
   assert.equal(fs.existsSync(path.join(t.repo, "tests/order.test.mjs")), false);
 });
 
@@ -221,10 +222,10 @@ test("flow: headless, a test path outside the repository is refused", async () =
   const t = setup({ ui: false });
   let error = "";
   t.agent.script = async (text, tool) => {
-    if (text.startsWith("[pb:plan]")) error = (await tool("pb_lock", LOCK({ commands: [{ repo: ".", runner: "node", files: ["../evil.js"] }] }))).error ?? "";
+    if (text.startsWith("[pb:plan]")) error = (await tool("pb_lock", LOCK({ tests: [{ path: "../evil.js", content: "process.exit(1);\n" }] }))).error ?? "";
   };
   await t.run("plan", "cancel orders");
-  assert.match(error, /repository-relative paths/);
+  assert.match(error, /not a path in the project/);
   assert.equal(t.confirmTitles.length, 0);
   assert.equal(fs.existsSync(path.join(t.repo, "tests/order.test.mjs")), false);
 });
@@ -233,10 +234,10 @@ test("flow: headless, an absolute test path is refused", async () => {
   const t = setup({ ui: false });
   let error = "";
   t.agent.script = async (text, tool) => {
-    if (text.startsWith("[pb:plan]")) error = (await tool("pb_lock", LOCK({ commands: [{ repo: ".", runner: "node", files: ["/tmp/evil.js"] }] }))).error ?? "";
+    if (text.startsWith("[pb:plan]")) error = (await tool("pb_lock", LOCK({ tests: [{ path: "/tmp/evil.js", content: "process.exit(1);\n" }] }))).error ?? "";
   };
   await t.run("plan", "cancel orders");
-  assert.match(error, /repository-relative paths/);
+  assert.match(error, /not a path in the project/);
   assert.equal(t.confirmTitles.length, 0);
   assert.equal(fs.existsSync(path.join(t.repo, "tests/order.test.mjs")), false);
 });

@@ -39,6 +39,29 @@ test("try: a sibling named app does not collide with the project's scratch folde
   }
 });
 
+test("try: installed dependencies are left out of the scratch copy", async () => {
+  const t = setup();
+  fs.mkdirSync(path.join(t.repo, "node_modules/pkg"), { recursive: true });
+  fs.writeFileSync(path.join(t.repo, "node_modules/pkg/index.js"), "module.exports = 1;\n");
+  const copy = await privateWorkspace(t.repo);
+  try {
+    assert.equal(fs.existsSync(path.join(copy.project, "node_modules")), false, "the copy is bounded by source, not by installed packages");
+    assert.equal(fs.existsSync(path.join(t.repo, "node_modules/pkg/index.js")), true, "the real install is untouched");
+  } finally {
+    await fs.promises.rm(copy.root, { recursive: true, force: true });
+  }
+});
+
+test("try: a stopped experiment leaves no scratch copy behind", async () => {
+  const t = setup();
+  const controller = new AbortController();
+  controller.abort();
+  const before = new Set(fs.readdirSync(os.tmpdir()).filter((f) => f.startsWith("pb-try-")));
+  await assert.rejects(() => privateWorkspace(t.repo, controller.signal), /stopped before its scratch copy/);
+  const added = fs.readdirSync(os.tmpdir()).filter((f) => f.startsWith("pb-try-") && !before.has(f));
+  assert.deepEqual(added, [], "the partial copy was removed");
+});
+
 test("try: a symlink loop is skipped instead of hanging the scratch copy", async () => {
   const t = setup();
   fs.symlinkSync("..", path.join(t.repo, "self"));

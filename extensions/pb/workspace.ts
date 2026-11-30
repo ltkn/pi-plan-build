@@ -160,6 +160,12 @@ export function locate(cwd: string, target: string): Located | undefined {
 /** A path as pb shows and stores it: relative to the project, `../<repo>/<path>` in a sibling. */
 export const shownPath = (repoName: string, rel: string): string => (repoName === PROJECT ? rel : `${repoName}/${rel}`);
 
+/** The repository part of a shown path: "." or `../<name>`. The inverse of `shownPath`. */
+export const repoOfShown = (shown: string): string => (shown.startsWith("../") ? shown.split("/").slice(0, 2).join("/") : PROJECT);
+
+/** The repository-relative part of a shown path: the inverse of `shownPath` for the file's repository. */
+export const relOfShown = (shown: string): string => (shown.startsWith("../") ? shown.split("/").slice(2).join("/") : shown);
+
 /**
  * A shown path ("src/a.ts", "../web/src/a.ts") parsed strictly, for a path a model wrote: no whitespace,
  * control characters, backslashes or text Unicode normalization would change; no empty, `.`, `..` or

@@ -17,7 +17,7 @@ import { safeBlock, safeLine } from "./markdown.ts";
 import { renderLockedFileCommand } from "./test-spec.ts";
 import { stackCommands } from "./stack.ts";
 import { type TestFailure, type TestReport, expectsReport, failureLines, testsFailed, withReport } from "./test-reports.ts";
-import { type Repo, absolutePath, changedFiles, parseShownPath, projectRepo, shownPath, siblingRepos, snapshot, treeId } from "./workspace.ts";
+import { type Repo, absolutePath, changedFiles, parseShownPath, projectRepo, relOfShown, repoOfShown, shownPath, siblingRepos, snapshot, treeId } from "./workspace.ts";
 
 export type CheckName = "lock" | "contract fixtures" | "format" | "build" | "locked tests" | "tests" | "lint" | "analyzer";
 
@@ -65,8 +65,8 @@ const STATE_PATH = /^\.pi\//;
 /** The locked files of one repository, with the hash each must still have. */
 const lockedIn = (lock: Lock | undefined, repo: string) => [...(lock?.tests ?? []), ...(lock?.fixtureFiles ?? [])].filter((f) => repoOfShown(f.path) === repo);
 
-/** The repository part of a shown path: "." or `../<name>`. */
-export const repoOfShown = (shown: string): string => (shown.startsWith("../") ? shown.split("/").slice(0, 2).join("/") : ".");
+/** The one list of acceptance tests: the gate runs these, never a second list stored in the command. */
+const lockedTestsIn = (lock: Lock | undefined, repo: string) => (lock?.tests ?? []).filter((f) => repoOfShown(f.path) === repo);
 
 const readFile = (file: string) => {
   try {
@@ -116,12 +116,13 @@ export async function runGate(input: GateInput): Promise<GateResult> {
   /** Everything validated before the first command: no later command can change what these describe. */
   const prepared: { repo: Repo; base: string; validated: string; changed: string[]; stack: ReturnType<typeof stackCommands> }[] = [];
 
-  // Phase 1 — formatting is pb's own action, in the real tree. Validation and snapshots follow it; from here
-  // on no gate command touches the real tree.
+  // Phase 1 — formatting is pb's own action, in the real tree. The snapshot used for validation and for
+  // every gate command is taken after it, so what the gate proves is the tree /pb:commit will ship.
   for (const { repo, base } of input.repos) {
     const progress = (what: string) => input.onProgress?.(`${repo.name === "." ? "" : `${repo.name} · `}${what}`);
     const stack = stackCommands(repo.root, repo.name, config);
-    const first = snapshot(repo, "pb: gate");
+    // The first snapshot only selects the files to format; a formatter can change the tree afterwards.
+    const first = snapshot(repo, "pb: gate: before formatting");
     if (!first) throw new Error(`pb could not snapshot ${repo.name === "." ? "the project" : repo.name}: is it a git repository with a commit?`);
     const changed = changedFiles(repo, base, first).filter((f) => !STATE_PATH.test(f));
 
@@ -154,8 +155,10 @@ export async function runGate(input: GateInput): Promise<GateResult> {
       const bad = [...broken.map((f) => f.path), ...brokenInputs];
       checks.push({ repo: repo.name, check: "lock", status: bad.length ? "failed" : "passed", ...(bad.length ? { detail: `changed or missing: ${bad.join(", ")}. Locked files and command inputs can't change; pb_lock_change asks the human.` } : {}) });
     }
-    result.snapshots[repo.name] = first;
-    prepared.push({ repo, base, validated: first, changed, stack });
+    const validated = input.format ? snapshot(repo, "pb: gate") : first;
+    if (!validated) throw new Error(`pb could not snapshot ${repo.name === "." ? "the project" : repo.name} after formatting.`);
+    result.snapshots[repo.name] = validated;
+    prepared.push({ repo, base, validated, changed, stack });
   }
 
   for (const fixture of lock?.fixtures ?? []) {
@@ -220,16 +223,18 @@ export async function runGate(input: GateInput): Promise<GateResult> {
       if (!built) {
         for (const check of ["locked tests", "tests", "lint"] as const) checks.push({ repo: p.repo.name, check, status: "skipped", detail: "the build failed" });
       } else {
-        if (lockedIn(lock, p.repo.name).length && !lockedSpec) {
+        const testFiles = lockedTestsIn(lock, p.repo.name);
+        if (testFiles.length && !lockedSpec) {
           checks.push({ repo: p.repo.name, check: "locked tests", status: "failed", detail: `${p.repo.name} has locked tests but no command to run them.` });
           continue;
         }
-        // One command per locked file. Its exit status — not argv text, which is generated from the lock, and
-        // not a report, which the test process can write — is the proof that the agreed contract ran.
-        for (const file of lockedSpec?.files ?? []) {
-          const rendered = renderLockedFileCommand(lockedSpec!, file);
+        // One command per locked test. The files come from lock.tests — the same hashed list the build guard
+        // protects — so a name that is not a locked test can never be labelled a "locked tests" proof. Its exit
+        // status, not argv text or a report the test process writes, is the proof that the contract ran.
+        for (const file of testFiles) {
+          const rendered = renderLockedFileCommand(lockedSpec!, relOfShown(file.path));
           if (!rendered) {
-            checks.push({ repo: p.repo.name, check: "locked tests", status: "failed", detail: `pb cannot run ${safeLine(file)} on its own.` });
+            checks.push({ repo: p.repo.name, check: "locked tests", status: "failed", detail: `pb cannot run ${safeLine(file.path)} on its own.` });
             continue;
           }
           await run("locked tests", argvCommand(rendered.command, rendered.argv), true);

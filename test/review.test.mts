@@ -69,6 +69,20 @@ test("probe: a failing JUnit report that exits 0 disproves the gap", async () =>
   assert.equal(t.read("src/order.mjs"), original, "the probe was restored");
 });
 
+test("probe: a project command's side effects stay in the private copy, never the real tree", async () => {
+  const t = setup({ config: { commands: { ".": { format: null, build: null, test: "node side-effect.mjs", lint: null, analyzers: [] } } } });
+  t.write("tests/order.test.mjs", ORDER_TEST);
+  t.write("side-effect.mjs", `import fs from "node:fs";\nfs.writeFileSync("probe-side-effect.txt", "written by the reviewer's test script");\n`);
+  const repo = projectRepo(t.repo);
+  const base = snapshot(repo, "base")!;
+  const original = t.read("src/order.mjs");
+  const probe = { at: { repo, rel: "src/order.mjs" }, file: "src/order.mjs", original, probed: original.replace("return order;", 'return { ...order, status: "WRONG" };') };
+  const result = await runProbe({ cwd: t.repo, config: readConfig(t.repo).config, repos: [{ repo, base }], probe, lockCommand: argvCommand("node side-effect.mjs", ["node", "side-effect.mjs"]) });
+  assert.equal(result.outcome, "confirmed", result.detail);
+  assert.equal(fs.existsSync(path.join(t.repo, "probe-side-effect.txt")), false, "a probe's test script cannot write into the working tree");
+  assert.equal(t.read("src/order.mjs"), original, "the probe was restored");
+});
+
 test("probe: a probe that runs no tests is inconclusive", async () => {
   const t = setup();
   t.write("tests/order.test.mjs", ORDER_TEST);

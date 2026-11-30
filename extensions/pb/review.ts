@@ -11,7 +11,7 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 import { fileURLToPath } from "node:url";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
-import { type Finding, type ReviewState, STATE_DIR, appendLog, buildAuthority, changeDir, fixAuthority, now, readGate, writeGate, writeReview } from "./change.ts";
+import { type Finding, type ReviewState, STATE_DIR, appendLog, buildAuthority, changeDir, fixAuthority, now, readActive, readGate, writeGate, writeReview } from "./change.ts";
 import { argvCommand } from "./command.ts";
 import { readConfig } from "./config.ts";
 import { autoFixItems, startFixRound } from "./fix.ts";
@@ -85,22 +85,21 @@ export function registerReview(pi: ExtensionAPI) {
       if (!ctx.isIdle()) return ctx.ui.notify("Pi is busy: wait for the current turn to finish.", "warning");
       const { config } = readConfig(ctx.cwd);
       const change = activeChange(ctx.cwd);
-      // One authorization point for every state write this command makes: only the build session may
-      // write the gate or the review, and a fresh review can never erase a running fix round's proofs.
-      const authority = change ? buildAuthority(change.active, sessionOf(ctx)) : undefined;
+      // Every write mints its own authority from the state at that moment: the gate and the probes can run for
+      // minutes, and a capability minted before them must not outlive the owner it was minted from.
+      const authority = () => (change ? buildAuthority(readActive(ctx.cwd), sessionOf(ctx)) : undefined);
       const status = (t?: string) => ctx.ui.setStatus("pb", t === undefined ? undefined : `pb · ${t}`);
       let repos: GateRepo[];
       let gate: GateResult;
       if (change) {
         repos = changeRepos(ctx.cwd, change.lock);
-        const state = readGate(ctx.cwd, change.name);
-        const last = state.last;
+        const last = readGate(ctx.cwd, change.name).last;
         // The gate that just went green judged this very tree: reuse it rather than run the suite again.
         const unchanged = !!last && repos.every(({ repo }) => last.snapshots[repo.name] && treeId(repo) === commitTree(repo, last.snapshots[repo.name]));
         if (unchanged && last) gate = last;
         else {
           gate = await runGate({ cwd: ctx.cwd, config, repos, lock: change.lock, brief: change.brief, format: false, signal: ctx.signal, onProgress: (t) => status(`gate · ${t}`) });
-          writeGate(ctx.cwd, change.name, { ...state, last: gate }, authority!);
+          writeGate(ctx.cwd, change.name, { ...readGate(ctx.cwd, change.name), last: gate }, authority()!);
         }
       } else {
         repos = uncommittedRepos(ctx.cwd);
@@ -157,7 +156,8 @@ export function registerReview(pi: ExtensionAPI) {
           f.status = "unprobed";
           continue;
         }
-        const prepared = prepareProbe(ctx.cwd, repos, f.probe);
+        const lockedPaths = new Set([...(change?.lock.tests ?? []), ...(change?.lock.fixtureFiles ?? [])].map((t) => t.path));
+        const prepared = prepareProbe(ctx.cwd, repos, f.probe, lockedPaths);
         if ("invalid" in prepared) {
           f.status = "lead";
           f.probeOutcome = "invalid";
@@ -171,7 +171,7 @@ export function registerReview(pi: ExtensionAPI) {
         status(`probing finding ${f.id}`);
         const locked = change?.lock.commands.find((c) => c.repo === prepared.at.repo.name);
         const lockCommand = locked ? argvCommand(locked.command, locked.argv) : undefined;
-        const r = await runProbe({ cwd: ctx.cwd, config, repos, probe: prepared, lockCommand, signal: ctx.signal, owner: sessionOf(ctx) });
+        const r = await runProbe({ cwd: ctx.cwd, config, repos, probe: prepared, lock: change?.lock, lockCommand, signal: ctx.signal, owner: sessionOf(ctx) });
         f.probeOutcome = r.outcome;
         f.probeDetail = r.detail;
         f.status = r.outcome === "confirmed" ? "open" : r.outcome === "disproved" ? "disproved" : "lead";
@@ -204,7 +204,7 @@ export function registerReview(pi: ExtensionAPI) {
         return;
       }
       const state: ReviewState = { at: now(), verdict, gateOk: gate.ok, findings };
-      writeReview(ctx.cwd, change.name, state, authority!);
+      writeReview(ctx.cwd, change.name, state, authority()!);
       const items = autoFixItems(findings);
       const session = sessionOf(ctx);
       if (config.autoFix && gate.ok && items.length && session && change.active.build === session) {

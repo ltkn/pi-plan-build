@@ -32,7 +32,7 @@ export interface Config {
   maxAttempts: number;
   commandTimeoutSec: number;
   gateTimeoutSec: number;
-  /** an optional ceiling on one pb_explore or pb_try run (0 = none: they are bounded by maxResearchSteps) */
+  /** a wall clock on one pb_explore or pb_try run, covering the scratch copy as well as the run (0 = none) */
   exploreTimeoutSec: number;
   tryTimeoutSec: number;
   /** the tool calls one pb_explore or pb_try run may make */
@@ -55,7 +55,7 @@ export const DEFAULT_CONFIG: Config = {
   commandTimeoutSec: 1800,
   gateTimeoutSec: 1800,
   exploreTimeoutSec: 0,
-  tryTimeoutSec: 0,
+  tryTimeoutSec: 3600,
   maxResearchSteps: 40,
   reviewer: {},
   planner: {},

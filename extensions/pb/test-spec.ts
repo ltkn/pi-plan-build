@@ -64,7 +64,7 @@ const shown = (word: string): string => (/^[A-Za-z0-9_./:@%=,-]+$/.test(word) ? 
 export function decodeTestSpec(raw: unknown): TestSpec | undefined {
   if (!raw || typeof raw !== "object") return undefined;
   const value = raw as { runner?: unknown; files?: unknown };
-  if (!isTestRunner(value.runner) || !Array.isArray(value.files) || value.files.length < 1 || value.files.length > 12) return undefined;
+  if (!isTestRunner(value.runner) || !Array.isArray(value.files) || value.files.length < 1 || value.files.length > 64) return undefined;
   const files: string[] = [];
   for (const f of value.files) {
     if (!isTestFile(f)) return undefined;

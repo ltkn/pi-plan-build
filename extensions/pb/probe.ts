@@ -4,20 +4,25 @@
  * source file, builds and runs the tests, and restores the file whatever happens. A tests-still-green run
  * confirms the gap; a failing test disproves it; a broken build or a timeout proves nothing.
  *
- * The probe touches the working tree for the length of one run, so the original is kept in a recovery record
- * while it is applied: a Pi killed mid-probe gets its file back at the next session start. A file edited
- * meanwhile (by the human) is never overwritten: pb names it instead.
+ * A probe runs in the gate's private copy, never in the working tree: a reviewer-written shell command cannot
+ * persist its side effects or rewrite pb's state. The copy is disposable, so no recovery record is needed;
+ * a file edited meanwhile is still never overwritten. Callers that apply a probe to the real tree keep the
+ * recovery record so a killed Pi can put the original back at the next session start.
  */
 import * as fs from "node:fs";
 import * as path from "node:path";
-import { type Probe, STATE_DIR, isLiveSession, processAlive, sha256, writeJson } from "./change.ts";
+import { type Lock, type Probe, STATE_DIR, isLiveSession, processAlive, sha256, writeJson } from "./change.ts";
 import { type CommandInput, commandText, runCommand, shellCommand } from "./command.ts";
 import type { Config } from "./config.ts";
 import { isTestPath } from "./diff-checks.ts";
 import { type GateRepo, runTests } from "./gate.ts";
+import { gateWorkspace } from "./gate-workspace.ts";
 import { stackCommands } from "./stack.ts";
 import { testsFailed } from "./test-reports.ts";
 import { type Located, absolutePath, changedLines, diffText, modelPath, parseShownPath, shownPath, snapshot } from "./workspace.ts";
+
+/** A probe never runs where a reviewer-written command could touch the real tree or pb's state. */
+const CONFINED = { recover: false };
 
 export type ProbeOutcome = "confirmed" | "disproved" | "inconclusive";
 
@@ -46,13 +51,14 @@ const MAX_PROBE_OLD = 2000;
 const MAX_PROBE_NEW = 500;
 
 /** A probe checked against the rules: in a source file of the change, its old text once, on a line the change added. */
-export function prepareProbe(cwd: string, repos: GateRepo[], probe: Probe): PreparedProbe | { invalid: string } {
+export function prepareProbe(cwd: string, repos: GateRepo[], probe: Probe, locked = new Set<string>()): PreparedProbe | { invalid: string } {
   if (typeof probe?.old !== "string" || typeof probe.new !== "string" || !probe.old || probe.old === probe.new) return { invalid: "a probe needs an old text and a different new one" };
   if (probe.old.length > MAX_PROBE_OLD || probe.new.length > MAX_PROBE_NEW) return { invalid: `old is at most ${MAX_PROBE_OLD} characters and new at most ${MAX_PROBE_NEW}: a probe is a small mutation` };
   const at = modelPath(cwd, probe.file);
   if (!at) return { invalid: "not a path in the project or a repository beside it (links are not probe targets)" };
   const file = shownPath(at.repo.name, at.rel);
   if (isTestPath(at.rel)) return { invalid: `${file} is a test file: a probe breaks the code, never the tests` };
+  if (locked.has(file)) return { invalid: `${file} is a locked test or fixture: a probe never breaks the contract` };
   const change = repos.find((r) => r.repo.name === at.repo.name);
   if (!change) return { invalid: `${file} is not in a repository of the change` };
   let original: string;
@@ -74,7 +80,7 @@ export function prepareProbe(cwd: string, repos: GateRepo[], probe: Probe): Prep
 }
 
 /** Run `fn` with the probe applied; the file is restored afterwards unless someone edited it meanwhile. */
-export async function withProbe<T>(cwd: string, p: PreparedProbe, fn: () => Promise<T>, owner?: string): Promise<{ value: T | undefined; editedMeanwhile: boolean }> {
+export async function withProbe<T>(cwd: string, p: PreparedProbe, fn: () => Promise<T>, owner?: string, options: { recover?: boolean } = {}): Promise<{ value: T | undefined; editedMeanwhile: boolean }> {
   const target = absolutePath(p.at);
   let current: Buffer;
   try {
@@ -85,8 +91,8 @@ export async function withProbe<T>(cwd: string, p: PreparedProbe, fn: () => Prom
   const originalHash = sha256(current);
   if (originalHash !== sha256(p.original)) return { value: undefined, editedMeanwhile: true };
   const probedHash = sha256(p.probed);
-  const record = recoveryFile(cwd, target);
-  writeJson(record, { file: target, original: p.original, originalHash, probedHash, pid: process.pid, session: owner });
+  const record = options.recover === false ? undefined : recoveryFile(cwd, target);
+  if (record) writeJson(record, { file: target, original: p.original, originalHash, probedHash, pid: process.pid, session: owner });
   writeAtomic(target, p.probed);
   let restored = false;
   let value: T | undefined;
@@ -95,7 +101,7 @@ export async function withProbe<T>(cwd: string, p: PreparedProbe, fn: () => Prom
   } finally {
     restored = restoreProbe(target, p.original, probedHash, originalHash);
     // Keep the record when restoration failed: it holds the only copy of the original.
-    if (restored) fs.rmSync(record, { force: true });
+    if (restored && record) fs.rmSync(record, { force: true });
   }
   return { value, editedMeanwhile: !restored };
 }
@@ -174,28 +180,62 @@ export function recoverPendingProbe(cwd: string, session?: string): string | und
  * The probe's verdict: the build must pass with it applied (else nothing is proven); then the scoped tests
  * (the change's locked tests) and, if they stay green, the repository's whole suite.
  */
-export async function runProbe(o: { cwd: string; config: Config; repos: GateRepo[]; probe: PreparedProbe; lockCommand?: CommandInput; signal?: AbortSignal; owner?: string }): Promise<{ outcome: ProbeOutcome; detail: string; editedMeanwhile: boolean }> {
+export async function runProbe(o: { cwd: string; config: Config; repos: GateRepo[]; probe: PreparedProbe; lock?: Lock; lockCommand?: CommandInput; signal?: AbortSignal; owner?: string }): Promise<{ outcome: ProbeOutcome; detail: string; editedMeanwhile: boolean }> {
   const repo = o.probe.at.repo;
   const stack = stackCommands(repo.root, repo.name, o.config);
   const timeoutSec = o.config.gateTimeoutSec;
-  const { value, editedMeanwhile } = await withProbe(o.cwd, o.probe, async (): Promise<{ outcome: ProbeOutcome; detail: string }> => {
-    if (stack.build) {
-      const b = await runCommand(shellCommand(stack.build), repo.root, { timeoutSec, signal: o.signal });
-      if (!b.ok) return { outcome: "inconclusive", detail: "the build failed with the probe applied, so it proves nothing" };
+  const inconclusive = (detail: string) => ({ outcome: "inconclusive" as const, detail, editedMeanwhile: false });
+  const locked = [...(o.lock?.tests ?? []), ...(o.lock?.fixtureFiles ?? [])];
+  if (locked.some((f) => f.path === o.probe.file)) return inconclusive(`${o.probe.file} is a locked test or fixture: a probe never breaks the contract`);
+  const lockedBytes = new Map<string, string>();
+  const snapshots: Record<string, string> = {};
+  for (const { repo: r } of o.repos) {
+    const at = snapshot(r, "pb: probe");
+    if (!at) return inconclusive(`pb could not snapshot ${r.name}`);
+    snapshots[r.name] = at;
+  }
+  for (const f of locked) {
+    const at = parseShownPath(o.cwd, f.path);
+    let bytes: Buffer | undefined;
+    try {
+      bytes = at ? fs.readFileSync(absolutePath(at)) : undefined;
+    } catch {
+      // a locked file the gate will refuse: the probe proves nothing
     }
-    const commands: CommandInput[] = [];
-    if (o.lockCommand) commands.push(o.lockCommand);
-    if (stack.test && stack.test !== (o.lockCommand ? commandText(o.lockCommand) : undefined)) commands.push(shellCommand(stack.test));
-    if (!commands.length) return { outcome: "inconclusive", detail: "the repository has no test command" };
-    for (const command of commands) {
-      const text = commandText(command);
-      const r = await runTests(command, repo, timeoutSec, o.signal);
-      if (r.result.timedOut || r.result.aborted) return { outcome: "inconclusive", detail: `\`${text}\` ${r.result.timedOut ? "timed out" : "was stopped"}` };
-      if (r.noTests) return { outcome: "inconclusive", detail: `\`${text}\` ran no tests: that proves nothing` };
-      if (testsFailed(r.result, r.failures)) return { outcome: "disproved", detail: `\`${text}\` failed with the probe applied: the tests do check this${r.failures?.[0] ? ` (${r.failures[0].name})` : ""}` };
-    }
-    return { outcome: "confirmed", detail: `every test stayed green with the probe applied (${commands.map((c) => `\`${commandText(c)}\``).join(", ")})` };
-  }, o.owner);
-  if (!value) return { outcome: "inconclusive", detail: "the file changed before pb could apply the probe; pb left it alone", editedMeanwhile };
-  return { ...value, editedMeanwhile };
+    if (!bytes) return inconclusive(`pb cannot validate ${f.path} before the probe runs`);
+    lockedBytes.set(f.path, bytes.toString());
+  }
+  // A probe carries reviewer-written text with the trust of the builder's code. Run it where the gate runs:
+  // a project command can then rewrite anything in the copy, but never the working tree or pb's state.
+  const workspace = gateWorkspace(o.repos, snapshots, locked, lockedBytes);
+  try {
+    const copy = workspace.repos.find((r) => r.repo.name === repo.name);
+    if (!copy) return inconclusive(`${repo.name} is not part of the probe workspace`);
+    const at = { ...o.probe.at, repo: { ...repo, root: copy.repo.root } };
+    const { value, editedMeanwhile } = await withProbe(o.cwd, { ...o.probe, at }, async (): Promise<{ outcome: ProbeOutcome; detail: string }> => {
+      if (stack.build) {
+        const b = await runCommand(shellCommand(stack.build), copy.repo.root, { timeoutSec, signal: o.signal });
+        if (!b.ok) return { outcome: "inconclusive", detail: "the build failed with the probe applied, so it proves nothing" };
+      }
+      const commands: CommandInput[] = [];
+      if (o.lockCommand) commands.push(o.lockCommand);
+      if (stack.test && stack.test !== (o.lockCommand ? commandText(o.lockCommand) : undefined)) commands.push(shellCommand(stack.test));
+      if (!commands.length) return { outcome: "inconclusive", detail: "the repository has no test command" };
+      for (const command of commands) {
+        const text = commandText(command);
+        // pb-owned report directory and marker: a report planted by the builder in the real tree is not here.
+        const r = await runTests(command, copy.repo, timeoutSec, o.signal, { reportDir: workspace.reportDir, markerMs: Date.now() });
+        if (r.result.timedOut || r.result.aborted) return { outcome: "inconclusive", detail: `\`${text}\` ${r.result.timedOut ? "timed out" : "was stopped"}` };
+        if (r.noTests) return { outcome: "inconclusive", detail: `\`${text}\` ran no tests: that proves nothing` };
+        if (testsFailed(r.result, r.failures)) return { outcome: "disproved", detail: `\`${text}\` failed with the probe applied: the tests do check this${r.failures?.[0] ? ` (${r.failures[0].name})` : ""}` };
+      }
+      return { outcome: "confirmed", detail: `every test stayed green with the probe applied (${commands.map((c) => `\`${commandText(c)}\``).join(", ")})` };
+    }, o.owner, CONFINED);
+    if (!value) return { outcome: "inconclusive", detail: "the file changed before pb could apply the probe; pb left it alone", editedMeanwhile };
+    const tampered = workspace.verifyLocked();
+    if (tampered.length) return { outcome: "inconclusive", detail: `a probe command changed a locked file: ${tampered.join(", ")}`, editedMeanwhile };
+    return { ...value, editedMeanwhile };
+  } finally {
+    workspace.cleanup();
+  }
 }

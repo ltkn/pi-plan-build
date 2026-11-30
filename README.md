@@ -16,8 +16,9 @@ between the agent and "done":
    the gate itself (format, build, the locked tests, the suite, lint, analyzers, test weakening, hygiene) and
    sends every failure back at once.
 4. **Attack it.** A fresh, read-only reviewer that never saw the build looks for what the tests don't show.
-   A test gap it claims comes with a probe: pb breaks that line and runs the tests, so a claim is dropped
-   when a test catches it. P0/P1 bugs and confirmed gaps are fixed once, each with a proof pb saw fail.
+   A test gap it claims comes with a probe: pb breaks that line in a private copy and runs the tests there,
+   so a claim is dropped when a test catches it and no experiment reaches the working tree. P0/P1 bugs and
+   confirmed gaps are fixed once, each with a proof pb saw fail.
 5. **Commit.** You see the files and the message; pb commits only after you confirm.
 
 You plan and you commit. Nothing in between waits for you, except a test command that chains shells or
@@ -87,7 +88,7 @@ tests pass.
 | `maxAttempts` | 3 | red gates in a row before the build pauses |
 | `commandTimeoutSec` · `gateTimeoutSec` | 1800 · 1800 | one shell command, one gate command (0 = no limit) |
 | `maxResearchSteps` | 40 | the tool calls one `pb_explore` or `pb_try` run may make; at the limit it answers with what it has |
-| `exploreTimeoutSec` · `tryTimeoutSec` | 0 · 0 | an optional ceiling on one `pb_explore` / `pb_try` run (0 = none) |
+| `exploreTimeoutSec` · `tryTimeoutSec` | 0 · 3600 | a wall clock on one `pb_explore` / `pb_try` run, covering the scratch copy (0 = none) |
 | `reviewer` · `planner` · `explorer` | `{}` | `{ "model": "provider/id", "thinking": "high" }` per role (`explorer`: `pb_explore` and `pb_try`) |
 | `extra` | `{}` | your own instructions per role: `plan`, `build`, `review` |
 

@@ -8,14 +8,14 @@ import type { AgentToolResult, ExtensionAPI, ExtensionContext } from "@earendil-
 import { type Lock, MAX_REQUEST_CHARS, appendLog, buildAuthority, humanAuthority, liveElsewhere, markLiveSession, now, readActive, readGate, readLock, readReview, sha256, writeActive, writeGate, writeLock } from "./change.ts";
 import { readConfig } from "./config.ts";
 import { finishFixRound } from "./fix.ts";
-import { gateReport, repoOfShown, runGate } from "./gate.ts";
+import { gateReport, runGate } from "./gate.ts";
 import { capText, safeLine } from "./markdown.ts";
 import { builderPrompt, compactionSummary } from "./prompts.ts";
 import { Type } from "./schema.ts";
 import { activeChange, changeRepos, cmd, dispatchAfterRun, hasRole, post, requireRole, sessionOf } from "./session.ts";
 import { commandCap, EXECUTION_TOOLS } from "./shell-rules.ts";
 import { stackCommands } from "./stack.ts";
-import { absolutePath, changedFiles, locate, modelPath, repoByName, shownPath, snapshot } from "./workspace.ts";
+import { absolutePath, changedFiles, locate, modelPath, repoByName, repoOfShown, shownPath, snapshot } from "./workspace.ts";
 
 /** Above this many lines, an existing file is edited, never rewritten whole: a rewrite costs minutes of decode and can drop what it didn't mean to touch. */
 const REWRITE_LINE_LIMIT = 200;
@@ -169,29 +169,34 @@ export function registerBuild(pi: ExtensionAPI) {
     }),
     async execute(_id, params, signal, _onUpdate, ctx) {
       const change = ownBuild(ctx);
-      const authority = buildAuthority(change.active, sessionOf(ctx));
       const { config } = readConfig(ctx.cwd);
       let lock = change.lock;
       const pending = lock.requests.filter((r) => r.status === "pending");
       if (pending.length && ctx.hasUI) {
         lock = await decideLockChanges(ctx, lock);
-        writeLock(ctx.cwd, lock, authority);
+        writeLock(ctx.cwd, lock, buildAuthority(ownBuild(ctx).active, sessionOf(ctx)));
       }
       const review = readReview(ctx.cwd, change.name);
       const result = await runGate({ cwd: ctx.cwd, config, repos: changeRepos(ctx.cwd, lock), lock, brief: change.brief, format: true, signal, onProgress: (t) => ctx.ui.setStatus("pb", `pb · gate · ${t}`) });
       ctx.ui.setStatus("pb", undefined);
-      const gate = readGate(ctx.cwd, change.name);
-      gate.attempts = result.ok ? 0 : gate.attempts + 1;
-      gate.last = result;
-      if (result.ok) gate.greens = [...gate.greens, { at: result.at, snapshots: result.snapshots }].slice(-GREENS_KEPT);
+      // Re-read and re-mint after the await: ownership or a concurrent write can have changed while the gate
+      // ran. Merge this run's result into the state as it is now, never into the snapshot taken before it.
+      const fresh = readGate(ctx.cwd, change.name);
+      const attempts = result.ok ? 0 : fresh.attempts + 1;
       const assumed = params.assumed ? safeLine(params.assumed) : "";
-      writeGate(ctx.cwd, change.name, { ...gate, ...(assumed ? { assumed: [...(gate.assumed ?? []), assumed] } : {}) }, authority);
-      appendLog(ctx.cwd, { type: "gate", change: change.name, ok: result.ok, attempt: gate.attempts, failed: result.checks.filter((c) => c.status === "failed").length + result.weakening.length + result.blocking.length });
-      const report = gateReport(result, { attempt: gate.attempts, maxAttempts: config.maxAttempts });
+      writeGate(ctx.cwd, change.name, {
+        ...fresh,
+        attempts,
+        last: result,
+        ...(result.ok ? { greens: [...fresh.greens, { at: result.at, snapshots: result.snapshots }].slice(-GREENS_KEPT) } : {}),
+        ...(assumed ? { assumed: [...(fresh.assumed ?? []), assumed] } : {}),
+      }, buildAuthority(ownBuild(ctx).active, sessionOf(ctx)));
+      appendLog(ctx.cwd, { type: "gate", change: change.name, ok: result.ok, attempt: attempts, failed: result.checks.filter((c) => c.status === "failed").length + result.weakening.length + result.blocking.length });
+      const report = gateReport(result, { attempt: attempts, maxAttempts: config.maxAttempts });
       if (!result.ok) {
-        if (gate.attempts >= config.maxAttempts) {
-          post(pi, `**pb · ${change.name}: the gate is still red after ${gate.attempts} attempts.** The build pauses for you.\n\n${report}\n\nNext: look at it, then \`/${cmd("build")}\` to go on, or \`/${cmd("undo")}\`.`);
-          return text(`The gate is still red after ${gate.attempts} attempts: the build pauses for the human. Stop here.`, true);
+        if (attempts >= config.maxAttempts) {
+          post(pi, `**pb · ${change.name}: the gate is still red after ${attempts} attempts.** The build pauses for you.\n\n${report}\n\nNext: look at it, then \`/${cmd("build")}\` to go on, or \`/${cmd("undo")}\`.`);
+          return text(`The gate is still red after ${attempts} attempts: the build pauses for the human. Stop here.`, true);
         }
         return text(`${report}\n\nFix everything above, then call pb_done again.`);
       }

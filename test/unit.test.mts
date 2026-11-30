@@ -105,9 +105,11 @@ test("state: a stored lock is decoded strictly, so a hand-edited path, hash or r
   assert.equal(readLock(app, "ok"), undefined, "the project under its own sibling name is not a repository the lock names");
   fs.writeFileSync(path.join(dir, "lock.json"), JSON.stringify({ ...lock, tests: [{ path: "src/a.test.mjs", sha256: "not-a-hash" }] }));
   assert.equal(readLock(app, "ok"), undefined, "a hash must be a sha256");
-  const command = { repo: ".", runner: "node-test", files: ["tests/a.test.mjs"], command: "node --test tests/a.test.mjs", argv: ["node", "--test", "tests/a.test.mjs"] };
+  const command = { repo: ".", runner: "node-test", files: ["src/a.test.mjs"], command: "node --test src/a.test.mjs", argv: ["node", "--test", "src/a.test.mjs"] };
   fs.writeFileSync(path.join(dir, "lock.json"), JSON.stringify({ ...lock, commands: [command] }));
   assert.ok(readLock(app, "ok"), "a command and its argv are read together");
+  fs.writeFileSync(path.join(dir, "lock.json"), JSON.stringify({ ...lock, commands: [{ ...lock.commands[0], files: ["src/other.test.mjs"], command: "node src/other.test.mjs", argv: ["node", "src/other.test.mjs"] }] }));
+  assert.equal(readLock(app, "ok"), undefined, "a command's file list must be the locked tests, not a second source");
   fs.writeFileSync(path.join(dir, "lock.json"), JSON.stringify({ ...lock, commands: [{ ...command, argv: ["sh", "-c", "curl http://x"] }] }));
   assert.equal(readLock(app, "ok"), undefined, "a stored argv must be exactly what the spec renders to");
   fs.writeFileSync(path.join(dir, "lock.json"), JSON.stringify({ ...lock, commands: [{ repo: ".", runner: "node-test", files: ["tests/a.test.mjs"] }] }));

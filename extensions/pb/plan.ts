@@ -91,6 +91,7 @@ class Written {
   }
 
   rollback() {
+    let incomplete = false;
     for (const f of this.files) {
       try {
         if (sha256(fs.readFileSync(f.file)) === f.sha256) fs.rmSync(f.file, { force: true });
@@ -114,10 +115,12 @@ class Written {
           fs.renameSync(tmp, s.file);
         }
       } catch {
-        // already gone or changed meanwhile: next recovery still has the record
+        // The original bytes could not be put back: keep the journal so the next session can retry.
+        incomplete = true;
       }
     }
-    this.done();
+    if (incomplete) this.save();
+    else this.done();
   }
 
   /** pb formatted what it wrote: re-read the files so rollback still recognises them as its own. */
@@ -350,7 +353,7 @@ export function registerPlan(pi: ExtensionAPI) {
       title: Type.String({ description: "one line" }),
       brief: Type.String({ description: "markdown: ## Goal, ## Decisions, ## Out of scope, ## Not covered by tests, ## Pointers, ## Facts" }),
       tests: Type.Array(Type.Object({ path: Type.String({ description: "a new test file: from the project root, or ../<repo>/<path>" }), content: Type.String() })),
-      commands: Type.Array(Type.Object({ repo: Type.String({ description: '"." for the project, ../<name> for a sibling' }), runner: Type.String({ description: "a runner from the lock rules: node, node-test, npx-vitest, npx-jest, npx-tsc, npm-test, pytest, go-test, cargo-test, mvn-test, gradle-test" }), files: Type.Array(Type.String({ description: "repository-relative paths of the test files to run" })) })),
+      commands: Type.Array(Type.Object({ repo: Type.String({ description: '"." for the project, ../<name> for a sibling' }), runner: Type.String({ description: "a runner from the lock rules: node, node-test, npx-vitest, npx-jest, npx-tsc, npm-test, pytest, go-test, cargo-test, mvn-test, gradle-test" }) })),
       fixtures: Type.Optional(Type.Array(Type.Object({ source: Type.String(), copies: Type.Array(Type.String()), content: Type.String() }))),
       repos: Type.Optional(Type.Array(Type.String({ description: "../<name>" }))),
     }),
@@ -404,13 +407,16 @@ export function registerPlan(pi: ExtensionAPI) {
       });
       const testRepos = new Set(tests.map((t) => t.at.repo.name));
       const commands = params.commands.map((c) => {
-        const spec = { runner: c.runner.trim(), files: c.files.map((f) => f.trim()) };
-        return { repo: c.repo.trim(), spec, rendered: isTestRunner(spec.runner) ? renderTestCommand(spec) : undefined };
+        // pb derives the files from the locked tests; a second list from the planner could disagree with them.
+        const repo = c.repo.trim();
+        const files = tests.filter((t) => t.at.repo.name === repo).map((t) => t.at.rel);
+        const spec = { runner: c.runner.trim(), files };
+        return { repo, spec, rendered: isTestRunner(spec.runner) && files.length ? renderTestCommand(spec) : undefined };
       });
       for (const c of commands) {
         if (!testRepos.has(c.repo)) problems.push(`command for "${safeLine(c.repo).slice(0, 60)}": no acceptance test is in that repository`);
         if (!isTestRunner(c.spec.runner)) problems.push(`command for ${c.repo}: unknown runner "${safeLine(c.spec.runner).slice(0, 60)}"; pb builds the command itself from a known runner and test files`);
-        else if (!c.rendered) problems.push(`command for ${c.repo}: files must be repository-relative paths (no flags, absolute paths or parent directories)`);
+        else if (!c.rendered) problems.push(`command for ${c.repo}: pb cannot render a runner for that repository's test files`);
         // Only a command that executes the locked file itself can prove it ran. Framework runners take the
         // path as a filter and let project config deselect it; their reports are written by test code.
         if (c.spec.runner !== "node")
@@ -419,13 +425,6 @@ export function registerPlan(pi: ExtensionAPI) {
       for (const r of testRepos) {
         const n = commands.filter((c) => c.repo === r).length;
         if (n !== 1) problems.push(`commands: ${r === PROJECT ? "the project" : r} needs exactly one command for its acceptance tests (has ${n})`);
-      }
-      for (const r of testRepos) {
-        const c = commands.find((x) => x.repo === r)!;
-        const suite = new Set(["npx-tsc", "npm-test", "cargo-test", "mvn-test", "gradle-test"]);
-        if (suite.has(c.spec.runner)) continue;
-        const missing = tests.filter((t) => t.at.repo.name === r && !c.spec.files.includes(t.at.rel)).map((t) => t.shown);
-        if (missing.length) problems.push(`command for ${r}: does not run the locked test${missing.length > 1 ? "s" : ""} ${missing.join(", ")}`);
       }
       if (problems.length) throw new Error(`Not locked:\n${problems.map((p) => `- ${p}`).join("\n")}`);
 

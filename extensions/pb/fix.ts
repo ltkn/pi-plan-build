@@ -12,7 +12,7 @@ import { type Authority, type Finding, type LockedFile, type ReviewState, append
 import { type CommandInput, argvCommand, commandText, runCommand, shellCommand } from "./command.ts";
 import { type Config, readConfig } from "./config.ts";
 import { isTestPath } from "./diff-checks.ts";
-import { type GateRepo, repoOfShown, runTests } from "./gate.ts";
+import { type GateRepo, runTests } from "./gate.ts";
 import { safeLine } from "./markdown.ts";
 import { prepareProbe, withProbe } from "./probe.ts";
 import { fixPrompt } from "./prompts.ts";
@@ -22,7 +22,7 @@ import { activeChange, changeRepos, cmd, post, requireRole, sessionOf } from "./
 import { decodeTestSpec, renderTestCommand } from "./test-spec.ts";
 import { stackCommands } from "./stack.ts";
 import { testsFailed } from "./test-reports.ts";
-import { absolutePath, changedFiles, isRepoName, isShownPath, parseShownPath, repoByName, shownPath, snapshot } from "./workspace.ts";
+import { absolutePath, changedFiles, isRepoName, isShownPath, parseShownPath, relOfShown, repoByName, repoOfShown, shownPath, snapshot } from "./workspace.ts";
 
 const reply = (t: string, terminate = false): AgentToolResult<undefined> => ({ content: [{ type: "text", text: t }], details: undefined, ...(terminate ? { terminate: true } : {}) });
 
@@ -78,7 +78,16 @@ function lockProofTests(ctx: ExtensionContext, name: string, spec?: { repo: stri
       }
     }
   }
-  if (added.length) writeLock(ctx.cwd, { ...lock, tests: [...lock.tests, ...added] }, buildAuthority(readActive(ctx.cwd), sessionOf(ctx)));
+  if (added.length) {
+    // A proof's tests join the same list the gate runs: lock.tests is the source, and the command's file list
+    // mirrors it so the lock's read-back equality check still holds.
+    const commands = lock.commands.map((c) => {
+      const files = [...new Set([...c.files, ...added.filter((t) => repoOfShown(t.path) === c.repo).map((t) => relOfShown(t.path))])];
+      const rendered = renderTestCommand({ runner: c.runner, files })!;
+      return { ...c, files, argv: rendered.argv, command: rendered.command };
+    });
+    writeLock(ctx.cwd, { ...lock, tests: [...lock.tests, ...added], commands }, buildAuthority(readActive(ctx.cwd), sessionOf(ctx)));
+  }
   return added;
 }
 
