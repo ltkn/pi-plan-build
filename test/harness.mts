@@ -8,12 +8,12 @@
  */
 import { execSync } from "node:child_process";
 import * as fs from "node:fs";
-import * as os from "node:os";
 import * as path from "node:path";
+import { tempDir } from "./temp.mts";
 
 const here = path.dirname(new URL(import.meta.url).pathname);
 process.env.PI_PB_PI_COMMAND = path.join(here, "mock-pi.mjs");
-process.env.PI_CODING_AGENT_DIR = fs.mkdtempSync(path.join(os.tmpdir(), "pb-agent-dir-"));
+process.env.PI_CODING_AGENT_DIR = tempDir("pb-agent-dir-");
 const { default: pb } = await import("../extensions/pb/index.ts");
 
 export type ToolResult = { text: string; terminate?: boolean; error?: string; blocked?: string };
@@ -52,7 +52,7 @@ export const CANCEL_IMPLEMENTATION = `export function cancel(order) {
 `;
 
 export function setup(o: { config?: Record<string, unknown>; sibling?: boolean; ui?: boolean; files?: Record<string, string> } = {}) {
-  const workspace = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "pb-ws-")));
+  const workspace = fs.realpathSync(tempDir("pb-ws-"));
   const repo = path.join(workspace, "app");
   initRepo(repo, { ...PROJECT_FILES, ...(o.files ?? {}) });
   const sibling = path.join(workspace, "web");

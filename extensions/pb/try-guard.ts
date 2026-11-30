@@ -7,12 +7,13 @@
  * a private home unless the human approved it with their logins, and gets a limit that never outlasts the run.
  * pb hands the settings over in PI_PB_TRY_GUARD; without them the guard fails closed: no shell at all.
  */
+import { spawnSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
-import { type Risk, TIMED_OUT, commandRisk, scrubPrefix } from "./shell-rules.ts";
+import { type Risk, type Sandbox, TIMED_OUT, Decisions, commandRisk, sandboxCommand, scrubPrefix, scrubbedEnv } from "./shell-rules.ts";
 import { writableIn } from "./workspace.ts";
 
 export const TRY_GUARD_ENV = "PI_PB_TRY_GUARD";
@@ -56,26 +57,54 @@ const toolPath = (cwd: string, p: string): string => {
 
 const CREDENTIAL_FILE = /(?:^|\/)\.(?:ssh|aws|azure|kube|gnupg|docker|netrc|npmrc|pypirc|pgpass|git-credentials|config\/(?:gh|gcloud|hub|op))(?:\/|$)/;
 
+const real = (p: string): string | undefined => {
+  try {
+    return fs.realpathSync(p);
+  } catch {
+    return undefined;
+  }
+};
+
+/** macOS keeps a per-user cache beside the temp directory; compilers and SDK tools write there. */
+const darwinCacheDir = (): string[] => {
+  if (process.platform !== "darwin") return [];
+  const dir = spawnSync("/usr/bin/getconf", ["DARWIN_USER_CACHE_DIR"], { encoding: "utf8" }).stdout?.trim();
+  return dir ? [dir] : [];
+};
+
+/**
+ * The OS sandbox this machine offers, proven to work by running one command in it, or undefined: a missing or
+ * broken sandbox (no `bwrap`, user namespaces disabled, a nested sandbox) leaves the guard's rules alone in charge.
+ */
+export function workingSandbox(writable: string[], protect: string[]): Sandbox | undefined {
+  const kind = process.platform === "darwin" && fs.existsSync("/usr/bin/sandbox-exec") ? "sandbox-exec" : process.platform === "linux" ? "bwrap" : undefined;
+  if (!kind) return undefined;
+  const sandbox: Sandbox = { kind, writable: writable.flatMap((p) => real(p) ?? []), protect: protect.flatMap((p) => real(p) ?? []) };
+  const probe = spawnSync("/bin/bash", ["-c", sandboxCommand("true", sandbox)], { stdio: "ignore", timeout: 10_000 });
+  return probe.status === 0 ? sandbox : undefined;
+}
+
 export default function tryGuard(pi: ExtensionAPI) {
   const settings = readTryGuardSettings(process.env[TRY_GUARD_ENV]);
   const started = Date.now();
+  /** Time spent waiting on the human's answers: the run's clock (`runSec`) doesn't count it. */
+  let waited = 0;
   // One empty home per run: file-backed logins read from here instead of the user's real config directories.
   const privateHome = fs.mkdtempSync(path.join(os.tmpdir(), "pb-try-home-"));
+  process.once("exit", () => fs.rmSync(privateHome, { recursive: true, force: true }));
   // pb_try runs in `<scratch>/project`; the scratch root also holds the copied `<scratch>/sibling-*` repos.
   const cwd = (() => { try { return fs.realpathSync(process.cwd()); } catch { return process.cwd(); } })();
   const writable = writableIn([path.dirname(cwd), os.tmpdir()], settings?.protect ?? []);
-  /** Commands the human already answered in this run, so one decision is never asked twice. */
-  const answered = new Map<string, string>();
+  const decisions = new Decisions();
+  const sandbox = settings ? workingSandbox([path.dirname(cwd), os.tmpdir(), ...darwinCacheDir()], settings.protect) : undefined;
 
   const ask = async (ctx: ExtensionContext | undefined, what: string, risk: Risk): Promise<string> => {
-    const key = `${risk.reason}\0${what}`;
-    const known = answered.get(key);
-    if (known) return known;
     if (!ctx?.hasUI) return REFUSE;
     const options = risk.needsLogins ? [RUN_WITH_LOGINS, REFUSE] : [RUN, REFUSE];
-    const choice = (await ctx.ui.select(`pb_try wants to run ${risk.reason}:\n\n${what}`, options)) ?? REFUSE;
-    answered.set(key, choice);
-    return choice;
+    const askedAt = Date.now();
+    const choice = await decisions.decide("", risk, what, () => ctx.ui.select(`pb_try wants to run ${risk.reason}:\n\n${JSON.stringify(what)}`, options));
+    waited += Date.now() - askedAt;
+    return choice ?? REFUSE;
   };
   const refused = (risk: Risk) => ({ block: true, reason: `The human did not approve ${risk.reason}. Don't look for another way to do it: say in your answer what you would run and why, so the human can.` });
 
@@ -94,14 +123,17 @@ export default function tryGuard(pi: ExtensionAPI) {
     if (ev.toolName !== "bash" && ev.toolName !== "powershell") return undefined;
     if (!settings || ev.toolName === "powershell") return { block: true, reason: "pb's guard has no settings for this shell, so this run has none." };
     const command = String(ev.input.command ?? "");
-    const risk = commandRisk(command, { cwd, writable, installs: true, credentials: true });
+    const risk = commandRisk(command, { cwd, writable, installs: true, credentials: true, env: scrubbedEnv(process.env, [TRY_GUARD_ENV], privateHome) });
     const choice = risk ? await ask(ctx, command, risk) : RUN;
     if (risk && choice === REFUSE) return refused(risk);
-    const left = settings.runSec > 0 ? Math.max(1, Math.floor(settings.runSec - (Date.now() - started) / 1000)) : undefined;
+    const left = settings.runSec > 0 ? Math.max(1, Math.floor(settings.runSec - (Date.now() - started - waited) / 1000)) : undefined;
     const limits = [settings.commandSec > 0 ? settings.commandSec : undefined, left, typeof ev.input.timeout === "number" && ev.input.timeout > 0 ? ev.input.timeout : undefined].filter((x): x is number => x !== undefined);
     if (limits.length) ev.input.timeout = Math.min(...limits);
     // Approved with the human's logins: the one command that runs with their environment and home.
-    if (choice !== RUN_WITH_LOGINS) ev.input.command = `${scrubPrefix(process.env, [TRY_GUARD_ENV], privateHome)}${command}`;
+    const scrubbed = choice === RUN_WITH_LOGINS ? command : `${scrubPrefix(process.env, [TRY_GUARD_ENV], privateHome)}${command}`;
+    // What no rule named runs inside the OS boundary: a script that writes where its text doesn't say still can't
+    // reach the real workspace. A command the human approved goes where they let it.
+    ev.input.command = !risk && sandbox ? sandboxCommand(scrubbed, sandbox) : scrubbed;
     return undefined;
   });
   pi.on("tool_result", (ev) => {

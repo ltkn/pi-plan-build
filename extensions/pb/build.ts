@@ -5,19 +5,20 @@
  */
 import * as fs from "node:fs";
 import * as os from "node:os";
+import * as path from "node:path";
 import type { AgentToolResult, ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { type Lock, MAX_REQUEST_CHARS, appendLog, buildAuthority, humanAuthority, liveElsewhere, markLiveSession, now, readActive, readGate, readLock, readReview, sha256, writeActive, writeGate, writeLock } from "./change.ts";
 import { readConfig } from "./config.ts";
 import { finishFixRound } from "./fix.ts";
-import { gateReport, runGate } from "./gate.ts";
+import { type GateResult, changedCommandInputs, gateReport, humanOnly, runGate } from "./gate.ts";
 import { capText, safeLine } from "./markdown.ts";
 import { builderPrompt, compactionSummary } from "./prompts.ts";
 import { Type } from "./schema.ts";
 import { activeChange, changeRepos, cmd, dispatchAfterRun, hasRole, post, requireRole, sessionOf } from "./session.ts";
-import { EXECUTION_TOOLS, commandCap, commandRisk } from "./shell-rules.ts";
+import { Decisions, EXECUTION_TOOLS, commandCap, commandRisk, hasHiddenControl } from "./shell-rules.ts";
 import { stackCommands } from "./stack.ts";
 import { lockedTestCommand } from "./test-spec.ts";
-import { absolutePath, changedFiles, locate, modelPath, projectRepo, relOfShown, repoByName, repoOfShown, shownPath, siblingRepos, snapshot, writableIn } from "./workspace.ts";
+import { absolutePath, changedFiles, locate, commitOfTree, modelPath, parseShownPath, projectRepo, relOfShown, repoByName, repoOfShown, shownPath, siblingRepos, snapshot, treeId, writableIn } from "./workspace.ts";
 
 /** Above this many lines, an existing file is edited, never rewritten whole: a rewrite costs minutes of decode and can drop what it didn't mean to touch. */
 const REWRITE_LINE_LIMIT = 200;
@@ -107,6 +108,7 @@ export function registerBuild(pi: ExtensionAPI) {
     },
   });
 
+  const decisions = new Decisions();
   pi.on("tool_call", async (e, ctx) => {
     const active = readActive(ctx.cwd);
     if (!active?.name || !hasRole(active, sessionOf(ctx), "build")) return undefined;
@@ -133,11 +135,20 @@ export function registerBuild(pi: ExtensionAPI) {
       // The builder's shell is its own to use inside the change; a remote write, the user's logins, privileges or
       // a change outside the change's repositories is put to the human first, and refused with nobody to ask.
       const inChange = new Set(lock.repos.map((r) => r.name));
-      const others = [projectRepo(ctx.cwd), ...siblingRepos(ctx.cwd)].filter((r) => !inChange.has(r.name)).map((r) => r.root);
+      const workspace = [projectRepo(ctx.cwd), ...siblingRepos(ctx.cwd)];
+      // What the file tools refuse, the shell asks about: pb's state in any repository, and every locked file.
+      const forbidden = [
+        ...workspace.filter((r) => !inChange.has(r.name)).map((r) => r.root),
+        ...workspace.map((r) => path.join(r.root, ".pi")),
+        ...[...lockedPaths(lock)].flatMap((shown) => {
+          const at = parseShownPath(ctx.cwd, shown);
+          return at ? [absolutePath(at)] : [];
+        }),
+      ];
       const roots = [...lock.repos.flatMap((r) => repoByName(ctx.cwd, r.name)?.root ?? []), os.tmpdir()];
-      const risk = commandRisk(command, { cwd: ctx.cwd, writable: writableIn(roots, others), installs: false, credentials: false });
+      const risk = commandRisk(command, { cwd: ctx.cwd, writable: writableIn(roots, forbidden), installs: false, credentials: false, env: process.env });
       if (risk) {
-        const choice = ctx.hasUI ? await ctx.ui.select(`The build of ${lock.name} wants to run ${risk.reason}:\n\n${command}`, [RUN_IT, REFUSE_IT]) : undefined;
+        const choice = ctx.hasUI ? await decisions.decide(`${sessionOf(ctx) ?? ""}\0${lock.name}`, risk, command, () => ctx.ui.select(`The build of ${lock.name} wants to run ${risk.reason}:\n\n${JSON.stringify(command)}`, [RUN_IT, REFUSE_IT])) : undefined;
         if (choice !== RUN_IT) return { block: true, reason: `The human did not approve ${risk.reason}. Don't look for another way: name what you would run and why when you call pb_done.` };
       }
       const cap = commandCap({ command, asked: ev.input.timeout as number | undefined, shellSec: config.commandTimeoutSec, gateSec: config.gateTimeoutSec, gateCommands: gateCommands(ctx.cwd, lock) });
@@ -166,7 +177,7 @@ export function registerBuild(pi: ExtensionAPI) {
       if (!params.content || params.content.length > MAX_REQUEST_CHARS) throw new Error(`content: 1 to ${MAX_REQUEST_CHARS} characters`);
       // The human approves the text they see; pb writes those exact bytes. Newlines, tabs and carriage
       // returns are code, but a control character that reorders or repaints the dialog would forge the grant.
-      if (/[\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F-\u009F\u202A-\u202E\u2066-\u2069\u2028\u2029]/.test(params.content))
+      if (hasHiddenControl(params.content))
         throw new Error("content: no control characters other than newlines, tabs and carriage returns — the human must see exactly what pb writes");
       const id = Math.max(0, ...lock.requests.map((r) => r.id)) + 1;
       writeLock(ctx.cwd, { ...lock, requests: [...lock.requests, { id, path: shown, reason, content: params.content, status: "pending", at: now() }] }, buildAuthority(change.active, sessionOf(ctx)));
@@ -192,12 +203,24 @@ export function registerBuild(pi: ExtensionAPI) {
         writeLock(ctx.cwd, lock, buildAuthority(ownBuild(ctx).active, sessionOf(ctx)));
       }
       const review = readReview(ctx.cwd, change.name);
-      const result = await runGate({ cwd: ctx.cwd, config, repos: changeRepos(ctx.cwd, lock), lock, brief: change.brief, format: true, signal, onProgress: (t) => ctx.ui.setStatus("pb", `pb · gate · ${t}`) });
+      const gate = (forLock: Lock) => runGate({ cwd: ctx.cwd, config, repos: changeRepos(ctx.cwd, forLock), lock: forLock, brief: change.brief, format: true, signal, onProgress: (t) => ctx.ui.setStatus("pb", `pb · gate · ${t}`) });
+      let result = await gate(lock);
+      // What only the human can settle is put to them now, and the gate runs again on their decision.
+      if (!result.ok && humanOnly(result).length && ctx.hasUI) {
+        const decided = await settleWithHuman(ctx, lock, result);
+        if (decided !== lock) {
+          lock = decided;
+          writeLock(ctx.cwd, lock, humanAuthority(sessionOf(ctx)));
+          result = await gate(lock);
+        }
+      }
       ctx.ui.setStatus("pb", undefined);
+      const needsHuman = result.ok ? [] : humanOnly(result);
       // Re-read and re-mint after the await: ownership or a concurrent write can have changed while the gate
       // ran. Merge this run's result into the state as it is now, never into the snapshot taken before it.
       const fresh = readGate(ctx.cwd, change.name);
-      const attempts = result.ok ? 0 : fresh.attempts + 1;
+      // A failure the builder can't act on never spends one of its attempts.
+      const attempts = result.ok ? 0 : needsHuman.length ? fresh.attempts : fresh.attempts + 1;
       const assumed = params.assumed ? safeLine(params.assumed) : "";
       writeGate(ctx.cwd, change.name, {
         ...fresh,
@@ -208,6 +231,10 @@ export function registerBuild(pi: ExtensionAPI) {
       }, buildAuthority(ownBuild(ctx).active, sessionOf(ctx)));
       appendLog(ctx.cwd, { type: "gate", change: change.name, ok: result.ok, attempt: attempts, failed: result.checks.filter((c) => c.status === "failed").length + result.weakening.length + result.blocking.length });
       const report = gateReport(result, { attempt: attempts, maxAttempts: config.maxAttempts });
+      if (needsHuman.length) {
+        post(pi, `**pb · ${change.name}: the gate needs you.** The build pauses: the builder can't settle this.\n\n${needsHuman.map((n) => `- ${safeLine(n)}`).join("\n")}\n\n${report}\n\nNext: put back what shouldn't have changed (\`/${cmd("undo")}\` or git), then \`/${cmd("build")}\`; with a UI, pb_done asks you what to do with a repository or test script that changed.`);
+        return text(`${report}\n\nThe gate needs the human for something the build can't change: the build pauses. Stop here.`, true);
+      }
       if (!result.ok) {
         if (attempts >= config.maxAttempts) {
           post(pi, `**pb · ${change.name}: the gate is still red after ${attempts} attempts.** The build pauses for you.\n\n${report}\n\nNext: look at it, then \`/${cmd("build")}\` to go on, or \`/${cmd("undo")}\`.`);
@@ -243,6 +270,41 @@ export function registerBuild(pi: ExtensionAPI) {
     });
     return { compaction: { summary, firstKeptEntryId: e.preparation.firstKeptEntryId, tokensBefore: e.preparation.tokensBefore } };
   });
+}
+
+const LEAVE_OUT = "Leave it out of the change: accept its new state";
+const ADD_TO_CHANGE = "Add it to the change";
+const ACCEPT_SCRIPT = "Accept the new test script";
+const PAUSE = "Pause the build";
+
+/**
+ * The human decides what the builder may not: a repository outside the change that changed (accept its new state
+ * as not part of the change, or make it part of the change from its state at the lock), and a locked test script
+ * that changed (accept it). The lock that results, or the same lock when nothing was accepted; a locked file that
+ * changed is never settled here, only put back or granted through pb_lock_change.
+ */
+async function settleWithHuman(ctx: ExtensionContext, lock: Lock, result: GateResult): Promise<Lock> {
+  let next = lock;
+  for (const name of result.unattributed) {
+    const repo = repoByName(ctx.cwd, name);
+    const tree = repo ? treeId(repo) : undefined;
+    if (!repo || !tree) continue;
+    const choice = await ctx.ui.select(`${safeLine(name)} changed during the build of ${lock.name}, but it is not part of the change. What should pb do?`, [LEAVE_OUT, ADD_TO_CHANGE, PAUSE]);
+    const recorded = next.others.find((o) => o.name === name)?.tree;
+    if (choice === LEAVE_OUT) next = { ...next, others: [...next.others.filter((o) => o.name !== name), { name, tree }] };
+    else if (choice === ADD_TO_CHANGE) {
+      // Measured from its state at the lock, so what changed since is the change's and is committed with it.
+      const base = recorded ? commitOfTree(repo, recorded, `pb: base of ${lock.name}`) : snapshot(repo, `pb: base of ${lock.name}`);
+      if (!base) continue;
+      next = { ...next, repos: [...next.repos, { name, base }], others: next.others.filter((o) => o.name !== name) };
+    }
+  }
+  for (const input of changedCommandInputs(ctx.cwd, next)) {
+    if (!input.sha256) continue;
+    const choice = await ctx.ui.select(`${safeLine(input.path)}'s test script changed during the build of ${lock.name}. It decides what the gate's suite runs, so it was locked.`, [ACCEPT_SCRIPT, PAUSE]);
+    if (choice === ACCEPT_SCRIPT) next = { ...next, commandInputs: next.commandInputs.map((f) => (f.path === input.path ? { ...f, sha256: input.sha256! } : f)) };
+  }
+  return next;
 }
 
 /**

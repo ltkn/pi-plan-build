@@ -294,6 +294,43 @@ export const commitTree = (repo: Repo, commit: string): string | undefined => tr
 export const head = (repo: Repo): string | undefined => tryGit(repo.root, ["rev-parse", "--verify", "-q", "HEAD"])?.trim() || undefined;
 
 /** The files that differ between two commits. */
+/**
+ * Link every installed `node_modules` of `sourceRoot` into `destRoot` at the same relative path: the root's, and a
+ * workspace package's (`packages/a/node_modules`) too. Linked, never copied, so a copy stays cheap; bounded in depth
+ * and count, never descending into an install, git metadata, a dot-directory or a link. An existing path is left alone.
+ */
+export function linkInstalls(sourceRoot: string, destRoot: string, limits = { depth: 6, links: 200 }): void {
+  let links = 0;
+  const visit = (rel: string, depth: number): void => {
+    let entries: fs.Dirent[];
+    try {
+      entries = fs.readdirSync(path.join(sourceRoot, rel), { withFileTypes: true });
+    } catch {
+      return;
+    }
+    for (const entry of entries) {
+      if (links >= limits.links || !entry.isDirectory() || entry.name.startsWith(".")) continue;
+      const child = path.join(rel, entry.name);
+      if (entry.name === "node_modules") {
+        const dest = path.join(destRoot, child);
+        if (fs.existsSync(dest) || !fs.existsSync(path.dirname(dest))) continue;
+        fs.symlinkSync(path.join(sourceRoot, child), dest, "dir");
+        links++;
+      } else if (depth < limits.depth) visit(child, depth + 1);
+    }
+  };
+  visit("", 0);
+}
+
+/** A commit holding `tree`, so a tree recorded earlier can become a base the change is measured from. */
+export function commitOfTree(repo: Repo, tree: string, message: string): string | undefined {
+  try {
+    return git(repo.root, ["commit-tree", "-m", message, "--end-of-options", checked(tree)], { env: IDENT }).trim();
+  } catch {
+    return undefined;
+  }
+}
+
 export const changedFiles = (repo: Repo, from: string, to: string): string[] =>
   split0(git(repo.root, ["diff", "-z", "--name-only", "--no-renames", "--end-of-options", checked(from), checked(to), "--"]));
 

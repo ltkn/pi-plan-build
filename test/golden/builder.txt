@@ -1,4 +1,4 @@
-words: 275
+words: 342
 
 [pb:build order-cancel] Build this change. The plan is settled: the brief says what and why, and the locked acceptance tests define done.
 
@@ -18,7 +18,8 @@ Contract fixtures (locked; both sides use the same file):
 - fixtures/order.json = ../web/fixtures/order.json
 
 How to work:
-- Read the Pointers, then the tests; reuse what the codebase already has, and follow the engineering standards in AGENTS.md. A broad question about the codebase goes to pb_explore, so this session stays lean.
+- Read the Pointers, then the tests; reuse what the codebase already has, and follow the engineering standards in AGENTS.md. A broad question about the codebase goes to pb_explore, an experiment whose output this session doesn't need (library behaviour, a benchmark) to pb_try; each starts from nothing, so give it what you know. This session stays lean.
+- Your shell runs freely inside the change's repositories. pb asks the human before a command that writes to a locked file, pb's state (`.pi/`), another repository or a system beyond this machine; when refused, don't look for another way: name it at pb_done.
 - Make the locked tests pass, and keep the project's own build, tests and lint green. Add your own tests where the change needs more than the acceptance tests prove.
 - Edit an existing file with `edit`: pb refuses a `write` that rewrites an existing file of more than 200 lines.
 - A locked test you believe is wrong: call pb_lock_change with the test, its new content and why, then carry on with the rest. The human decides when you call pb_done. Never work around a locked test.

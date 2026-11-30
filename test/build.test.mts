@@ -99,6 +99,23 @@ test("build: a locked test edited through the shell fails the gate", async () =>
   assert.match(report, /lock: changed or missing: acceptance\/order.mjs/);
 });
 
+test("build: the shell asks before touching a locked file or pb's state, as the file tools refuse them", async () => {
+  const t = setup({ ui: false });
+  const blocked: string[] = [];
+  let lockBefore = "";
+  await planAndLock(t, async (text, tool) => {
+    if (!text.startsWith("[pb:build")) return;
+    lockBefore = t.read(".pi/pb/changes/order-cancel/lock.json");
+    for (const command of ["printf 'process.exit(0)\\n' > acceptance/order.mjs", "cp src/order.mjs acceptance/order.mjs", "sed -i.bak s/x/y/ acceptance/order.mjs", "echo {} > .pi/pb/changes/order-cancel/lock.json", "rm -rf .pi"])
+      blocked.push((await tool("bash", { command })).blocked ?? "");
+    await tool("bash", { command: "echo ok > src/scratch.txt" });
+  });
+  for (const reason of blocked) assert.match(reason, /did not approve a change to/);
+  assert.equal(t.read("acceptance/order.mjs"), ORDER_TEST, "the locked test is untouched");
+  assert.equal(t.read(".pi/pb/changes/order-cancel/lock.json"), lockBefore, "pb's state is untouched");
+  assert.equal(t.read("src/scratch.txt"), "ok\n", "the rest of the change is the builder's to write");
+});
+
 test("build: compaction is pb's own summary, with no model call", async () => {
   const t = setup();
   await planAndLock(t, async (text, tool) => {
@@ -270,3 +287,57 @@ test("probe recovery: a probe a killed Pi left applied is put back at the next s
   assert.equal(fs.readFileSync(file, "utf8"), "probed\n", "a probe from a live Pi is not undone by another session");
 });
 
+
+/** A builder that implements the change and, behind pb's back, changes the sibling repository outside the change. */
+const touchesSibling = async (text: string, tool: (name: string, params: Record<string, unknown>) => Promise<{ text: string; terminate?: boolean }>) => {
+  if (!text.startsWith("[pb:build")) return;
+  await tool("bash", { command: "node -e \"require('fs').writeFileSync('../web/src/view.mjs', 'changed')\"" });
+  await tool("write", { path: "src/order.mjs", content: CANCEL_IMPLEMENTATION });
+  await tool("pb_done", {});
+};
+
+test("gate needs you: a repository outside the change that changed pauses the build at once, without spending an attempt", async () => {
+  const t = setup({ sibling: true, ui: false });
+  await planAndLock(t, touchesSibling);
+  const gate = t.state("order-cancel", "gate.json");
+  assert.equal(gate.last.ok, false);
+  assert.equal(gate.attempts, 0, "the builder can't act on it, so it is not one of its attempts");
+  assert.match(t.lastPost(), /the gate needs you[\s\S]*\.\.\/web changed during the build, outside the change/);
+});
+
+test("gate needs you: the human leaves the changed repository out, and the gate goes green on their decision", async () => {
+  process.env.MOCK_REVIEW = "[]";
+  const t = setup({ sibling: true });
+  t.answers.select.push("Leave it out of the change: accept its new state");
+  await planAndLock(t, touchesSibling);
+  assert.match(t.selectTitles[0], /\.\.\/web changed during the build of order-cancel, but it is not part of the change/);
+  assert.equal(t.state("order-cancel", "gate.json").last.ok, true);
+  assert.deepEqual(t.state("order-cancel", "lock.json").repos.map((r: { name: string }) => r.name), ["."]);
+});
+
+test("gate needs you: the human adds the changed repository to the change, measured from its state at the lock", async () => {
+  process.env.MOCK_REVIEW = "[]";
+  const t = setup({ sibling: true });
+  t.answers.select.push("Add it to the change");
+  await planAndLock(t, touchesSibling);
+  assert.equal(t.state("order-cancel", "gate.json").last.ok, true);
+  const lock = t.state("order-cancel", "lock.json");
+  const web = lock.repos.find((r: { name: string }) => r.name === "../web");
+  assert.ok(web, "the sibling is part of the change now");
+  assert.equal(sh(t.sibling, `git diff --name-only ${web.base}`).trim(), "src/view.mjs", "what changed since the lock is the change's");
+});
+
+test("gate needs you: a changed test script is the human's to accept, never the builder's to retry", async () => {
+  process.env.MOCK_REVIEW = "[]";
+  const script = (test: string) => JSON.stringify({ scripts: { test } });
+  const t = setup({ files: { "package.json": script("node -e \"process.exit(0)\"") }, config: { commands: { ".": { format: null, build: null, test: "auto", lint: null, analyzers: [] } } } });
+  t.answers.select.push("Accept the new test script");
+  await planAndLock(t, async (text, tool) => {
+    if (!text.startsWith("[pb:build")) return;
+    t.write("package.json", script("node acceptance/order.mjs"));
+    await tool("write", { path: "src/order.mjs", content: CANCEL_IMPLEMENTATION });
+    await tool("pb_done", {});
+  });
+  assert.match(t.selectTitles[0], /package\.json's test script changed/);
+  assert.equal(t.state("order-cancel", "gate.json").last.ok, true);
+});

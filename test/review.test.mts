@@ -417,3 +417,42 @@ test("fix: a proof in a repository outside the change is still bound to the byte
   const { sha256 } = await import("../extensions/pb/change.ts");
   assert.notEqual(finding.proofFiles[0].sha256, sha256("process.exit(0);\n"), "an edit after the proof changes its binding");
 });
+
+const CONTRACT = { priority: "P1", kind: "bug", file: "acceptance/order.mjs", line: 2, title: "the locked test never checks that a shipped order refuses", fix: "assert the refusal too", test: "cancel a shipped order" };
+
+test("review: a finding about the locked contract is the human's call, never the auto-fix round's", async () => {
+  process.env.MOCK_REVIEW = JSON.stringify([CONTRACT]);
+  const t = setup();
+  await planAndLock(t, build());
+  assert.equal(t.instructions.some((i) => i.startsWith("[pb:fix")), false, "no fix round started by itself");
+  const review = t.state("order-cancel", "findings.json");
+  assert.equal(review.fixRound, undefined);
+  assert.equal(review.findings[0].status, "open");
+  assert.match(t.lastPost(), /Your call — this finding questions the locked contract: 1 \(acceptance\/order\.mjs\)/);
+  assert.equal(review.verdict, "PASS", "the build met the agreed contract");
+  assert.match(t.lastPost(), /order-cancel — PASS — 1 question about the contract for you/);
+});
+
+for (const grant of [true, false])
+  test(`fix: a contract finding the human sends to the builder is settled by their decision on the locked file (${grant ? "granted" : "refused"})`, async () => {
+    process.env.MOCK_REVIEW = JSON.stringify([CONTRACT]);
+    const t = setup();
+    await planAndLock(t, build());
+    const replies: string[] = [];
+    const changed = `${ORDER_TEST}import { cancel as again } from "../src/order.mjs";\ntry { again({ status: "SHIPPED" }); process.exit(1); } catch {}\n`;
+    t.answers.confirm.push(grant);
+    t.agent.script = async (text, tool) => {
+      if (!text.startsWith("[pb:fix")) return;
+      replies.push(text);
+      replies.push((await tool("pb_red", { finding: 1, command: { runner: "node", files: ["acceptance/order.mjs"] } })).error ?? "");
+      await tool("pb_lock_change", { path: "acceptance/order.mjs", content: changed, reason: "the review is right: a shipped order must refuse" });
+      replies.push((await tool("pb_done", {})).text);
+    };
+    await t.run("fix", "1");
+    assert.match(replies[0], /For a finding about the locked contract \(1\): no proof applies/);
+    assert.match(replies[1], /about the locked acceptance\/order\.mjs: no proof applies/);
+    const finding = t.state("order-cancel", "findings.json").findings[0];
+    assert.equal(finding.status, grant ? "fixed" : "untested");
+    assert.equal(finding.reason, grant ? "the human changed acceptance/order.mjs" : "the human kept acceptance/order.mjs as it is");
+    assert.match(t.lastPost(), /PASS/, "either way the human settled it");
+  });

@@ -1,7 +1,6 @@
 /** The gate, run directly on a repository: every failure in one report, and its checks on the change itself. */
 import assert from "node:assert/strict";
 import * as fs from "node:fs";
-import * as os from "node:os";
 import * as path from "node:path";
 import { test } from "node:test";
 import { DEFAULT_CONFIG, type Config } from "../extensions/pb/config.ts";
@@ -9,11 +8,12 @@ import { gateReport, runGate } from "../extensions/pb/gate.ts";
 import { projectRepo, siblingRepos, snapshot, treeId } from "../extensions/pb/workspace.ts";
 import { type Lock, sha256 } from "../extensions/pb/change.ts";
 import { sh } from "./harness.mts";
+import { tempDir } from "./temp.mts";
 
 function repoWith(files: Record<string, string>) {
   // A repository sits inside its own workspace, as a real project does; a bare temp folder would put it beside
   // thousands of unrelated temp directories and make the gate's workspace scan meaningless.
-  const workspace = fs.mkdtempSync(path.join(os.tmpdir(), "pb-gate-ws-"));
+  const workspace = tempDir("pb-gate-ws-");
   const root = path.join(workspace, "app");
   for (const [f, content] of Object.entries({ ".gitignore": ".pi/\n", ...files })) {
     fs.mkdirSync(path.dirname(path.join(root, f)), { recursive: true });
@@ -54,7 +54,7 @@ test("gate: formatting touches only the change's files, never a locked one", asy
   r.write("src/a.mjs", "a2\n");
   r.write("tests/locked.test.mjs", "locked\n");
   const log = path.join(r.root, "..", `${path.basename(r.root)}-format.log`);
-  const lock = { tests: [{ path: "tests/locked.test.mjs", sha256: "0".repeat(64) }], fixtureFiles: [], fixtures: [], others: [] } as unknown as Lock;
+  const lock = { tests: [{ path: "tests/locked.test.mjs", sha256: "0".repeat(64) }], fixtureFiles: [], fixtures: [], others: [], commandInputs: [] } as unknown as Lock;
   await runGate({ cwd: r.root, config: config({ format: `node -e "require('fs').appendFileSync(process.argv[1], process.argv.slice(2).join(' ') + '\\n')" ${log}` }), repos: [{ repo: r.repo, base: r.base }], lock, format: true });
   assert.equal(fs.readFileSync(log, "utf8").trim(), "src/a.mjs");
 });
@@ -69,7 +69,7 @@ test("gate: formatting is judged on the bytes it leaves, not the ones it replace
   const check = path.join(r.root, "tests/check.mjs");
   const lock = {
     tests: [{ path: "tests/check.mjs", sha256: sha256(fs.readFileSync(check)) }],
-    fixtureFiles: [], fixtures: [], others: siblingRepos(r.root).flatMap((s) => {
+    fixtureFiles: [], fixtures: [], commandInputs: [], others: siblingRepos(r.root).flatMap((s) => {
       const tree = treeId(s);
       return tree ? [{ name: s.name, tree }] : [];
     }),
@@ -179,4 +179,34 @@ test("gate: a gitignored installed dependency is available in the private copy",
   };
   const result = await runGate({ cwd: r.root, config: config({}), repos: [{ repo: r.repo, base: r.base }], lock, format: false });
   assert.equal(result.ok, true, gateReport(result));
+});
+
+test("gate: a workspace package's own install is there in the private copy too", async () => {
+  const content = "import { ok } from 'dep';\nif (!ok) process.exit(1);\n";
+  const r = repoWith({
+    ".gitignore": ".pi/\nnode_modules/\n",
+    "packages/a/package.json": JSON.stringify({ name: "a", type: "module" }),
+    "packages/a/node_modules/dep/package.json": JSON.stringify({ name: "dep", type: "module", main: "index.mjs" }),
+    "packages/a/node_modules/dep/index.mjs": "export const ok = true;\n",
+    "packages/a/acceptance/locked.mjs": content,
+  });
+  const lock: Lock = {
+    name: "x", title: "x", lockedAt: "", tests: [{ path: "packages/a/acceptance/locked.mjs", sha256: sha256(content) }],
+    fixtures: [], fixtureFiles: [], commandInputs: [], repos: [{ name: ".", base: r.base }], others: [], changedWhilePlanning: [], passingAtLock: [], requests: [],
+  };
+  const result = await runGate({ cwd: r.root, config: config({}), repos: [{ repo: r.repo, base: r.base }], lock, format: false });
+  assert.equal(result.ok, true, gateReport(result));
+});
+
+test("gate: an installed dependency deep in the tree is there in the private copy, since the install is linked, not copied", async () => {
+  const deep = "node_modules/helper/a/b/c/d/e/f/g/h/i";
+  const content = "import { ok } from 'helper';\nif (!ok) process.exit(1);\n";
+  const r = repoWith({ ".gitignore": ".pi/\nnode_modules/\n", "node_modules/helper/package.json": JSON.stringify({ name: "helper", type: "module", main: "a/b/c/d/e/f/g/h/i/index.mjs" }), [`${deep}/index.mjs`]: "export const ok = true;\n", "acceptance/locked.mjs": content });
+  const lock: Lock = {
+    name: "x", title: "x", lockedAt: "", tests: [{ path: "acceptance/locked.mjs", sha256: sha256(content) }],
+    fixtures: [], fixtureFiles: [], commandInputs: [], repos: [{ name: ".", base: r.base }], others: [], changedWhilePlanning: [], passingAtLock: [], requests: [],
+  };
+  const result = await runGate({ cwd: r.root, config: config({}), repos: [{ repo: r.repo, base: r.base }], lock, format: false });
+  assert.equal(result.ok, true, gateReport(result));
+  assert.equal(fs.existsSync(path.join(r.root, deep, "index.mjs")), true, "the real install is untouched");
 });

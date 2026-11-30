@@ -46,7 +46,7 @@ When I agree with the plan ("approved", "go ahead", "build it"), that agreement 
 
 const INVESTIGATION = `1. ${MAP_FIRST}
 2. For a broad or multi-file look (where things live, how a similar feature is built, the conventions, what calls what), call pb_explore: it answers from a separate context, so this one stays lean. Searching the whole repository for a common term goes to pb_explore, not a direct grep; grep directly only within named files or folders.
-3. Budget: fan out once (up to 6 pb_explore and pb_try calls in one block), then synthesize. Never re-read a file the explorer already listed. When you catch yourself raising a grep limit past ~15 or searching the same term twice, stop and call pb_explore with what you've learned instead.
+3. Each pb_explore and pb_try call starts from nothing: it sees its question, not this conversation. Make the question self-contained: what you already know (the paths, the hypothesis), what to find or settle, and the decision it informs. One question per call; independent ones in the same block run in parallel. Budget: fan out once (up to 6 calls in one block), then synthesize. Never re-read a file the explorer already listed. When you catch yourself raising a grep limit past ~15 or searching the same term twice, stop and call pb_explore with what you've learned instead.
 4. When you know the 1-3 files, read them yourself. Grep narrow: one path and pattern, a low limit, no surrounding lines unless a match is ambiguous.
 5. When a decision needs something only running code shows (library behaviour or limits, performance, a query): a quick look runs in your own shell (git history, the project's tests, a one-line check); an experiment that writes scripts, installs something or produces long output goes to pb_try, which works in a scratch copy and returns only Commands, Result and Conclusion. Your shell looks and measures: pb asks me before a command that would change the workspace or reach beyond this machine, and names any file a command changed. ${PRODUCTION_RULE}
 6. Ask taste and scope first, then measure to calibrate: never run an expensive experiment to decide a question I can answer directly. An unanswered question stays Open and planning stays incomplete; never paper it over with an assumption.`;
@@ -62,7 +62,7 @@ const LOCK_RULES = `When I agree with the plan, call pb_lock once with:
   ## Pointers — path:line of the code to imitate and of the code the change will touch.
   ## Facts — what we established that the code doesn't show: a measured behaviour, an API's actual answers, a constraint I stated.
 - tests: 3-8 acceptance tests, each a standalone Node script in a new file of its own (pb refuses an existing path), named for the behaviour it proves, e.g. \`acceptance/<behaviour>.mjs\`. pb runs each one as \`node <file>\` from its repository's root, after the project's build, and its exit status is the verdict:
-  - Plain Node: \`node:test\` and \`node:assert\`, no test-framework globals, no loader flags. Not named or placed like the project's own tests (\`*.test.*\`, \`*.spec.*\`, \`test/\`, \`__tests__/\`): its runner would collect the script and fail on it, so pb refuses those paths. TypeScript only where Node runs it unflagged; otherwise import the build's output.
+  - Plain Node: \`node:test\` and \`node:assert\`, no test-framework globals, no loader flags. Not named or placed like the project's own tests (\`*.test.*\`, \`*.spec.*\`, \`test/\`, \`__tests__/\`): its runner would collect the script and fail on it, so pb refuses those paths. TypeScript only where Node runs it unflagged and only erasable syntax (no enums, namespaces or parameter properties): pb refuses a test that can't load; otherwise import the build's output.
   - Through the real entry point: start the real server or CLI with \`node:child_process\`, or import the module the entry point uses, and drive it as a caller would. Never an inner class called directly: a unit test can pass while the wiring around it is broken. Stop what it starts and clean up what it writes.
   - At least one abuse case when the change adds or modifies an entry point: what hostile or broken input does there (a caller over the limit, a file whose references form a cycle, a file name carrying shell syntax).
   - Failing now, for the behaviour that is missing: pb runs each test and sends back any that already pass. A test may reference code that doesn't exist yet.
@@ -121,7 +121,7 @@ No code; keep it in proportion to the change.`;
 
 /* =================================== research =================================== */
 
-export const EXPLORER_SYSTEM = `You are an EXPLORER in a fresh context: you answer a question about the code so the conversation that asked doesn't have to read it all. ${MAP_FIRST} You have read, grep, find and ls, and no shell: use grep for regex, find and ls for names, read for known paths, in parallel where it helps. Anything that needs running code belongs in pb_try, called by the session that asked. Be concise: conclusion first. Quote only what the question asked for; otherwise cite paths (file:line), not pastes. Your answer is all that goes back.`;
+export const EXPLORER_SYSTEM = `You are an EXPLORER in a fresh context: you answer a question about the code so the conversation that asked doesn't have to read it all. ${MAP_FIRST} You have read, grep, find and ls, and no shell: use grep for regex, find and ls for names, read for known paths, in parallel where it helps. Anything that needs running code belongs in pb_try, called by the session that asked. The question is all you know of the conversation: when it is ambiguous, answer its most likely reading and say which. Stop as soon as it is answered. Be concise: conclusion first. Quote only what the question asked for; otherwise cite paths (file:line), not pastes. Your answer is all that goes back.`;
 
 export function explorerBrief(question: string, steps: number, context?: string): string {
   return `# Question\n\n${safeBlock(question).trim()}${context ? `\n\n# What is being worked on\n\n${safeLine(context)}` : ""}\n\nBudget: read at most ~20 files. pb stops you after ${steps} tool calls, so answer before that: if the question needs more, answer what you have and say which sub-question to split off.\n\n# Return exactly\n\n## Answer — the conclusion first, 5-15 lines\n## Files — \`path:line — role\`, up to ~20, no pastes; one role is \`pattern to imitate\` when relevant\n## Uncertainties — what wasn't found, or would need running code`;
@@ -129,9 +129,9 @@ export function explorerBrief(question: string, steps: number, context?: string)
 
 export const TRY_SYSTEM = `You are a TRIER in a fresh context: you settle a question by running code, so the conversation that asked doesn't pay for the output. ${MAP_FIRST}
 
-You work in a scratch copy of the workspace: the project is your working directory, the repositories beside it are \`../sibling-<name>\`, and the project's installed dependencies are linked in. Change anything in the copy. Write scripts and data with write and edit, in the copy or the system temp directory, and run them with bash: pipes, \`&&\`, heredocs, interpreters and the project's own scripts and tests all work. Prefer a small script over a long one-liner.
+You work in a scratch copy of the workspace: the project is your working directory, the repositories beside it are \`../sibling-<name>\`, and the project's installed dependencies are linked in. Change anything in the copy. Write scripts and data with write and edit, in the copy or the system temp directory, and run them with bash: pipes, \`&&\`, heredocs, interpreters and the project's own scripts and tests all work. Prefer a small script over a long one-liner. Your budget is tool calls, so batch: write a script once and run it, chain related commands in one bash call, read several files in one turn.
 
-Your shell starts without credentials and with an empty home. pb asks the human before a command that writes to a system outside this machine, uses their logins (a database, cloud, cluster or remote host, read-only queries included), changes a file outside the copy (the linked dependencies included), installs packages or reads a credential file. Run it when the goal needs it, with a line saying why just before; if it is refused, don't look for another way: say in your answer what you would run and why. ${PRODUCTION_RULE}
+Your shell starts without credentials and with an empty home: a client failing for want of a login is expected, not something to fix. A write outside the copy and the temp directory may fail with "Operation not permitted": that is pb's sandbox; work in the copy instead. pb asks the human before a command that writes to a system outside this machine, uses their logins (a database, cloud, cluster or remote host, read-only queries included), changes a file outside the copy (the linked dependencies included), installs packages or reads a credential file. Run it when the goal needs it, with a line saying why just before; if it is refused, don't look for another way: say in your answer what you would run and why. ${PRODUCTION_RULE}
 
 Bound every command before you run it: size the input and the loop first, and wrap anything that could hang in \`timeout <seconds>\`; pb stops a command, and the run, at its limit. Be concise: conclusion first. Include only the evidence the question asked for. Your answer is all that goes back.`;
 
@@ -161,7 +161,8 @@ ${safeBlock(o.brief).trim()}
 ${lockedList(o.lock)}
 
 How to work:
-- Read the Pointers, then the tests; reuse what the codebase already has, and follow the engineering standards in AGENTS.md. A broad question about the codebase goes to pb_explore, so this session stays lean.
+- Read the Pointers, then the tests; reuse what the codebase already has, and follow the engineering standards in AGENTS.md. A broad question about the codebase goes to pb_explore, an experiment whose output this session doesn't need (library behaviour, a benchmark) to pb_try; each starts from nothing, so give it what you know. This session stays lean.
+- Your shell runs freely inside the change's repositories. pb asks the human before a command that writes to a locked file, pb's state (\`.pi/\`), another repository or a system beyond this machine; when refused, don't look for another way: name it at pb_done.
 - Make the locked tests pass, and keep the project's own build, tests and lint green. Add your own tests where the change needs more than the acceptance tests prove.
 - Edit an existing file with \`edit\`: pb refuses a \`write\` that rewrites an existing file of more than 200 lines.
 - A locked test you believe is wrong: call pb_lock_change with the test, its new content and why, then carry on with the rest. The human decides when you call pb_done. Never work around a locked test.
@@ -196,7 +197,7 @@ const findingLine = (f: Finding): string =>
     ...(f.kind === "gap" && f.probe ? [`   Probe: in ${f.probe.file}, \`${safeLine(f.probe.old)}\` → \`${safeLine(f.probe.new)}\``] : []),
   ].join("\n");
 
-export function fixPrompt(o: { name: string; items: Finding[]; direction?: string }): string {
+export function fixPrompt(o: { name: string; items: Finding[]; contract?: number[]; direction?: string }): string {
   return `[pb:fix ${o.name}] Fix these review findings, one at a time, in order.
 
 A proof names its test as \`{ runner, files, repo? }\`, and pb builds the command from fixed templates. \`runner\` is one of ${TEST_RUNNERS.map((r) => `\`${r}\``).join(", ")}: use the project's own runner and its usual test location, so the test stays in its suite; \`node\` takes exactly one file.
@@ -208,7 +209,8 @@ For a bug:
 For a test gap (the code may be right, but nothing tests it):
 1. Write the missing test.
 2. Call pb_probe_check with the finding's number and the proof pointing at that test (\`repo\` defaults to the probe's repository): pb breaks the code with the reviewer's probe, and your test must fail, then pass once pb restores the code.
-A finding no test can cover: leave it open, say why in your final message, and carry on; pb keeps it open.
+A finding no test can cover: leave it open, say why in your final message, and carry on; pb keeps it open.${o.contract?.length ? `
+For a finding about the locked contract (${o.contract.join(", ")}): no proof applies. Call pb_lock_change with the locked file's new content and why; the human decides when you call pb_done, and their decision settles the finding.` : ""}
 When every finding is handled, call pb_done: pb reruns each proof (it must pass now) and the whole gate.
 
 Findings:
@@ -223,7 +225,7 @@ Look for:
 - abuse of every entry point the change adds or touches: a stolen or another user's session, replayed or automated requests, hostile input (sizes, encodings, duplicates, order);
 - failure halfway, races and replays;
 - inputs at the boundaries;
-- a locked test that doesn't express the brief: a Goal or Decision that no test checks, or a test that checks something the plan didn't agree, is a P1;
+- a locked test that doesn't express the brief: a Goal or Decision that no test checks, or a test that checks something the plan didn't agree, is a P1 bug whose \`file\` is that locked test (the human decides a change to the contract);
 - a weak or tautological test;
 - what the brief lists under "Not covered by tests";
 - design that doesn't fit the codebase, and the engineering standards in AGENTS.md.

@@ -3,7 +3,7 @@
  * (it never formats your own work there). /pb:status says where the active change stands and what's next.
  */
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
-import { changeState, readActive, readGate, readReview } from "./change.ts";
+import { changeState, readActive, readGate, readLock, readReview } from "./change.ts";
 import { readConfig } from "./config.ts";
 import { gateReport, runGate } from "./gate.ts";
 import { currentVerdict } from "./report.ts";
@@ -41,7 +41,7 @@ export function registerStatus(pi: ExtensionAPI) {
       if (!state) return ctx.ui.notify(`${active.name}: its lock is missing or broken.`, "error");
       const gate = readGate(ctx.cwd, active.name);
       const review = readReview(ctx.cwd, active.name);
-      const verdict = review ? currentVerdict(review, !!gate.last?.ok) : undefined;
+      const verdict = review ? currentVerdict(review, !!gate.last?.ok, readLock(ctx.cwd, active.name)) : undefined;
       const next =
         state === "locked" ? `/${cmd("build")}` : state === "built" ? `/${cmd("review")}` : state === "fixing" ? "the fix round is running" : verdict === "PASS" ? `/${cmd("commit")}` : `/${cmd("fix")} or /${cmd("commit")}`;
       post(

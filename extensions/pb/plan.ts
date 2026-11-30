@@ -19,9 +19,9 @@ import { PLANNER_SECTION, approachPrompt, planPrompt, plannerSection } from "./p
 import { Type } from "./schema.ts";
 import { cmd, dispatchAfterRun, hasRole, post, requireRole, sessionOf } from "./session.ts";
 import { lockedTestCommand } from "./test-spec.ts";
-import { EXECUTION_TOOLS, commandCap, commandRisk } from "./shell-rules.ts";
+import { Decisions, EXECUTION_TOOLS, commandCap, commandRisk } from "./shell-rules.ts";
 import { stackCommands } from "./stack.ts";
-import { testsFailed } from "./test-reports.ts";
+import { cannotLoad, testsFailed } from "./test-reports.ts";
 import { type Located, type Repo, PROJECT, absolutePath, changedFiles, locate, parseShownPath, projectRepo, repoByName, shownPath, siblingRepo, siblingRepos, snapshot, treeId, writableIn } from "./workspace.ts";
 
 const MAX_TEST_FILES = 12;
@@ -298,6 +298,7 @@ export function registerPlan(pi: ExtensionAPI) {
     return tree ? [[r.name, tree] as const] : [];
   }));
 
+  const decisions = new Decisions();
   pi.on("tool_call", async (e, ctx) => {
     if (!hasRole(readActive(ctx.cwd), sessionOf(ctx), "planning")) return;
     const ev = e as { toolName: string; toolCallId?: string; input: Record<string, unknown> };
@@ -309,9 +310,9 @@ export function registerPlan(pi: ExtensionAPI) {
     // The shell is for looking and measuring: a command that changes something outside the temp directory, or
     // reaches beyond this machine, is put to the human first. A heuristic, so every command is also measured after.
     const command = String(ev.input.command ?? "");
-    const risk = commandRisk(command, { cwd: ctx.cwd, writable: writableIn([os.tmpdir()], [projectRepo(ctx.cwd), ...siblingRepos(ctx.cwd)].map((r) => r.root)), installs: true, credentials: false });
+    const risk = commandRisk(command, { cwd: ctx.cwd, writable: writableIn([os.tmpdir()], [projectRepo(ctx.cwd), ...siblingRepos(ctx.cwd)].map((r) => r.root)), installs: true, credentials: false, env: process.env });
     if (risk) {
-      const choice = ctx.hasUI ? await ctx.ui.select(`While planning, Pi wants to run ${risk.reason}:\n\n${command}`, [RUN_IT, REFUSE_IT]) : undefined;
+      const choice = ctx.hasUI ? await decisions.decide(sessionOf(ctx) ?? "", risk, command, () => ctx.ui.select(`While planning, Pi wants to run ${risk.reason}:\n\n${JSON.stringify(command)}`, [RUN_IT, REFUSE_IT])) : undefined;
       if (choice !== RUN_IT) return { block: true, reason: `The human did not approve ${risk.reason}. Planning looks and measures; say what you would run and why, or put it in a pb_try experiment.` };
     }
     const { config } = readConfig(ctx.cwd);
@@ -438,6 +439,8 @@ export function registerPlan(pi: ExtensionAPI) {
           const command = lockedTestCommand(t.at.rel)!;
           const r = await runTests(argvCommand(command.command, command.argv), t.at.repo, config.gateTimeoutSec, signal);
           if (r.result.timedOut || r.result.aborted) throw new Error(`Not locked: \`${command.command}\` ${r.result.timedOut ? "timed out" : "was stopped"}${t.at.repo.name === PROJECT ? "" : ` in ${t.at.repo.name}`}, which proves nothing about the test. Make it run quickly, then call pb_lock again.`);
+          const broken = cannotLoad(r.result.output, t.at.rel);
+          if (broken) throw new Error(`Not locked: ${t.shown} can't run under \`node ${t.at.rel}\`: ${broken}. An acceptance test must load and fail on what it asserts; fix it (plain JavaScript, or TypeScript Node can strip), then call pb_lock again.`);
           if (!testsFailed(r.result, r.failures)) passing.push(t.shown);
         }
         const rounds = (active.lockRounds ?? 0) + (passing.length ? 1 : 0);

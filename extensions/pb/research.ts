@@ -8,7 +8,7 @@ import { EXPLORER_SYSTEM, TRY_SYSTEM, explorerBrief, tryBrief } from "./prompts.
 import { type Dialog, type RunResult, runFresh } from "./runner.ts";
 import { Type } from "./schema.ts";
 import { TRY_GUARD_ENV, TRY_GUARD_EXTENSION, type TryGuardSettings } from "./try-guard.ts";
-import { git, projectRepo, siblingRepos } from "./workspace.ts";
+import { git, linkInstalls, projectRepo, siblingRepos } from "./workspace.ts";
 
 /** No streamed token, no event and no command running for this long: the model server is hung, not slow. */
 const HUNG_MS = 10 * 60 * 1000;
@@ -75,8 +75,7 @@ export async function privateWorkspace(cwd: string, signal?: AbortSignal): Promi
       if (signal?.aborted) throw new Error("The experiment was stopped before its scratch copy was ready.");
       scratchRepo(copy);
       // Linked after the scratch commit, so the install is neither copied nor committed into the scratch repo.
-      const installed = path.join(real, "node_modules");
-      if (fs.existsSync(installed)) await fs.promises.symlink(installed, path.join(copy, "node_modules"), "dir");
+      linkInstalls(real, copy);
     }
   } catch (e) {
     await fs.promises.rm(root, { recursive: true, force: true });
@@ -141,8 +140,8 @@ export function registerResearch(pi: ExtensionAPI) {
     name: "pb_explore",
     label: "Explore",
     description:
-      "Answer a question about the code from a separate, read-only context and get back only the answer: where things live, how a similar feature is built, the conventions, what calls what. Use it for broad or multi-file questions when you need the conclusion; when you know the 1-3 files, read them yourself. Several calls can run in parallel.",
-    parameters: Type.Object({ question: Type.String({ description: "what to find out, specific enough to answer in a short report" }) }),
+      "Answer a question about the code from a separate, read-only context and get back only the answer: where things live, how a similar feature is built, the conventions, what calls what. Use it for broad or multi-file questions when you need the conclusion; when you know the 1-3 files, read them yourself. It sees only the question, not this conversation: say what you already know (paths, names) and what the answer will decide. One question per call; several calls run in parallel.",
+    parameters: Type.Object({ question: Type.String({ description: "what to find out, self-contained: what you already know and what the answer decides, specific enough to answer in a short report" }) }),
     executionMode: "parallel",
     async execute(_id, params, signal, onUpdate, ctx) {
       const { config } = readConfig(ctx.cwd);
@@ -173,8 +172,8 @@ export function registerResearch(pi: ExtensionAPI) {
     name: "pb_try",
     label: "Try",
     description:
-      "Settle a question by running code in a fresh context: library behaviour or limits, performance, how the project's own code or tests behave, a query. The trier writes and runs scripts in a scratch copy of the workspace with the installed dependencies linked in, and back come Commands, Result and Conclusion. It asks the human before a write to a system outside this machine, a command using their logins (a database, cloud or cluster), or a change outside the copy. Bound the goal: a run gets maxResearchSteps tool calls (40 by default) and one wall clock (tryTimeoutSec, 1 hour by default). Several calls can run in parallel.",
-    parameters: Type.Object({ goal: Type.String({ description: "the question to settle by running code, specific enough to settle in one go" }) }),
+      "Settle a question by running code in a fresh context: library behaviour or limits, performance, how the project's own code or tests behave, a query. The trier writes and runs scripts in a scratch copy of the workspace with the installed dependencies linked in, and back come Commands, Result and Conclusion. It asks the human before a write to a system outside this machine, a command using their logins (a database, cloud or cluster), or a change outside the copy. It sees only the goal, not this conversation: say what you already know (paths, the hypothesis, the commands that matter) and what the result will decide. Bound the goal: a run gets maxResearchSteps tool calls (40 by default) and one wall clock (tryTimeoutSec, 1 hour by default). One question per call; several calls run in parallel.",
+    parameters: Type.Object({ goal: Type.String({ description: "the question to settle by running code, self-contained: what you already know and what the result decides, specific enough to settle in one go" }) }),
     executionMode: "parallel",
     async execute(_id, params, signal, onUpdate, ctx) {
       const { config } = readConfig(ctx.cwd);

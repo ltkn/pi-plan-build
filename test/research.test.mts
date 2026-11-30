@@ -1,4 +1,5 @@
-/** pb_explore and pb_try: answers from a fresh context; pb_try's shell behind its guard, and what it changes put back. */
+/** pb_explore and pb_try: answers from a fresh context; pb_try works in a scratch copy and asks before anything risky. */
+import { execFileSync } from "node:child_process";
 import assert from "node:assert/strict";
 import * as fs from "node:fs";
 import * as os from "node:os";
@@ -6,8 +7,9 @@ import * as path from "node:path";
 import { afterEach, test } from "node:test";
 import { privateWorkspace } from "../extensions/pb/research.ts";
 import { runFresh } from "../extensions/pb/runner.ts";
-import tryGuard, { REFUSE, RUN, RUN_WITH_LOGINS, TRY_GUARD_ENV, TRY_GUARD_EXTENSION } from "../extensions/pb/try-guard.ts";
+import tryGuard, { REFUSE, RUN, RUN_WITH_LOGINS, TRY_GUARD_ENV, TRY_GUARD_EXTENSION, workingSandbox } from "../extensions/pb/try-guard.ts";
 import { setup, sh } from "./harness.mts";
+import { tempDir } from "./temp.mts";
 
 afterEach(() => {
   for (const k of ["MOCK_RUN", "MOCK_ARGS_OUT", "MOCK_GUARD_OUT", "MOCK_TRY_WRITE", "MOCK_EXPLORE_ANSWER", "MOCK_TRY_ASK", "MOCK_ASK_OUT", TRY_GUARD_ENV, "AWS_SECRET_ACCESS_KEY", "ANTHROPIC_API_KEY", "OPENAI_API_KEY", "GH_TOKEN"]) delete process.env[k];
@@ -24,7 +26,7 @@ test("explore: answers from a fresh context with read tools only, no shell and n
 });
 
 test("try: a sibling named app does not collide with the project's scratch folder", async () => {
-  const ws = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "pb-app-")));
+  const ws = fs.realpathSync(tempDir("pb-app-"));
   for (const dir of ["project", "app"]) {
     const repo = path.join(ws, dir);
     fs.mkdirSync(repo);
@@ -39,16 +41,30 @@ test("try: a sibling named app does not collide with the project's scratch folde
   }
 });
 
+test("try: the guard's private home and the tests' own folders are gone once their process exits", () => {
+  const tmp = fs.realpathSync(tempDir("pb-tmp-"));
+  const script = `import guard from ${JSON.stringify(path.resolve("extensions/pb/try-guard.ts"))}; import { tempDir } from ${JSON.stringify(path.resolve("test/temp.mts"))};
+guard({ on() {} }); tempDir("pb-made-"); if (fs.readdirSync(process.env.TMPDIR).length !== 2) process.exit(3);`;
+  execFileSync(process.execPath, ["--input-type=module", "-e", `import fs from "node:fs"; ${script}`], { env: { ...process.env, TMPDIR: tmp }, stdio: "pipe" });
+  assert.deepEqual(fs.readdirSync(tmp), [], "nothing left behind");
+});
+
 test("try: installed dependencies are linked into the scratch copy, never copied or committed", async () => {
   const t = setup();
   fs.mkdirSync(path.join(t.repo, "node_modules/pkg"), { recursive: true });
   fs.writeFileSync(path.join(t.repo, "node_modules/pkg/index.js"), "module.exports = 1;\n");
+  fs.mkdirSync(path.join(t.repo, "packages/a/node_modules/dep"), { recursive: true });
+  fs.writeFileSync(path.join(t.repo, "packages/a/package.json"), "{}\n");
+  fs.writeFileSync(path.join(t.repo, "packages/a/node_modules/dep/index.js"), "module.exports = 2;\n");
   const copy = await privateWorkspace(t.repo);
   try {
     const link = path.join(copy.project, "node_modules");
     assert.equal(fs.lstatSync(link).isSymbolicLink(), true, "the copy is bounded by source, not by installed packages");
     assert.equal(fs.realpathSync(link), fs.realpathSync(path.join(t.repo, "node_modules")), "an experiment imports what the project runs");
     assert.equal(sh(copy.project, "git ls-files node_modules").trim(), "", "the scratch commit holds no install");
+    const inner = path.join(copy.project, "packages/a/node_modules");
+    assert.equal(fs.realpathSync(inner), fs.realpathSync(path.join(t.repo, "packages/a/node_modules")), "a workspace package's install is linked too");
+    assert.equal(sh(copy.project, "git ls-files packages").trim(), "packages/a/package.json");
   } finally {
     await fs.promises.rm(copy.root, { recursive: true, force: true });
   }
@@ -138,6 +154,38 @@ test("try: the shell comes only with the guard and its settings, and the run is 
   assert.equal(args[args.indexOf("--mode") + 1], "rpc", "driven over RPC, so the guard's questions reach the human");
 });
 
+/** The command a sandbox wrapper runs, or the command itself when this machine has no working sandbox. */
+const insideSandbox = (command: string): string => {
+  const m = /\/bin\/bash'? '?-c'? ('(?:[^']|'\\'')*')$/.exec(command);
+  return m ? m[1].slice(1, -1).replaceAll("'\\''", "'") : command;
+};
+
+const sandboxed = workingSandbox([os.tmpdir()], []) !== undefined;
+
+test("try guard: what no rule names runs in an OS sandbox that cannot write to the real workspace; what the human approved runs outside it", { skip: !sandboxed && "this machine has no working sandbox-exec or bwrap" }, async () => {
+  const real = fs.realpathSync(tempDir("pb-real-ws-"));
+  fs.mkdirSync(path.join(real, "src"));
+  const scratch = fs.realpathSync(tempDir("pb-scratch-"));
+  process.env[TRY_GUARD_ENV] = JSON.stringify({ commandSec: 0, runSec: 0, protect: [real] });
+  const handlers: Record<string, (e: any, ctx: any) => any> = {};
+  tryGuard({ on: (event: string, h: (e: any, ctx: any) => any) => (handlers[event] = h) } as never);
+  const run = async (command: string, answer?: string) => {
+    const input: Record<string, unknown> = { command };
+    const ctx = { hasUI: true, ui: { select: async () => answer } };
+    assert.equal(await handlers.tool_call({ toolName: "bash", input }, ctx), undefined);
+    return execFileSync("/bin/bash", ["-c", `${String(input.command)}; echo "exit=$?"`], { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] });
+  };
+  // A script's write is invisible to the text rules: only the sandbox stops it.
+  const hidden = `node -e "require('fs').writeFileSync(process.argv[1], 'x')" ${real}/src/hidden.txt`;
+  assert.match(await run(hidden), /exit=[1-9]/);
+  assert.equal(fs.existsSync(path.join(real, "src/hidden.txt")), false, "the real workspace was not written");
+  assert.match(await run(`node -e "require('fs').writeFileSync(process.argv[1], 'x')" ${scratch}/ok.txt`), /exit=0/);
+  assert.equal(fs.readFileSync(path.join(scratch, "ok.txt"), "utf8"), "x", "the temp directory is the trier's");
+  // Named by the rules and approved by the human: it goes where they let it.
+  await run(`touch ${real}/src/approved.txt`, RUN);
+  assert.equal(fs.existsSync(path.join(real, "src/approved.txt")), true);
+});
+
 test("try guard: without settings no shell at all; with them no credentials, and no command outlasting its limit", async () => {
   const load = () => {
     const handlers: Record<string, (e: any, ctx: any) => any> = {};
@@ -154,7 +202,7 @@ test("try guard: without settings no shell at all; with them no credentials, and
   assert.equal((await call({ command: "ls" }, "powershell"))?.block, true);
   const input: Record<string, unknown> = { command: "node bench.mjs | head -5 && echo done", timeout: 600 };
   assert.equal(await call(input), undefined, "an ordinary experiment runs without a question");
-  const command = String(input.command);
+  const command = insideSandbox(String(input.command));
   assert.match(command, /^unset .*ANTHROPIC_API_KEY.*AWS_SECRET_ACCESS_KEY.*OPENAI_API_KEY.*PI_PB_TRY_GUARD.*; export .*; node bench\.mjs \| head -5 && echo done$/);
   const home = /HOME='([^']+)'/.exec(command)?.[1] ?? "";
   assert.ok(home && fs.existsSync(home) && fs.readdirSync(home).length === 0, "the command uses a fresh empty home");
@@ -166,7 +214,7 @@ test("try guard: without settings no shell at all; with them no credentials, and
 });
 
 test("try guard: a risky step is put to the human; with nobody to answer it is refused, and logins are lent only when approved", async () => {
-  const real = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "pb-real-ws-")));
+  const real = fs.realpathSync(tempDir("pb-real-ws-"));
   process.env[TRY_GUARD_ENV] = JSON.stringify({ commandSec: 0, runSec: 0, protect: [real] });
   process.env.GH_TOKEN = "gh-secret";
   const handlers: Record<string, (e: any, ctx: any) => any> = {};
@@ -177,6 +225,7 @@ test("try guard: a risky step is put to the human; with nobody to answer it is r
   const call = (input: Record<string, unknown>, toolName = "bash", ctx: unknown = human) => handlers.tool_call({ toolName, input }, ctx);
 
   assert.match((await call({ command: "git push origin main" }, "bash", { hasUI: false }))?.reason ?? "", /did not approve a push/, "headless: refused");
+  assert.equal(await call({ command: 'mkdir -p "$HOME/.cache" && touch ~/notes' }, "bash", { hasUI: false }), undefined, "$HOME is the run's private home, judged as the command will see it");
   answers.push(REFUSE);
   assert.match((await call({ command: "psql -c 'insert into t values (1)'" }))?.reason ?? "", /did not approve/);
   assert.match(asked[0], /a write through a database client[\s\S]*\[Run it with my logins\|Refuse\]/);
@@ -247,6 +296,66 @@ const scripted = (steps: object[], o: { idleMs?: number; maxToolCalls?: number; 
   process.env.MOCK_RUN = JSON.stringify(steps);
   return runFresh({ cwd: ".", role: "test", systemPrompt: "RUNNER TEST", brief: "", prompt: "", tools: ["read"], ...o }).finally(() => delete process.env.MOCK_RUN);
 };
+
+test("runner over RPC: the session is found with get_state, since Pi prints no session header in that mode", async () => {
+  const dir = fs.realpathSync(tempDir("pb-sessions-"));
+  let named: string | undefined;
+  const r = await runFresh({ cwd: ".", role: "test", systemPrompt: "You are a TRIER", brief: "", prompt: "", tools: ["read"], sessionDir: dir, onSession: (file) => (named = file), ask: async () => undefined });
+  assert.ok(r.sessionFile?.startsWith(dir), "the run's transcript is named");
+  assert.equal(named, r.sessionFile, "and announced while it runs");
+});
+
+test("runner over RPC: a run that settles before Pi answers get_state still finds its session", async () => {
+  const dir = fs.realpathSync(tempDir("pb-sessions-"));
+  process.env.MOCK_STATE_DELAY = "300";
+  try {
+    const r = await runFresh({ cwd: ".", role: "test", systemPrompt: "You are a TRIER", brief: "", prompt: "", tools: ["read"], sessionDir: dir, ask: async () => undefined });
+    assert.ok(r.sessionFile?.startsWith(dir), "the answer was waited for");
+    assert.match(r.text, /It works/);
+  } finally {
+    delete process.env.MOCK_STATE_DELAY;
+  }
+});
+
+test("runner over RPC: a question pb can't relay is cancelled at once, never left waiting", async () => {
+  process.env.MOCK_TRY_ASK = JSON.stringify({ method: "input", title: "Your name?" });
+  const out = path.join(fs.realpathSync(tempDir("pb-ask-")), "answer.json");
+  process.env.MOCK_ASK_OUT = out;
+  let asked = 0;
+  const r = await runFresh({ cwd: ".", role: "test", systemPrompt: "You are a TRIER", brief: "", prompt: "", tools: ["read"], idleMs: 5_000, ask: async () => (asked++, "x") });
+  assert.equal(r.stoppedBy, undefined, "the run went on");
+  assert.deepEqual(JSON.parse(fs.readFileSync(out, "utf8")), { type: "extension_ui_response", id: "ask-1", cancelled: true });
+  assert.equal(asked, 0);
+});
+
+test("runner over RPC: a prompt Pi handled or queued instead of starting ends the run with a reason", async () => {
+  process.env.MOCK_PROMPT_DISPOSITION = "handled";
+  try {
+    const r = await runFresh({ cwd: ".", role: "test", systemPrompt: "You are a TRIER", brief: "", prompt: "", tools: ["read"], timeoutMs: 5_000, ask: async () => undefined });
+    assert.match(r.error ?? "", /did not start \(Pi handled the prompt\)/);
+    assert.equal(r.stoppedBy, undefined, "ended at once, not by its time limit");
+  } finally {
+    delete process.env.MOCK_PROMPT_DISPOSITION;
+  }
+});
+
+test("runner: the run's clock stands still while the human answers a dialog", async () => {
+  process.env.MOCK_TRY_ASK = JSON.stringify({ method: "select", title: "pb_try wants to run a push", options: [RUN, REFUSE] });
+  const answer = (): Promise<string> => new Promise((r) => setTimeout(() => r(REFUSE), 900));
+  const r = await runFresh({ cwd: ".", role: "test", systemPrompt: "You are a TRIER", brief: "", prompt: "", tools: ["read"], timeoutMs: 400, ask: answer });
+  assert.equal(r.stoppedBy, undefined, "a slow human does not use up the run's time");
+  assert.match(r.text, /It works/);
+});
+
+test("try guard: a command's share of the run's time does not count the human's thinking", async () => {
+  process.env[TRY_GUARD_ENV] = JSON.stringify({ commandSec: 0, runSec: 3, protect: [] });
+  const handlers: Record<string, (e: any, ctx: any) => any> = {};
+  tryGuard({ on: (event: string, h: (e: any, ctx: any) => any) => (handlers[event] = h) } as never);
+  const slowHuman = { hasUI: true, ui: { select: () => new Promise((r) => setTimeout(() => r(RUN), 1500)) } };
+  const input: Record<string, unknown> = { command: "rm -rf /home/elsewhere/x" };
+  assert.equal(await handlers.tool_call({ toolName: "bash", input }, slowHuman), undefined);
+  assert.equal(input.timeout, 2, "the 1.5 s spent deciding is not taken from the command");
+});
 
 test("try: a parent's concurrent writes survive an experiment", async () => {
   const t = setup();

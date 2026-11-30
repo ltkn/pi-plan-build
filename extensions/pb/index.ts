@@ -12,7 +12,7 @@
  *   /pb:commit          commit the change, after you confirm in an editor
  *   /pb:status          where the change stands
  *   pb_explore, pb_try  questions answered from a fresh context: by reading the code, or by running code
- *                       behind a guard (no credentials, no remote writes, what it changes put back)
+ *                       in a scratch copy, asking you before anything risky, with no credentials unless you lend them
  *
  *   research.ts pb_explore and pb_try (try-guard.ts guards pb_try's shell) · plan.ts planning and pb_lock ·
  *   build.ts the build session and pb_done · gate.ts the gate · review.ts and probe.ts the review and its

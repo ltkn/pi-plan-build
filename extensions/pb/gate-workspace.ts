@@ -10,7 +10,7 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { type LockedFile, sha256 } from "./change.ts";
 import type { GateRepo } from "./gate.ts";
-import { COMMIT_ID, type Repo, git } from "./workspace.ts";
+import { COMMIT_ID, type Repo, git, linkInstalls } from "./workspace.ts";
 
 /** Report folders a build tool writes into its own root: cleared from the copy so any report found there is this run's. */
 const REPORT_DIRS = new Set(["surefire-reports", "failsafe-reports", "test-results"]);
@@ -47,55 +47,15 @@ function clearReportDirs(root: string, left = 6): void {
   }
 }
 
-/**
- * Installed dependencies are usually gitignored, so checkout-index cannot bring them into the copy. Copy a
- * bounded, read-only snapshot into it: without this, a locked test importing any npm package fails in the copy
- * although it passed when the planner ran it in the real tree.
- */
-function copyDependencies(root: string, dest: string): void {
-  const source = path.join(root, "node_modules");
-  if (!fs.existsSync(source)) return;
-  const target = path.join(dest, "node_modules");
-  fs.mkdirSync(target, { recursive: true });
-  const cap = 200 * 1024 * 1024;
-  let copied = 0;
-  const walk = (from: string, to: string, left: number) => {
-    if (left <= 0) return;
-    let entries: fs.Dirent[];
-    try {
-      entries = fs.readdirSync(from, { withFileTypes: true });
-    } catch {
-      return;
-    }
-    for (const e of entries) {
-      const src = path.join(from, e.name);
-      const dst = path.join(to, e.name);
-      try {
-        if (e.isDirectory()) {
-          fs.mkdirSync(dst, { recursive: true });
-          walk(src, dst, left - 1);
-        } else if (e.isFile()) {
-          const size = fs.statSync(src).size;
-          if (copied + size > cap) continue;
-          fs.copyFileSync(src, dst);
-          fs.chmodSync(dst, 0o444);
-          copied += size;
-        } else if (e.isSymbolicLink()) fs.symlinkSync(fs.readlinkSync(src), dst);
-      } catch {
-        // an unreadable dependency is the project's problem, not a reason to fail the gate setup
-      }
-    }
-  };
-  walk(source, target, 8);
-}
-
 /** Materialise one repository's validated commit into a fresh, safe git repo at `dest`. */
 function materialise(repo: Repo, commit: string, dest: string, index: string): void {
   if (!COMMIT_ID.test(commit)) throw new Error(`not a commit id: ${JSON.stringify(commit).slice(0, 80)}`);
   fs.mkdirSync(dest, { recursive: true });
   git(repo.root, ["read-tree", commit], { env: { GIT_INDEX_FILE: index } });
   git(repo.root, ["checkout-index", "-a", "-f"], { env: { GIT_INDEX_FILE: index, GIT_WORK_TREE: dest } });
-  copyDependencies(repo.root, dest);
+  // Installs are usually gitignored, so checkout-index cannot bring them; they are linked (every package's), not
+  // copied. An install is not part of the contract: a cache written into it changes nothing pb judges.
+  linkInstalls(repo.root, dest);
   // No git metadata is copied: a real repo's config can carry core.worktree, hooks or credential helpers that
   // would make a command in the copy act on the real workspace.
   git(dest, ["init", "-q"]);

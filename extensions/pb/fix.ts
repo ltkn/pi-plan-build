@@ -8,7 +8,7 @@
 import * as fs from "node:fs";
 import * as path from "node:path";
 import type { AgentToolResult, ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
-import { type Authority, type Finding, type Lock, type LockedFile, type ReviewState, appendLog, fixAuthority, humanAuthority, liveElsewhere, markLiveSession, readActive, readReview, sha256, writeActive, writeReview } from "./change.ts";
+import { type Authority, type Finding, type Lock, type LockedFile, type ReviewState, appendLog, fixAuthority, humanAuthority, liveElsewhere, markLiveSession, lockedFileOf, readActive, readLock, readReview, sha256, writeActive, writeReview } from "./change.ts";
 import { type CommandInput, argvCommand, commandText, runCommand, shellCommand } from "./command.ts";
 import { type Config, readConfig } from "./config.ts";
 import { isTestPath } from "./diff-checks.ts";
@@ -26,16 +26,18 @@ import { absolutePath, changedFiles, isRepoName, isShownPath, parseShownPath, re
 
 const reply = (t: string, terminate = false): AgentToolResult<undefined> => ({ content: [{ type: "text", text: t }], details: undefined, ...(terminate ? { terminate: true } : {}) });
 
-/** What the auto-fix round takes on: P0/P1 bugs and confirmed gaps of any severity. */
-export const autoFixItems = (findings: Finding[]): number[] =>
-  findings.filter((f) => f.status === "open" && (f.kind === "gap" ? f.probeOutcome === "confirmed" : f.priority !== "P2")).map((f) => f.id);
+/** What the auto-fix round takes on: P0/P1 bugs and confirmed gaps of any severity, except findings about the contract. */
+export const autoFixItems = (findings: Finding[], lock: Lock): number[] =>
+  findings.filter((f) => f.status === "open" && !lockedFileOf(f, lock) && (f.kind === "gap" ? f.probeOutcome === "confirmed" : f.priority !== "P2")).map((f) => f.id);
 
 export function startFixRound(cwd: string, name: string, review: ReviewState, items: number[], authority: Authority, direction?: string): string {
+  const lock = readLock(cwd, name);
   const next: ReviewState = { ...review, fixRound: { status: "running", attempts: 0, items, ...(direction ? { direction } : {}) } };
   for (const f of next.findings) if (items.includes(f.id)) delete f.proof;
   writeReview(cwd, name, next, authority);
   appendLog(cwd, { type: "fix-round", change: name, items });
-  return fixPrompt({ name, items: next.findings.filter((f) => items.includes(f.id)), direction });
+  const round = next.findings.filter((f) => items.includes(f.id));
+  return fixPrompt({ name, items: round, contract: lock ? round.flatMap((f) => (lockedFileOf(f, lock) ? [f.id] : [])) : [], direction });
 }
 
 /** A proof: the fixer names a runner and test files; pb renders the argv from fixed templates. */
@@ -94,6 +96,8 @@ function roundFinding(ctx: ExtensionContext, id: number, kind: Finding["kind"]) 
   if (review?.fixRound?.status !== "running") throw new Error("No fix round is running.");
   const finding = review.findings.find((f) => f.id === id);
   if (!finding || !review.fixRound.items.includes(id)) throw new Error(`Finding ${id} is not one of this round's (${review.fixRound.items.join(", ")}).`);
+  const locked = lockedFileOf(finding, change.lock);
+  if (locked) throw new Error(`Finding ${id} is about the locked ${locked}: no proof applies. Call pb_lock_change with its new content and why; the human decides when you call pb_done.`);
   if (finding.kind !== kind) throw new Error(`Finding ${id} is a ${finding.kind === "bug" ? "bug: prove it with pb_red" : "test gap: prove it with pb_probe_check"}.`);
   return { change, review, finding };
 }
@@ -209,7 +213,21 @@ export async function finishFixRound(pi: ExtensionAPI, ctx: ExtensionContext, o:
   const review = readReview(ctx.cwd, o.name)!;
   const round = review.fixRound!;
   const missing: string[] = [];
+  const lock = readLock(ctx.cwd, o.name);
   for (const f of review.findings.filter((x) => round.items.includes(x.id))) {
+    // A finding about the contract is settled by the human's decision on a change to that file, made in this round.
+    const locked = lock ? lockedFileOf(f, lock) : undefined;
+    if (locked && lock) {
+      const decided = lock.requests.filter((r) => r.path === locked && r.at >= review.at && r.status !== "pending");
+      if (decided.some((r) => r.status === "granted")) {
+        f.status = "fixed";
+        f.reason = `the human changed ${locked}`;
+      } else if (decided.length) {
+        f.status = "untested";
+        f.reason = `the human kept ${locked} as it is`;
+      } else missing.push(`${f.id}: it is about the locked ${locked}: call pb_lock_change with its new content and why; the human decides at pb_done`);
+      continue;
+    }
     if (f.proof && !proofChanged(ctx.cwd, f.proofFiles)) {
       const { command } = proofCommand(f.proof);
       const repo = repoByName(ctx.cwd, f.proofRepo ?? ".") ?? proofRepo(ctx.cwd, f);
@@ -225,11 +243,11 @@ export async function finishFixRound(pi: ExtensionAPI, ctx: ExtensionContext, o:
   round.attempts += 1;
   if (missing.length && round.attempts < o.config.maxAttempts) {
     // An unproven round item stays blocking, whatever status the reviewer gave it.
-    for (const f of review.findings) if (round.items.includes(f.id) && f.status !== "fixed") f.status = "open";
+    for (const f of review.findings) if (round.items.includes(f.id) && f.status !== "fixed" && f.status !== "untested") f.status = "open";
     writeReview(ctx.cwd, o.name, review, fixAuthority(readActive(ctx.cwd), sessionOf(ctx)));
     return reply(`The gate is green, but these findings aren't done:\n${missing.map((m) => `- ${m}`).join("\n")}\n\nFinish them, then call pb_done again.`);
   }
-  for (const f of review.findings) if (round.items.includes(f.id) && f.status !== "fixed") f.status = "left";
+  for (const f of review.findings) if (round.items.includes(f.id) && f.status !== "fixed" && f.status !== "untested") f.status = "left";
   round.status = "done";
   writeReview(ctx.cwd, o.name, review, fixAuthority(readActive(ctx.cwd), sessionOf(ctx)));
   appendLog(ctx.cwd, { type: "fix-done", change: o.name, fixed: review.findings.filter((f) => f.status === "fixed").length, left: review.findings.filter((f) => f.status === "left").length });

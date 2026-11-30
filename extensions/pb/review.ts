@@ -182,7 +182,7 @@ export function registerReview(pi: ExtensionAPI) {
       }
       status();
 
-      const verdict = verdictOf({ reported: !!parsed, gateOk: gate.ok, findings });
+      const verdict = verdictOf({ reported: !!parsed, gateOk: gate.ok, findings, lock: change?.lock });
       appendLog(ctx.cwd, {
         type: "review",
         change: change?.name,
@@ -202,7 +202,7 @@ export function registerReview(pi: ExtensionAPI) {
       }
       const state: ReviewState = { at: now(), verdict, gateOk: gate.ok, findings };
       writeReview(ctx.cwd, change.name, state, authority()!);
-      const items = autoFixItems(findings);
+      const items = autoFixItems(findings, change.lock);
       const session = sessionOf(ctx);
       if (config.autoFix && gate.ok && items.length && session && change.active.build === session) {
         post(pi, [`**pb · review of ${change.name} — ${verdict}**: ${findings.length} finding${findings.length === 1 ? "" : "s"}. Fixing ${items.join(", ")} now, each with a proof.`, "", ...findingsReport(findings)].join("\n"));

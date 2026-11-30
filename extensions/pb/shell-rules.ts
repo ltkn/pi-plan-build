@@ -9,6 +9,11 @@
 /** Every built-in tool that executes a command; guards must cover all of them, not bash alone. */
 export const EXECUTION_TOOLS = new Set(["bash", "powershell"]);
 
+/** Characters that reorder or repaint text: a dialog that shows them raw is not one a human can approve. */
+const HIDDEN_CONTROL = /[\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F-\u009F\u00AD\u061C\u180E\u200B-\u200F\u2028\u2029\u202A-\u202E\u2060\u2066-\u2069\uFEFF]/;
+
+export const hasHiddenControl = (text: string): boolean => HIDDEN_CONTROL.test(text);
+
 /**
  * A shell line as words, with quotes and escapes removed. Operators and redirections stay as their own
  * tokens, and a substitution is flagged: a strict check must fail closed on text it cannot read plainly.
@@ -60,7 +65,7 @@ function shellCommands(command: string): ShellCommand[] {
     } else if (c === "\\" && i + 1 < command.length) {
       word += command[++i];
       hasWord = true;
-    } else if (c === "$" && (command[i + 1] === "(" || command[i + 1] === "{")) substitution = true;
+    } else if (c === "$" && command[i + 1] === "(") substitution = true;
     else if (c === "`") {
       substitution = true;
       endCommand();
@@ -212,11 +217,19 @@ function leafOf(words: string[], unknown: boolean, codeBearing: boolean): Leaf {
   return { exe, rawExe: words[0] ?? "", args, tokens, significant, redirect: words.some((w) => w === "<" || w === ">"), unknown, codeBearing };
 }
 
-/** `A=1 B=2 cmd …`: the variables set for the command, and the command itself. */
+/** Shell keywords that can stand before a command (`…; do rm -rf x; done`): the command is what follows them. */
+const KEYWORDS = new Set(["do", "then", "else", "elif", "if", "while", "until", "!", "{", "time"]);
+
+/** `A=1 B=2 cmd …` (or `then A=1 cmd …`): the variables set for the command, and the command itself. */
 function withoutAssignments(words: string[]): { words: string[]; assigned: string[] } {
   let at = 0;
-  while (at < words.length && /^[A-Za-z_][A-Za-z0-9_]*=/.test(words[at])) at++;
-  return { words: words.slice(at), assigned: words.slice(0, at).map((w) => w.slice(0, w.indexOf("="))) };
+  const assigned: string[] = [];
+  for (; at < words.length; at++) {
+    if (KEYWORDS.has(words[at])) continue;
+    if (!/^[A-Za-z_][A-Za-z0-9_]*=/.test(words[at])) break;
+    assigned.push(words[at].slice(0, words[at].indexOf("=")));
+  }
+  return { words: words.slice(at), assigned };
 }
 
 function analyze(command: string): { leaves: Leaf[]; unknown: boolean; assignment: boolean } {
@@ -313,6 +326,37 @@ const PATH_WRITERS: Record<string, "all" | "last"> = {
 const INSTALL_VERBS = new Set(["install", "i", "add", "remove", "rm", "uninstall", "un", "ci", "update", "up", "upgrade", "link", "unlink", "prune", "dedupe"]);
 const INSTALLERS = new Set(["npm", "pnpm", "yarn", "bun", "pip", "pip3", "pipx", "uv", "poetry", "gem", "cargo", "go", "brew", "apt", "apt-get", "dnf", "yum", "apk", "port", "composer"]);
 const ELEVATE = new Set(["sudo", "doas", "su", "pkexec"]);
+/** git verbs that change the working tree, the index or refs: uncommitted work in that repository can be lost. */
+const GIT_TREE_VERBS = new Set(["checkout", "switch", "reset", "clean", "stash", "restore", "rm", "mv", "commit", "merge", "rebase", "pull", "cherry-pick", "revert", "am", "apply", "worktree", "gc", "prune", "branch", "tag", "update-ref", "update-index", "read-tree", "checkout-index"]);
+/** Their read-only forms, which change nothing. */
+const GIT_READS: Record<string, (rest: string[]) => boolean> = {
+  stash: (rest) => rest[0] === "list" || rest[0] === "show",
+  worktree: (rest) => rest[0] === "list",
+  branch: (rest) => !rest.some((a) => /^-(?:[a-zA-Z]*[dDmMcCf]|-delete|-move|-copy|-force|-set-upstream-to|-unset-upstream|-edit-description)/.test(a)) && rest.every((a) => a.startsWith("-")),
+  tag: (rest) => rest.length === 0 || rest.some((a) => a === "-l" || a === "--list"),
+  apply: (rest) => rest.some((a) => a === "--check" || a === "--stat" || a === "--numstat" || a === "--summary") && !rest.includes("--apply"),
+};
+
+/** The files `sed -i` or `perl -i` rewrites in place, or undefined when the command doesn't edit in place. */
+function inPlaceFiles(exe: string, words: string[]): string[] | undefined {
+  const isSed = exe === "sed" || exe === "gsed";
+  if (!isSed && exe !== "perl") return undefined;
+  const flags = words.filter((w) => w.startsWith("-") && !w.startsWith("--"));
+  if (!flags.some((w) => /^-[A-Za-z]*i/.test(w)) && !words.some((w) => w.startsWith("--in-place"))) return undefined;
+  const operands: string[] = [];
+  let scriptGiven = false;
+  for (let i = 0; i < words.length; i++) {
+    const w = words[i];
+    // BSD sed takes the backup suffix as its own word: `sed -i '' …`.
+    if (isSed && w === "-i" && words[i + 1] === "") i++;
+    else if (isSed ? ["-e", "-f", "--expression", "--file"].includes(w) : /^-[A-Za-z]*[eE]$/.test(w)) {
+      scriptGiven = true;
+      i++;
+    } else if (/^--(?:expression|file)=/.test(w) || (!isSed && /^-[A-Za-z]*[eE]./.test(w))) scriptGiven = true;
+    else if (!w.startsWith("-")) operands.push(w);
+  }
+  return scriptGiven ? operands : operands.slice(1);
+}
 /** Where logins live: reading them would put a secret into the model's context and its saved transcript. */
 const CREDENTIAL_PATH = /(?:^|[/=~])\.(?:ssh|aws|azure|kube|gnupg|docker|netrc|npmrc|pypirc|pgpass|git-credentials|config\/(?:gh|gcloud|hub|op))(?:\/|$)|(?:^|\/)\.env(?:\.[\w.-]+)?$/;
 
@@ -325,6 +369,8 @@ export interface RiskContext {
   installs: boolean;
   /** ask before naming a credential file (a session whose transcript is kept apart may say no) */
   credentials: boolean;
+  /** the environment the command runs with: a plain `$NAME` in a write target is read from it, `~` from its HOME */
+  env: Readonly<Record<string, string | undefined>>;
 }
 
 export interface Risk {
@@ -332,6 +378,45 @@ export interface Risk {
   reason: string;
   /** the command acts with the user's logins: approving it means running it with them */
   needsLogins: boolean;
+}
+
+const NAME = "[A-Za-z_][A-Za-z0-9_]*";
+const PLAIN_VARIABLE = new RegExp(`\\$(?:(${NAME})|\\{(${NAME})\\})`, "g");
+/** Builtins that give a variable a value the environment doesn't hold: its first operand(s) are names. */
+const SETS_NAMES = new Set(["read", "for", "select", "getopts", "mapfile", "readarray", "unset", "let", "export", "local", "readonly", "declare", "typeset"]);
+
+/**
+ * The variables whose value pb can't take from the environment, because the command sets them itself, or every
+ * one (`"all"`) when it sources a script or uses an expansion that can assign (`${X:=…}`, `(( … ))` is caught as
+ * an assignment).
+ */
+function setInCommand(parts: ShellCommand[], command: string): Set<string> | "all" {
+  if (/\$\{(?![A-Za-z_][A-Za-z0-9_]*\})/.test(command)) return "all";
+  const names = new Set<string>();
+  for (const part of parts) {
+    const { words, assigned } = withoutAssignments(part.words);
+    for (const n of assigned) names.add(n);
+    const exe = exeOf(words);
+    if (exe === "source" || exe === ".") return "all";
+    if (SETS_NAMES.has(exe)) for (const w of words.slice(1)) {
+      const m = new RegExp(`^(${NAME})(?:\\+?=|$)`).exec(w);
+      if (m) names.add(m[1]);
+    }
+  }
+  return names;
+}
+
+/** A word with each plain `$NAME`/`${NAME}` replaced by its known value, or undefined when any can't be known. */
+function expandKnown(word: string, env: RiskContext["env"], set: Set<string> | "all"): string | undefined {
+  if (word.includes("`")) return undefined;
+  let unknown = false;
+  const out = word.replace(PLAIN_VARIABLE, (_, a: string | undefined, b: string | undefined) => {
+    const name = (a ?? b)!;
+    const value = set === "all" || set.has(name) ? undefined : env[name];
+    if (!value) unknown = true;
+    return value ?? "";
+  });
+  return unknown || out.includes("$") ? undefined : out;
 }
 
 const resolveFrom = (cwd: string, p: string, home: string | undefined): string => {
@@ -354,11 +439,14 @@ const resolveFrom = (cwd: string, p: string, home: string | undefined): string =
  * an install, privilege elevation, a script piped into a shell, or a credential file. A heuristic over shell
  * text, never a sandbox: it names the obvious so the human sees it, and everything else stays the caller's trust.
  */
-export function commandRisk(command: string, o: RiskContext, home = process.env.HOME): Risk | undefined {
+export function commandRisk(command: string, o: RiskContext): Risk | undefined {
+  if (hasHiddenControl(command)) return { reason: "a command with hidden or control characters", needsLogins: false };
   const remote = remoteWrite(command);
   if (remote) return { reason: remote, needsLogins: true };
   const parts = shellCommands(command);
+  const set = setInCommand(parts, command);
   let cwd = o.cwd;
+  const home = o.env.HOME;
   for (const part of parts) {
     const { words, assigned } = withoutAssignments(part.words);
     // Git reads its config, credentials and target repository from these: what it then does can't be read here.
@@ -395,16 +483,53 @@ export function commandRisk(command: string, o: RiskContext, home = process.env.
         const at = args.findIndex((a) => a === "-C" || a === "--git-dir" || a === "--work-tree");
         if (at >= 0 && args[at + 1]) targets.push(args[at + 1]);
         for (const a of args) if (/^--(?:git-dir|work-tree)=/.test(a)) targets.push(a.slice(a.indexOf("=") + 1));
+        // A verb that rewrites the worktree, index or refs changes the repository it runs in (`-C`'s, already
+        // named, or the current directory's): uncommitted work there is not the command's to discard.
+        const verbAt = leaf.significant.findIndex((w) => !w.includes("="));
+        const verb = leaf.significant[verbAt];
+        if (verb && GIT_TREE_VERBS.has(verb) && !GIT_READS[verb]?.(args.slice(args.findIndex((a) => a.toLowerCase() === verb) + 1)) && at < 0) targets.push(".");
       }
+      targets.push(...(inPlaceFiles(exe, leafWords.slice(1)) ?? []));
       // Output redirection: the word after `>` is a file the command writes.
       leafWords.forEach((w, at) => {
         if (w === ">" && leafWords[at + 1] && leafWords[at + 1] !== ">" && !/^\d*$/.test(leafWords[at + 1])) targets.push(leafWords[at + 1]);
       });
-      const outside = targets.find((t) => !o.writable(resolveFrom(cwd, t, home)));
+      // A target spelled with a variable or a substitution (`rm -rf "$HOME/x"`, `cp a $(pwd)/../b`) is not the
+      // relative path it looks like; an unquoted substitution even splits the operand away from its command.
+      // A plain variable the environment holds is read from it (`$PWD` is where the command stands by then).
+      const env = { ...o.env, PWD: cwd };
+      const expanded = targets.map((t) => (/[$`]/.test(t) ? expandKnown(t, env, set) : t));
+      const unreadable = expanded.includes(undefined) || (part.substitution && (writes !== undefined || targets.length > 0 || leafWords.at(-1) === ">"));
+      if (unreadable) return { reason: "a change to a path pb cannot read", needsLogins: false };
+      const outside = targets[expanded.findIndex((t) => !o.writable(resolveFrom(cwd, t!, home)))];
       if (outside) return { reason: `a change to ${outside}, outside what this session may change`, needsLogins: false };
     }
   }
   return undefined;
+}
+
+/**
+ * The human's answers about commands, so one decision is never asked twice: the same command for the same reason
+ * in the same scope (a session, a run) gets the answer already given. A question nobody answered (no UI, a
+ * dismissed dialog) is not remembered. Concurrent identical questions share one dialog.
+ */
+export class Decisions {
+  readonly #answers = new Map<string, Promise<string | undefined>>();
+
+  decide(scope: string, risk: Risk, command: string, ask: () => Promise<string | undefined>): Promise<string | undefined> {
+    const key = `${scope}\0${risk.reason}\0${command}`;
+    const known = this.#answers.get(key);
+    if (known) return known;
+    const answer = ask().then((choice) => {
+      if (choice === undefined) this.#answers.delete(key);
+      return choice;
+    }, () => {
+      this.#answers.delete(key);
+      return undefined;
+    });
+    this.#answers.set(key, answer);
+    return answer;
+  }
 }
 
 /** A value as one POSIX shell word. */
@@ -480,20 +605,67 @@ const envMatches = (name: string, pattern: string) =>
  * its model keys: only the model's shell loses them. POSIX syntax: Pi's bash tool spawns sh everywhere.
  */
 export function scrubPrefix(env: Record<string, string | undefined>, also: string[] = [], privateHome?: string): string {
+  const { unset, set } = scrub(env, also, privateHome);
+  return `${unset.length ? `unset ${unset.join(" ")}; ` : ""}export ${Object.entries(set).map(([n, v]) => `${n}=${v === "/dev/null" ? v : shellQuote(v)}`).join(" ")}; `;
+}
+
+/** The environment a command sees behind `scrubPrefix`, so the guard judges it as it will run. */
+export function scrubbedEnv(env: Record<string, string | undefined>, also: string[] = [], privateHome?: string): Record<string, string | undefined> {
+  const { unset, set } = scrub(env, also, privateHome);
+  const out = { ...env, ...set };
+  for (const n of unset) delete out[n];
+  return out;
+}
+
+function scrub(env: Record<string, string | undefined>, also: string[], privateHome: string | undefined): { unset: string[]; set: Record<string, string> } {
   const patterns = [...DROPPED_ENV, ...also];
   // A fixed list always lags real environments; any name that says it holds a secret goes too.
   const secretName = /(?:PASS|PWD|SECRET|TOKEN|KEY|CREDENTIAL|PRIVATE|AUTH|GIT_SSH|GIT_ASKPASS|GIT_CONFIG|SSH_ASKPASS)/i;
-  const unset = Object.keys(env).filter((n) => /^[A-Za-z_][A-Za-z0-9_]*$/.test(n) && (secretName.test(n) || patterns.some((p) => envMatches(n, p))));
-  const config = privateHome
-    ? [
-        `HOME=${shellQuote(privateHome)}`,
-        `XDG_CONFIG_HOME=${shellQuote(`${privateHome}/.config`)}`,
-        `GH_CONFIG_DIR=${shellQuote(`${privateHome}/.config/gh`)}`,
-        `NPM_CONFIG_USERCONFIG=${shellQuote(`${privateHome}/.npmrc`)}`,
-        ...NEUTRALIZED_FILES.map((n) => `${n}=${shellQuote(`${privateHome}/${PRIVATE_CONFIG_FILES[n]}`)}`),
-      ]
-    : NEUTRALIZED_FILES.map((n) => `${n}=/dev/null`);
-  return `${unset.length ? `unset ${unset.sort().join(" ")}; ` : ""}export ${config.join(" ")}; `;
+  const unset = Object.keys(env).filter((n) => /^[A-Za-z_][A-Za-z0-9_]*$/.test(n) && (secretName.test(n) || patterns.some((p) => envMatches(n, p)))).sort();
+  const set: Record<string, string> = privateHome
+    ? {
+        HOME: privateHome,
+        XDG_CONFIG_HOME: `${privateHome}/.config`,
+        GH_CONFIG_DIR: `${privateHome}/.config/gh`,
+        NPM_CONFIG_USERCONFIG: `${privateHome}/.npmrc`,
+        ...Object.fromEntries(NEUTRALIZED_FILES.map((n) => [n, `${privateHome}/${PRIVATE_CONFIG_FILES[n]}`])),
+      }
+    : Object.fromEntries(NEUTRALIZED_FILES.map((n) => [n, "/dev/null"]));
+  return { unset, set };
+}
+
+/* ---------------------------------------- pb_try's sandbox ---------------------------------------- */
+
+/**
+ * An OS boundary around one shell command: it may write only under `writable`, and never under `protect` (which
+ * wins, so a real repository inside the temp directory stays out of reach). Reads and the network are left alone:
+ * the credential scrub is what keeps a command from acting as the user. macOS has `sandbox-exec`, Linux `bwrap`.
+ */
+export interface Sandbox {
+  kind: "sandbox-exec" | "bwrap";
+  /** absolute, links resolved */
+  writable: string[];
+  /** absolute, links resolved; existing paths only (bwrap mounts them) */
+  protect: string[];
+}
+
+const sbplString = (p: string) => `"${p.replace(/[\\"]/g, (c) => `\\${c}`)}"`;
+const DEVICES = ['(literal "/dev/null")', '(literal "/dev/zero")', '(literal "/dev/tty")', '(regex #"^/dev/fd/")', '(regex #"^/dev/ttys")', '(literal "/dev/dtracehelper")'];
+
+/** `command` as Pi's bash will run it, inside the sandbox. */
+export function sandboxCommand(command: string, s: Sandbox): string {
+  if (s.kind === "sandbox-exec") {
+    const profile = [
+      "(version 1)",
+      "(allow default)",
+      "(deny file-write*)",
+      `(allow file-write* ${[...s.writable.map((p) => `(subpath ${sbplString(p)})`), ...DEVICES].join(" ")})`,
+      ...(s.protect.length ? [`(deny file-write* ${s.protect.map((p) => `(subpath ${sbplString(p)})`).join(" ")})`] : []),
+    ].join("");
+    return `/usr/bin/sandbox-exec -p ${shellQuote(profile)} /bin/bash -c ${shellQuote(command)}`;
+  }
+  const args = ["bwrap", "--die-with-parent", "--ro-bind", "/", "/", "--dev", "/dev", "--proc", "/proc", ...s.writable.flatMap((p) => ["--bind", p, p]), ...s.protect.flatMap((p) => ["--ro-bind", p, p]), "--", "/bin/bash", "-c", command];
+  return args.map(shellQuote).join(" ");
 }
 
 /** What Pi's bash says when its timeout fires. */

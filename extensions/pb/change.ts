@@ -13,6 +13,7 @@ import * as crypto from "node:crypto";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { KEBAB_NAME } from "./names.ts";
+import { hasHiddenControl } from "./shell-rules.ts";
 import { type TestSpec, decodeTestSpec, lockedTestCommand } from "./test-spec.ts";
 import { COMMIT_ID, PROJECT, isRepoName, isShownPath, relOfShown, repoOfShown } from "./workspace.ts";
 import type { CheckName, CheckOutcome, GateResult } from "./gate.ts";
@@ -107,6 +108,15 @@ export interface Finding {
   proofRepo?: string;
   reason?: string;
 }
+
+/**
+ * The locked file a finding is about, when it questions the agreed contract itself (a locked acceptance test or
+ * contract fixture). Only the human changes those: such a finding is theirs to settle, never the auto-fix round's.
+ */
+export const lockedFileOf = (f: Finding, lock: Lock): string | undefined => {
+  const file = f.file?.replace(/^\.\//, "");
+  return file && [...lock.tests, ...lock.fixtureFiles].some((t) => t.path === file) ? file : undefined;
+};
 
 export type Verdict = "PASS" | "CHANGES NEEDED" | "UNVERIFIED" | "NO VERDICT";
 
@@ -204,17 +214,14 @@ const decodeRepo = (x: unknown): RepoBase | undefined =>
 const decodeOther = (x: unknown): { name: string; tree: string } | undefined =>
   isRecord(x) && isRepoName(x.name) && isCommit(x.tree) ? { name: x.name, tree: x.tree } : undefined;
 
-// No control character can smuggle a reordered/repainted dialog on read-back either (pb_lock_change rejects
-// them on write; lock.json is untrusted).
-const NO_REQUEST_CONTROL = /[\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F-\u009F\u202A-\u202E\u2066-\u2069\u2028\u2029]/;
 /** The human must see everything they approve: a lock-change proposal is capped at what the dialog shows. */
 export const MAX_REQUEST_CHARS = 12_000;
 
 const decodeRequest = (x: unknown): LockChangeRequest | undefined => {
   if (!isRecord(x) || typeof x.id !== "number" || !Number.isInteger(x.id) || x.id < 0) return undefined;
   if (!isShownPath(x.path) || !isString(x.reason) || !isString(x.content) || !isString(x.at)) return undefined;
-  if (x.reason.length > 1200 || NO_REQUEST_CONTROL.test(x.reason)) return undefined;
-  if (x.content.length > MAX_REQUEST_CHARS || NO_REQUEST_CONTROL.test(x.content)) return undefined;
+  if (x.reason.length > 1200 || hasHiddenControl(x.reason)) return undefined;
+  if (x.content.length > MAX_REQUEST_CHARS || hasHiddenControl(x.content)) return undefined;
   const status = x.status;
   if (status !== "pending" && status !== "granted" && status !== "refused") return undefined;
   return { id: x.id, path: x.path, reason: x.reason, content: x.content, status, at: x.at };

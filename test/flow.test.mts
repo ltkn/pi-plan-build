@@ -45,6 +45,25 @@ test("flow: a test that already passes goes back to the planner, and nothing it 
   assert.equal(t.active().name, undefined, "not locked");
 });
 
+test("flow: a test that cannot even load is refused at lock, not locked as red, and nothing it wrote stays", async () => {
+  const t = setup();
+  t.write("src/kind.ts", "export enum Kind { A }\n");
+  sh(t.repo, "git add -A && git commit -qm kind");
+  const errors: string[] = [];
+  t.agent.script = async (text, tool) => {
+    if (!text.startsWith("[pb:plan]")) return;
+    errors.push((await tool("pb_lock", LOCK({ tests: [{ path: "acceptance/order.mjs", content: "const = 1;\n" }] }))).error ?? "");
+    errors.push((await tool("pb_lock", LOCK({ tests: [{ path: "acceptance/kind.mts", content: 'import { Kind } from "../src/kind.ts";\nconsole.log(Kind);\n' }] }))).error ?? "");
+    errors.push((await tool("pb_lock", LOCK())).error ?? "");
+  };
+  await t.run("plan", "cancel orders");
+  assert.match(errors[0], /Not locked: acceptance\/order\.mjs can't run under `node acceptance\/order\.mjs`: SyntaxError: Unexpected token/);
+  assert.match(errors[1], /Not locked: acceptance\/kind\.mts can't run .*(?:ERR_UNSUPPORTED_TYPESCRIPT_SYNTAX|ERR_UNKNOWN_FILE_EXTENSION)/);
+  assert.equal(fs.existsSync(path.join(t.repo, "acceptance/kind.mts")), false, "rolled back");
+  assert.equal(errors[2], "", "a test that loads and fails on what it asserts still locks");
+  assert.equal(t.active().name, "order-cancel");
+});
+
 test("flow: planning has a shell to look and measure; a command that would change the project is asked first, and what one changed is named", async () => {
   const t = setup();
   const seen: { log?: string; refused?: string; approved?: string } = {};
@@ -61,6 +80,54 @@ test("flow: planning has a shell to look and measure; a command that would chang
   assert.equal(t.read("src/order.mjs"), "export function cancel(order) {\n  return order;\n}\n");
   assert.equal(t.selectTitles.length, 2, "only the two writes were asked about");
   assert.match(seen.approved ?? "", /\[pb\] This command changed files in the workspace: README\.md\./);
+});
+
+test("flow: planning asks once about a command; the same command again gets the same answer", async () => {
+  const t = setup();
+  t.answers.select.push("Run it", "Refuse");
+  const results: { text: string; blocked?: string }[] = [];
+  t.agent.script = async (text, tool) => {
+    if (!text.startsWith("[pb:plan]")) return;
+    for (const command of ["echo note >> README.md", "echo note >> README.md", "echo x > src/order.mjs", "echo x > src/order.mjs"]) results.push(await tool("bash", { command }));
+  };
+  await t.run("plan", "cancel orders");
+  assert.equal(t.selectTitles.length, 2, "two commands, two questions");
+  assert.equal(results[1].blocked, undefined, "approved once, run again");
+  assert.match(results[3].blocked ?? "", /did not approve/, "refused once, refused again");
+  assert.match(t.read("README.md"), /note\nnote\n$/);
+});
+
+test("flow: a planning git command that would discard the human's uncommitted work is asked first", async () => {
+  const t = setup();
+  t.write("src/order.mjs", "// the human's unsaved idea\n");
+  t.answers.select.push("Refuse", "Refuse");
+  const blocked: string[] = [];
+  t.agent.script = async (text, tool) => {
+    if (!text.startsWith("[pb:plan]")) return;
+    blocked.push((await tool("bash", { command: "git checkout -- src/order.mjs" })).blocked ?? "");
+    blocked.push((await tool("bash", { command: "sed -i.bak s/idea/nothing/ src/order.mjs" })).blocked ?? "");
+  };
+  await t.run("plan", "cancel orders");
+  for (const reason of blocked) assert.match(reason, /did not approve a change to/);
+  assert.equal(t.read("src/order.mjs"), "// the human's unsaved idea\n", "the human's edit survives");
+});
+
+test("flow: planning refuses a command hidden behind bidi overrides, and shows a dialog's command escaped", async () => {
+  const t = setup();
+  const hidden = "echo ok\u202e hsup tig";
+  const quoted = 'echo x > "/etc/hosts"';
+  t.answers.select.push("Refuse", "Refuse");
+  let blocked = "";
+  t.agent.script = async (text, tool) => {
+    if (!text.startsWith("[pb:plan]")) return;
+    blocked = (await tool("bash", { command: hidden })).blocked ?? "";
+    await tool("bash", { command: quoted });
+  };
+  await t.run("plan", "cancel orders");
+  assert.match(blocked, /did not approve a command with hidden or control characters/);
+  assert.match(t.selectTitles[0] ?? "", /hidden or control characters/);
+  assert.ok(t.selectTitles[1]?.includes(JSON.stringify(quoted)), "quotes are visible in the dialog");
+  assert.equal(t.selectTitles[1]?.includes(quoted), false, "the raw command is not shown");
 });
 
 test("flow: a rejected lock leaves a file someone added in its new folder alone", async () => {
@@ -286,7 +353,7 @@ test("flow: a lock interrupted before it was saved leaves no test file behind on
 
 test("flow: a sibling changed behind the gate's back is named and blocks the gate", async () => {
   process.env.MOCK_REVIEW = "[]";
-  const t = setup({ sibling: true });
+  const t = setup({ sibling: true, ui: false });
   await planAndLock(t, async (text, tool) => {
     if (!text.startsWith("[pb:build")) return;
     // Behind pb's back: a script's write is not something the shell rule can see.

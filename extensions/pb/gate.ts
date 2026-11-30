@@ -17,7 +17,7 @@ import { safeBlock, safeLine } from "./markdown.ts";
 import { lockedTestCommand } from "./test-spec.ts";
 import { stackCommands } from "./stack.ts";
 import { type TestFailure, type TestReport, expectsReport, failureLines, testsFailed, withReport } from "./test-reports.ts";
-import { type Repo, absolutePath, changedFiles, parseShownPath, projectRepo, relOfShown, repoOfShown, shownPath, siblingRepos, snapshot, treeId } from "./workspace.ts";
+import { type Repo, absolutePath, changedFiles, parseShownPath, projectRepo, relOfShown, repoByName, repoOfShown, shownPath, siblingRepos, snapshot, treeId } from "./workspace.ts";
 
 export type CheckName = "lock" | "contract fixtures" | "format" | "build" | "locked tests" | "tests" | "lint" | "analyzer";
 
@@ -102,6 +102,28 @@ export async function runTests(command: CommandInput, repo: Repo, timeoutSec: nu
   }
 }
 
+/** The command inputs (a package's test script) that no longer hold what was locked, with their bytes' hash now. */
+export function changedCommandInputs(cwd: string, lock: Lock, repoName?: string): { path: string; sha256?: string }[] {
+  return lock.commandInputs.filter((f) => repoName === undefined || repoOfShown(f.path) === repoName).flatMap((f) => {
+    const repo = repoByName(cwd, repoOfShown(f.path));
+    const script = repo && path.basename(f.path) === "package.json" ? packageScript(repo.root, "test") : undefined;
+    if (script !== undefined && sha256(script) === f.sha256) return [];
+    return [{ path: f.path, ...(script === undefined ? {} : { sha256: sha256(script) }) }];
+  });
+}
+
+/**
+ * What only the human can settle in a red gate: a repository outside the change that changed, a locked file or
+ * command input that no longer holds what was agreed, or contract fixtures that drifted. The builder may not touch
+ * any of them, so a retry would only spend an attempt; each line says what is wrong.
+ */
+export function humanOnly(r: GateResult): string[] {
+  return [
+    ...r.unattributed.map((name) => `${name} changed during the build, outside the change`),
+    ...r.checks.filter((c) => c.status === "failed" && (c.check === "lock" || c.check === "contract fixtures")).map((c) => `${repoLabel(c.repo)}${c.check}: ${c.detail ?? "failed"}`),
+  ];
+}
+
 const failedDetail = (r: CommandResult, failures?: TestFailure[]) =>
   failures?.length ? [`${failures.length} failing:`, ...failureLines(failures)].join("\n") : `${outcomeOf(r)}\n${outputSummary(r.output)}`;
 
@@ -148,10 +170,7 @@ export async function runGate(input: GateInput): Promise<GateResult> {
         lockedBytes.set(f.path, content.toString());
         return false;
       });
-      const brokenInputs = inputs.filter((f) => {
-        const script = path.basename(f.path) === "package.json" ? packageScript(repo.root, "test") : undefined;
-        return script === undefined || sha256(script) !== f.sha256;
-      }).map((f) => f.path);
+      const brokenInputs = lock ? changedCommandInputs(cwd, lock, repo.name).map((f) => f.path) : [];
       const bad = [...broken.map((f) => f.path), ...brokenInputs];
       checks.push({ repo: repo.name, check: "lock", status: bad.length ? "failed" : "passed", ...(bad.length ? { detail: `changed or missing: ${bad.join(", ")}. Locked files and command inputs can't change; pb_lock_change asks the human.` } : {}) });
     }

@@ -24,6 +24,9 @@ export const piAtLeast = (need: string): boolean => {
   return true;
 };
 
+/** Extension UI requests Pi doesn't wait on: status lines, widgets, titles, notices. */
+const FIRE_AND_FORGET = new Set(["notify", "setStatus", "setWidget", "setTitle", "set_editor_text"]);
+
 export interface RunOptions {
   cwd: string;
   role: string;
@@ -202,8 +205,29 @@ async function runFreshProcess(o: RunOptions): Promise<RunResult> {
       else proc.stdin.end(); // print mode reads nothing: its input is closed, as an ignored stdin was
       let timer: ReturnType<typeof setTimeout> | undefined;
       let idleTimer: ReturnType<typeof setTimeout> | undefined;
+      /** The run's file, named as soon as Pi has written it: the whole transcript, to follow while it runs. */
+      function nameSession() {
+        if (sessionNamed || !o.onSession || !o.sessionDir || !sessionId) return;
+        const file = sessionFileIn(o.sessionDir, sessionId);
+        if (!file) return;
+        sessionNamed = true;
+        o.onSession(file);
+      }
+      /** RPC: get_state asked and not yet answered, and a settle that came before its answer. */
+      let stateAsked = false;
+      let settledEarly = false;
       /** Tools that started and haven't ended: while one runs, the run is alive. */
       const running = new Set<string>();
+      /** The run's wall clock: it stands still while a dialog waits on the human, whose thinking time isn't the run's. */
+      let deadline: number | undefined;
+      let dialogs = 0;
+      let waitingSince = 0;
+      function armTime() {
+        if (timer !== undefined) clearTimeout(timer);
+        timer = undefined;
+        if (deadline === undefined || dialogs > 0 || closed) return;
+        timer = setTimeout(() => stop("time"), Math.max(0, deadline - Date.now()));
+      }
       // Hoisted so the line parser above can call it before this point in the source runs.
       function armIdle() {
         if (idleTimer !== undefined) clearTimeout(idleTimer);
@@ -225,22 +249,36 @@ async function runFreshProcess(o: RunOptions): Promise<RunResult> {
           answerDialog(ev);
           return;
         }
+        // RPC prints no session header: the session is asked for once the prompt is accepted.
+        if (rpc && ev.type === "response" && ev.id === "pb-state") {
+          const id = ev.data?.sessionId;
+          if (ev.success === true && typeof id === "string") sessionId = id;
+          nameSession();
+          stateAsked = false;
+          if (settledEarly) return end();
+        }
+        if (rpc && ev.type === "response" && ev.id === "pb-prompt" && ev.success === true) {
+          stateAsked = true;
+          send({ id: "pb-state", type: "get_state" });
+          // A prompt Pi handled or queued instead of starting is a run that never settles.
+          if (ev.data?.disposition !== undefined && ev.data.disposition !== "started") {
+            res.error = `the run did not start (Pi ${String(ev.data.disposition).slice(0, 20)} the prompt)`;
+            return end();
+          }
+        }
         if (rpc && ev.type === "response" && ev.id === "pb-prompt" && ev.success === false) {
           res.error = String(ev.error ?? "the run refused its prompt");
           return end();
         }
-        if (rpc && ev.type === "agent_settled") return end();
+        if (rpc && ev.type === "agent_settled") {
+          // A run can settle before Pi answers get_state: wait for that answer, or the session is never known.
+          if (stateAsked) settledEarly = true;
+          else return end();
+        }
         if (ev.type === "tool_execution_start") running.add(String(ev.toolCallId ?? running.size));
         if (ev.type === "tool_execution_end") running.delete(String(ev.toolCallId));
         armIdle(); // any event is a sign of life: a streamed token, a tool starting or ending, a finished message
-        // The run's file, named as soon as Pi has written it: the whole transcript, to follow while it runs.
-        if (!sessionNamed && o.onSession && o.sessionDir && sessionId && ev.type !== "message_update") {
-          const file = sessionFileIn(o.sessionDir, sessionId);
-          if (file) {
-            sessionNamed = true;
-            o.onSession(file);
-          }
-        }
+        if (ev.type !== "message_update") nameSession();
         if (ev.type === "message_update") {
           const d = ev.assistantMessageEvent;
           if ((d?.type === "text_delta" || d?.type === "thinking_delta") && typeof d.delta === "string") {
@@ -280,7 +318,7 @@ async function runFreshProcess(o: RunOptions): Promise<RunResult> {
 
       /** A dialog waits on the human: the run is alive, not hung, until it is answered. */
       function answerDialog(ev: { id?: unknown; method?: unknown; title?: unknown; message?: unknown; options?: unknown }) {
-        if (typeof ev.id !== "string" || (ev.method !== "select" && ev.method !== "confirm")) return; // fire-and-forget
+        if (typeof ev.id !== "string" || FIRE_AND_FORGET.has(String(ev.method))) return;
         const id = ev.id;
         const title = typeof ev.title === "string" ? ev.title : "";
         const dialog: Dialog | undefined =
@@ -289,8 +327,11 @@ async function runFreshProcess(o: RunOptions): Promise<RunResult> {
             : ev.method === "confirm"
               ? { method: "confirm", title, message: typeof ev.message === "string" ? ev.message : "" }
               : undefined;
+        // Any other question (input, editor, one Pi adds later) waits for an answer: it is cancelled, never left open.
         if (!dialog || !o.ask) return send({ type: "extension_ui_response", id, cancelled: true });
         running.add(`dialog:${id}`);
+        if (dialogs++ === 0) waitingSince = Date.now();
+        armTime();
         armIdle();
         o.ask(dialog)
           .then((answer) => {
@@ -301,6 +342,8 @@ async function runFreshProcess(o: RunOptions): Promise<RunResult> {
           .catch(() => send({ type: "extension_ui_response", id, cancelled: true }))
           .finally(() => {
             running.delete(`dialog:${id}`);
+            if (--dialogs === 0 && deadline !== undefined) deadline += Date.now() - waitingSince;
+            armTime();
             armIdle();
           });
       }
@@ -382,7 +425,10 @@ async function runFreshProcess(o: RunOptions): Promise<RunResult> {
         if (o.signal.aborted) onAbort();
         else o.signal.addEventListener("abort", onAbort, { once: true });
       }
-      if (o.timeoutMs && o.timeoutMs > 0 && !o.signal?.aborted) timer = setTimeout(() => stop("time"), o.timeoutMs);
+      if (o.timeoutMs && o.timeoutMs > 0 && !o.signal?.aborted) {
+        deadline = Date.now() + o.timeoutMs;
+        armTime();
+      }
       armIdle();
     });
   } finally {

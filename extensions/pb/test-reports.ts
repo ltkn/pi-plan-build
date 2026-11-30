@@ -28,6 +28,27 @@ export interface TestReport {
 /** A parsed report can show failures even when the runner exits 0 (e.g. maven.test.failure.ignore). */
 export const testsFailed = (result: { ok: boolean }, failures?: readonly unknown[]): boolean => !result.ok || (failures?.length ?? 0) > 0;
 
+/** Node errors that mean a file could not be loaded at all, wherever they arise: no run of it can ever pass. */
+const LOAD_ERRORS = /\b(?:ERR_UNKNOWN_FILE_EXTENSION|ERR_UNSUPPORTED_NODE_MODULES_TYPE_STRIPPING|ERR_UNSUPPORTED_TYPESCRIPT_SYNTAX|ERR_INVALID_TYPESCRIPT_SYNTAX)\b/;
+
+/**
+ * Why `node <file>` never got to run the test, from its output, or undefined when it ran (and failed for what
+ * it asserts). A failure to parse the test file itself, or TypeScript Node can't strip, is not "red": it can never
+ * go green. A missing module or export is red on purpose: the code the test imports doesn't exist yet.
+ */
+export function cannotLoad(output: string, file: string): string | undefined {
+  const lines = output.split("\n");
+  const coded = lines.find((l) => LOAD_ERRORS.test(l));
+  if (coded) return safeLine(coded).slice(0, 300);
+  const at = lines.findIndex((l) => /^SyntaxError(?: \[\w+\])?: /.test(l));
+  if (at < 0 || /does not provide an export named/.test(lines[at])) return undefined;
+  // Node prints the failing source location first; a parse error has only Node's own frames below it.
+  const location = new RegExp(`(?:^|/)${file.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}:\\d+$`);
+  const inTestFile = lines.slice(0, at).some((l) => location.test(l.trim()));
+  const frame = lines.slice(at + 1).find((l) => /^\s+at /.test(l));
+  return inTestFile && (!frame || /\(node:internal\/|^\s+at node:internal\//.test(frame)) ? safeLine(lines[at]).slice(0, 300) : undefined;
+}
+
 const usesVitest = (command: CommandInput, root: string): boolean => {
   const text = commandText(command);
   const argv = "argv" in command ? command.argv.join(" ") : "";

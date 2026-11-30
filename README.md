@@ -63,7 +63,8 @@ In any session, two tools answer questions from a fresh context, so the session 
 **`pb_explore`** reads the code (no shell), **`pb_try`** runs code to settle a question: it writes and runs
 scripts in a scratch copy of the workspace with your installed dependencies linked in, its shell has no
 credentials, and it asks you before a write beyond this machine, a command using your logins (a read-only
-production query included), an install, or a change outside the copy. Both are bounded by work, not time: a run gets `maxResearchSteps` tool calls, and is
+production query included), an install, or a change outside the copy. On macOS (`sandbox-exec`) and on Linux
+with `bwrap`, what it runs unasked is also sandboxed: it can't write outside the copy and the temp directories. Both are bounded by work, not time: a run gets `maxResearchSteps` tool calls, and is
 stopped earlier only when it shows no sign of life for 10 minutes (a hung model server). A slow local model that
 keeps working is never cut off.
 
