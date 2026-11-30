@@ -22,6 +22,7 @@ import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { registerBuild } from "./build.ts";
 import { registerCommit } from "./commit.ts";
 import { registerFix } from "./fix.ts";
+import { forgetLiveSession, markLiveSession } from "./change.ts";
 import { recoverPendingLock, registerPlan } from "./plan.ts";
 import { recoverPendingProbe } from "./probe.ts";
 import { registerResearch } from "./research.ts";
@@ -52,12 +53,24 @@ export default function pb(pi: ExtensionAPI) {
 
   // A Pi killed mid-probe or mid-lock leaves a record of what to put back; the next session start does it.
   pi.on("session_start", (_e, ctx) => {
-    for (const note of [recoverPendingProbe(ctx.cwd), recoverPendingLock(ctx.cwd)]) if (note) ctx.ui.notify(note, "warning");
+    const session = sessionOf(ctx);
+    markLiveSession(session);
+    for (const recover of [recoverPendingProbe, recoverPendingLock]) {
+      try {
+        const note = recover(ctx.cwd, session);
+        if (note) ctx.ui.notify(note, "warning");
+      } catch (e) {
+        ctx.ui.notify(`pb recovery failed: ${String((e as Error).message).slice(0, 300)}`, "error");
+      }
+    }
   });
 
   pi.on("session_shutdown", (_e, ctx) => {
     const session = sessionOf(ctx);
-    if (session) forgetDispatch(session);
+    if (session) {
+      forgetDispatch(session);
+      forgetLiveSession(session);
+    }
     dropPrivateIndexes();
   });
 }

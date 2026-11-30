@@ -3,6 +3,21 @@
  * status is ground truth; the model's word never replaces it.
  */
 import { spawn } from "node:child_process";
+import { scrubSecrets } from "./markdown.ts";
+
+/**
+ * What pb runs. A project command (detected or configured) is trusted to use its own shell; a model-written
+ * command is parsed to argv first and never reaches a shell, so a wrapper, assignment or operator cannot
+ * survive the tool boundary.
+ */
+export type CommandInput = { shell: string } | { display: string; argv: string[]; env?: Record<string, string> };
+
+export const shellCommand = (command: string): CommandInput => ({ shell: command });
+export const argvCommand = (display: string, argv: string[], env?: Record<string, string>): CommandInput => {
+  if (!argv.length || argv.some((a) => typeof a !== "string" || a.includes("\0"))) throw new Error("a command needs a non-empty argv");
+  return { display, argv, ...(env ? { env } : {}) };
+};
+export const commandText = (command: CommandInput): string => ("shell" in command ? command.shell : command.display);
 
 export interface CommandResult {
   command: string;
@@ -17,9 +32,10 @@ export interface CommandResult {
 /** Output kept while a command runs: the head and the tail, since a failure's cause and its summary sit there. */
 const OUTPUT_LIMIT = 1_000_000;
 
-export async function runCommand(command: string, cwd: string, o: { timeoutSec: number; signal?: AbortSignal }): Promise<CommandResult> {
+export async function runCommand(command: CommandInput, cwd: string, o: { timeoutSec: number; signal?: AbortSignal }): Promise<CommandResult> {
+  const text = commandText(command);
   // An empty command would exit 0 and pass any check it stands for.
-  if (!command.trim()) throw new Error("No command to run: an empty check cannot pass.");
+  if (!text.trim()) throw new Error("No command to run: an empty check cannot pass.");
   const started = Date.now();
   const timeoutSec = o.timeoutSec > 0 ? Math.max(1, Math.floor(o.timeoutSec)) : undefined;
   let output = "";
@@ -31,8 +47,11 @@ export async function runCommand(command: string, cwd: string, o: { timeoutSec: 
   let aborted = false;
   const exitCode = await new Promise<number>((resolve) => {
     const posix = process.platform !== "win32";
-    // shell: true on purpose: these are the project's own commands (detected, configured, or approved in the lock).
-    const proc = spawn(command, { cwd, shell: true, detached: posix, stdio: ["ignore", "pipe", "pipe"] });
+    // Only a project's own command gets a shell; a model-written command was parsed to argv and runs without one.
+    const proc =
+      "shell" in command
+        ? spawn(command.shell, { cwd, shell: true, detached: posix, stdio: ["ignore", "pipe", "pipe"] })
+        : spawn(command.argv[0], command.argv.slice(1), { cwd, shell: false, detached: posix, stdio: ["ignore", "pipe", "pipe"], ...("env" in command && command.env ? { env: { ...process.env, ...command.env } } : {}) });
     let closed = false;
     const kill = (signal: NodeJS.Signals) => {
       if (closed) return;
@@ -75,7 +94,7 @@ export async function runCommand(command: string, cwd: string, o: { timeoutSec: 
       finish(1);
     });
   });
-  return { command, ok: exitCode === 0 && !timedOut && !aborted, exitCode, timedOut, aborted, output, ms: Date.now() - started };
+  return { command: text, ok: exitCode === 0 && !timedOut && !aborted, exitCode, timedOut, aborted, output, ms: Date.now() - started };
 }
 
 const SIGNAL = /(\[ERROR\]|FAIL|Tests run:.*(Failures|Errors): [1-9]|BUILD FAILURE|COMPILATION ERROR|Exception|AssertionError|expected|panicked|error\[|error:|timed out|killed|out of memory)/i;
@@ -85,7 +104,7 @@ export function outputSummary(output: string, limit = 4000): string {
   const lines = output.split(/\r?\n/);
   const hits = [...new Set(lines.filter((l) => SIGNAL.test(l)).map((l) => l.trimEnd()))].slice(0, 30);
   const tail = lines.slice(-40).join("\n");
-  const body = hits.length ? `Key lines:\n${hits.join("\n")}\n\nTail:\n${tail}` : tail;
+  const body = scrubSecrets(hits.length ? `Key lines:\n${hits.join("\n")}\n\nTail:\n${tail}` : tail);
   return body.length <= limit ? body : `${body.slice(0, limit)}\n…[cut]`;
 }
 

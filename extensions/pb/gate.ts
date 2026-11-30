@@ -6,13 +6,18 @@
  * collected, so one report — and one turn — covers them all.
  */
 import * as fs from "node:fs";
+import * as path from "node:path";
 import { type Lock, sha256, now } from "./change.ts";
-import { type CommandResult, outcomeOf, outputSummary, runCommand } from "./command.ts";
+import { type CommandInput, type CommandResult, argvCommand, commandText, outcomeOf, outputSummary, runCommand, shellCommand } from "./command.ts";
 import type { Config } from "./config.ts";
 import { type Hygiene, hygiene, weakening } from "./diff-checks.ts";
+import { gateWorkspace } from "./gate-workspace.ts";
+import { packageScript } from "./manifest.ts";
+import { safeBlock, safeLine } from "./markdown.ts";
+import { renderLockedFileCommand } from "./test-spec.ts";
 import { stackCommands } from "./stack.ts";
-import { type TestFailure, failureLines, withReport } from "./test-reports.ts";
-import { type Repo, absolutePath, changedFiles, parseShownPath, repoByName, shownPath, snapshot, treeId } from "./workspace.ts";
+import { type TestFailure, type TestReport, expectsReport, failureLines, testsFailed, withReport } from "./test-reports.ts";
+import { type Repo, absolutePath, changedFiles, parseShownPath, projectRepo, shownPath, siblingRepos, snapshot, treeId } from "./workspace.ts";
 
 export type CheckName = "lock" | "contract fixtures" | "format" | "build" | "locked tests" | "tests" | "lint" | "analyzer";
 
@@ -71,13 +76,27 @@ const readFile = (file: string) => {
   }
 };
 
-export async function runTests(command: string, repo: Repo, timeoutSec: number, signal?: AbortSignal): Promise<{ result: CommandResult; failures?: TestFailure[]; passed?: string[] }> {
-  const report = withReport(command, repo.root);
-  const started = Date.now() - 1000;
+/** `evidence` binds a report to this run: pb-owned output for vitest/pytest, a strict marker for JUnit. */
+export async function runTests(command: CommandInput, repo: Repo, timeoutSec: number, signal?: AbortSignal, evidence?: { reportDir: string; markerMs: number }): Promise<{ result: CommandResult; failures?: TestFailure[]; passed?: string[]; files?: string[]; reported: boolean; noTests: boolean }> {
+  const report = withReport(command, repo.root, evidence?.reportDir);
+  const started = evidence?.markerMs ?? Date.now() - 1000;
   try {
     const result = await runCommand(report.command, repo.root, { timeoutSec, signal });
-    const parsed = report.read(started);
-    return { result: { ...result, command }, failures: parsed?.failures, passed: parsed?.passed };
+    let parsed: TestReport | undefined;
+    try {
+      parsed = report.read(started);
+    } catch {
+      // A broken report can't fail the gate on its own: the runner's own result still decides.
+    }
+    const total = (parsed?.passed?.length ?? 0) + (parsed?.failures?.length ?? 0);
+    return {
+      result: { ...result, command: commandText(command) },
+      failures: parsed?.failures,
+      passed: parsed?.passed,
+      files: parsed?.files,
+      reported: parsed !== undefined,
+      noTests: (parsed !== undefined && total === 0) || (expectsReport(command, repo.root) && parsed === undefined),
+    };
   } finally {
     report.cleanup();
   }
@@ -91,8 +110,14 @@ export async function runGate(input: GateInput): Promise<GateResult> {
   const checks: CheckOutcome[] = [];
   const result: GateResult = { at: now(), ok: false, checks, weakening: [], blocking: [], notes: [], unattributed: [], snapshots: {} };
   const timeoutSec = config.gateTimeoutSec;
-  const locked = new Set([...(lock?.tests ?? []), ...(lock?.fixtureFiles ?? [])].map((f) => f.path));
+  const lockedFiles = [...(lock?.tests ?? []), ...(lock?.fixtureFiles ?? [])];
+  const locked = new Set(lockedFiles.map((f) => f.path));
+  const lockedBytes = new Map<string, string>();
+  /** Everything validated before the first command: no later command can change what these describe. */
+  const prepared: { repo: Repo; base: string; validated: string; changed: string[]; stack: ReturnType<typeof stackCommands> }[] = [];
 
+  // Phase 1 — formatting is pb's own action, in the real tree. Validation and snapshots follow it; from here
+  // on no gate command touches the real tree.
   for (const { repo, base } of input.repos) {
     const progress = (what: string) => input.onProgress?.(`${repo.name === "." ? "" : `${repo.name} · `}${what}`);
     const stack = stackCommands(repo.root, repo.name, config);
@@ -107,78 +132,132 @@ export async function runGate(input: GateInput): Promise<GateResult> {
       for (const command of commands) {
         progress("formatting");
         // A formatter's own complaint isn't the change's failure: lint judges what's left.
-        await runCommand(command, repo.root, { timeoutSec, signal });
+        await runCommand(shellCommand(command), repo.root, { timeoutSec, signal });
         checks.push({ repo: repo.name, check: "format", command, status: "passed" });
       }
     }
 
     const files = lockedIn(lock, repo.name);
-    if (files.length) {
+    const inputs = (lock?.commandInputs ?? []).filter((f) => repoOfShown(f.path) === repo.name);
+    if (files.length || inputs.length) {
       const broken = files.filter((f) => {
         const at = parseShownPath(cwd, f.path);
         const content = at ? readFile(absolutePath(at)) : undefined;
-        return !content || sha256(content) !== f.sha256;
+        if (!content || sha256(content) !== f.sha256) return true;
+        lockedBytes.set(f.path, content.toString());
+        return false;
       });
-      checks.push({ repo: repo.name, check: "lock", status: broken.length ? "failed" : "passed", ...(broken.length ? { detail: `changed or missing: ${broken.map((f) => f.path).join(", ")}. Locked files can't change; pb_lock_change asks the human.` } : {}) });
+      const brokenInputs = inputs.filter((f) => {
+        const script = path.basename(f.path) === "package.json" ? packageScript(repo.root, "test") : undefined;
+        return script === undefined || sha256(script) !== f.sha256;
+      }).map((f) => f.path);
+      const bad = [...broken.map((f) => f.path), ...brokenInputs];
+      checks.push({ repo: repo.name, check: "lock", status: bad.length ? "failed" : "passed", ...(bad.length ? { detail: `changed or missing: ${bad.join(", ")}. Locked files and command inputs can't change; pb_lock_change asks the human.` } : {}) });
     }
-
-    const run = async (check: CheckName, command: string | null, tests = false): Promise<boolean> => {
-      if (!command) {
-        checks.push({ repo: repo.name, check, status: "not configured" });
-        return true;
-      }
-      progress(`${check}: ${command}`);
-      const { result: r, failures } = tests ? await runTests(command, repo, timeoutSec, signal) : { result: await runCommand(command, repo.root, { timeoutSec, signal }), failures: undefined };
-      checks.push({ repo: repo.name, check, command, status: r.ok ? "passed" : "failed", ...(r.ok ? {} : { detail: failedDetail(r, failures), ...(failures?.length ? { failures } : {}) }) });
-      return r.ok;
-    };
-
-    const built = await run("build", stack.build);
-    if (!built) {
-      for (const check of ["locked tests", "tests", "lint"] as const) checks.push({ repo: repo.name, check, status: "skipped", detail: "the build failed" });
-    } else {
-      const lockCommand = lock?.commands.find((c) => c.repo === repo.name)?.command;
-      if (lockCommand) await run("locked tests", lockCommand, true);
-      if (stack.test !== lockCommand) await run("tests", stack.test, true);
-      await run("lint", stack.lint);
-    }
-
-    const current = snapshot(repo, "pb: gate");
-    if (!current) throw new Error(`pb could not snapshot ${repo.name}`);
-    result.snapshots[repo.name] = current;
-    const final = changedFiles(repo, base, current).filter((f) => !STATE_PATH.test(f));
-    const analyzable = final.filter((f) => fs.existsSync(`${repo.root}/${f}`));
-    for (const a of stack.analyzersFor(analyzable)) {
-      progress(a.name);
-      const r = await runCommand(a.command, repo.root, { timeoutSec, signal });
-      checks.push({ repo: repo.name, check: "analyzer", command: a.command, status: r.ok ? "passed" : "failed", ...(r.ok ? {} : { detail: `${a.name} ${outcomeOf(r)}\n${outputSummary(r.output)}` }) });
-    }
-    result.weakening.push(...weakening(repo, base, current, final));
-    const h: Hygiene = hygiene(repo, base, current, final, input.brief);
-    result.blocking.push(...h.blocking);
-    result.notes.push(...h.notes);
+    result.snapshots[repo.name] = first;
+    prepared.push({ repo, base, validated: first, changed, stack });
   }
 
   for (const fixture of lock?.fixtures ?? []) {
-    const read = (shown: string) => {
-      const at = parseShownPath(cwd, shown);
-      return at ? readFile(absolutePath(at)) : undefined;
-    };
-    const source = read(fixture.source);
+    const source = lockedBytes.get(fixture.source);
     const differ = fixture.copies.filter((c) => {
-      const copy = read(c);
-      return !source || !copy || !copy.equals(source);
+      const copy = lockedBytes.get(c);
+      return source === undefined || copy === undefined || copy !== source;
     });
     if (differ.length) checks.push({ repo: repoOfShown(fixture.source), check: "contract fixtures", status: "failed", detail: `${differ.join(", ")} differ from ${fixture.source}: both sides of the contract must use the same fixture` });
     else checks.push({ repo: repoOfShown(fixture.source), check: "contract fixtures", status: "passed" });
   }
 
-  for (const other of lock?.others ?? []) {
-    const repo = repoByName(cwd, other.name);
-    if (repo && treeId(repo) !== other.tree) result.unattributed.push(other.name);
+  // A repository that differs from what pb recorded at lock time is not part of the change: the human must
+  // decide to add it. This is measured from the workspace, not from which tool the builder happened to use.
+  if (lock) {
+    const recorded = new Map((lock?.others ?? []).map((o) => [o.name, o.tree]));
+    const inChange = new Set((lock?.repos ?? []).map((r) => r.name));
+    for (const repo of [projectRepo(cwd), ...siblingRepos(cwd)]) {
+      if (inChange.has(repo.name)) continue;
+      const tree = treeId(repo);
+      if (tree === undefined) continue;
+      if (recorded.get(repo.name) !== tree) result.unattributed.push(repo.name);
+    }
   }
 
-  result.ok = !checks.some((c) => c.status === "failed") && !result.weakening.length && !result.blocking.length;
+  // A lock that no longer holds is RED before any command runs: there is nothing sound to execute.
+  if (checks.some((c) => c.status === "failed")) {
+    result.ok = false;
+    return result;
+  }
+
+  // Phase 2 — run every command in an immutable copy of exactly what was validated.
+  const workspace = gateWorkspace(input.repos, result.snapshots, lockedFiles, lockedBytes);
+  try {
+    for (const p of prepared) {
+      const copy = workspace.repos[input.repos.findIndex((r) => r.repo.name === p.repo.name)];
+      const { stack } = p;
+      const lockedSpec = lock?.commands.find((c) => c.repo === p.repo.name);
+      const progress = (what: string) => input.onProgress?.(`${p.repo.name === "." ? "" : `${p.repo.name} · `}${what}`);
+
+      const run = async (check: CheckName, command: CommandInput | null, tests = false): Promise<boolean> => {
+        if (!command) {
+          checks.push({ repo: p.repo.name, check, status: "not configured" });
+          return true;
+        }
+        const text = commandText(command);
+        progress(`${check}: ${text}`);
+        // The marker is written into pb's own directory after the copy was made: a report the builder planted
+        // in the real tree cannot be there, and an old report in the copy was deleted.
+        const markerMs = Date.now();
+        const ran = tests
+          ? await runTests(command, copy.repo, timeoutSec, signal, { reportDir: workspace.reportDir, markerMs })
+          : { result: await runCommand(command, copy.repo.root, { timeoutSec, signal }), failures: undefined, noTests: false, passed: undefined, files: undefined };
+        const { result: r, failures, noTests } = ran;
+        const bad = testsFailed(r, failures) || noTests;
+        const detail = noTests && !failures?.length ? "the test command ran no tests" : failedDetail(r, failures);
+        checks.push({ repo: p.repo.name, check, command: text, status: bad ? "failed" : "passed", ...(bad ? { detail, ...(failures?.length ? { failures } : {}) } : {}) });
+        return !bad;
+      };
+
+      const built = await run("build", stack.build ? shellCommand(stack.build) : null);
+      if (!built) {
+        for (const check of ["locked tests", "tests", "lint"] as const) checks.push({ repo: p.repo.name, check, status: "skipped", detail: "the build failed" });
+      } else {
+        if (lockedIn(lock, p.repo.name).length && !lockedSpec) {
+          checks.push({ repo: p.repo.name, check: "locked tests", status: "failed", detail: `${p.repo.name} has locked tests but no command to run them.` });
+          continue;
+        }
+        // One command per locked file. Its exit status — not argv text, which is generated from the lock, and
+        // not a report, which the test process can write — is the proof that the agreed contract ran.
+        for (const file of lockedSpec?.files ?? []) {
+          const rendered = renderLockedFileCommand(lockedSpec!, file);
+          if (!rendered) {
+            checks.push({ repo: p.repo.name, check: "locked tests", status: "failed", detail: `pb cannot run ${safeLine(file)} on its own.` });
+            continue;
+          }
+          await run("locked tests", argvCommand(rendered.command, rendered.argv), true);
+        }
+        if (stack.test && stack.test !== lockedSpec?.command) await run("tests", shellCommand(stack.test), true);
+        await run("lint", stack.lint ? shellCommand(stack.lint) : null);
+      }
+
+      const tampered = workspace.verifyLocked();
+      if (tampered.length) checks.push({ repo: p.repo.name, check: "lock", status: "failed", detail: `changed during the gate: ${tampered.join(", ")}. A gate command cannot change the agreed contract.` });
+
+      const final = changedFiles(p.repo, p.base, p.validated).filter((f) => !STATE_PATH.test(f));
+      const analyzable = final.filter((f) => fs.existsSync(`${copy.repo.root}/${f}`));
+      for (const a of stack.analyzersFor(analyzable)) {
+        progress(a.name);
+        const r = await runCommand(shellCommand(a.command), copy.repo.root, { timeoutSec, signal });
+        checks.push({ repo: p.repo.name, check: "analyzer", command: a.command, status: r.ok ? "passed" : "failed", ...(r.ok ? {} : { detail: `${a.name} ${outcomeOf(r)}\n${outputSummary(r.output)}` }) });
+      }
+      result.weakening.push(...weakening(p.repo, p.base, p.validated, final));
+      const h: Hygiene = hygiene(p.repo, p.base, p.validated, final, input.brief);
+      result.blocking.push(...h.blocking);
+      result.notes.push(...h.notes);
+    }
+  } finally {
+    workspace.cleanup();
+  }
+
+  result.ok = !checks.some((c) => c.status === "failed") && !result.weakening.length && !result.blocking.length && !result.unattributed.length;
   return result;
 }
 
@@ -190,14 +269,14 @@ export function gateReport(r: GateResult, o: { attempt?: number; maxAttempts?: n
   const problems = failed.length + r.weakening.length + r.blocking.length;
   const attempt = o.attempt && o.maxAttempts ? ` (attempt ${o.attempt} of ${o.maxAttempts})` : "";
   const lines = [r.ok ? "Gate: GREEN" : `Gate: RED — ${problems} problem${problems === 1 ? "" : "s"}${attempt}`];
-  for (const c of failed) lines.push(`- ${repoLabel(c.repo)}${c.check}${c.command ? ` \`${c.command}\`` : ""}: ${c.detail ?? "failed"}`);
-  for (const w of r.weakening) lines.push(`- weakened test: ${w}`);
-  for (const b of r.blocking) lines.push(`- ${b}`);
-  const ran = r.checks.filter((c) => c.status === "passed").map((c) => `${repoLabel(c.repo)}${c.check}`);
-  const missing = [...new Set(r.checks.filter((c) => c.status === "not configured").map((c) => `${repoLabel(c.repo)}${c.check}`))];
+  for (const c of failed) lines.push(`- ${safeLine(repoLabel(c.repo))}${safeLine(c.check)}${c.command ? ` \`${safeLine(c.command)}\`` : ""}: ${safeBlock(c.detail ?? "failed")}`);
+  for (const w of r.weakening) lines.push(`- weakened test: ${safeLine(w)}`);
+  for (const b of r.blocking) lines.push(`- ${safeLine(b)}`);
+  const ran = r.checks.filter((c) => c.status === "passed").map((c) => safeLine(`${repoLabel(c.repo)}${c.check}`));
+  const missing = [...new Set(r.checks.filter((c) => c.status === "not configured").map((c) => safeLine(`${repoLabel(c.repo)}${c.check}`)))];
   if (ran.length) lines.push(`Passed: ${[...new Set(ran)].join(", ")}.`);
   if (missing.length) lines.push(`Not configured: ${missing.join(", ")}.`);
-  if (r.notes.length) lines.push("Notes (not blocking):", ...r.notes.map((n) => `- ${n}`));
-  if (r.unattributed.length) lines.push(`Changed during the build without pb seeing an edit (not part of the change): ${r.unattributed.join(", ")}.`);
+  if (r.notes.length) lines.push("Notes (not blocking):", ...r.notes.map((n) => `- ${safeLine(n)}`));
+  if (r.unattributed.length) lines.push(`Changed during the build without pb seeing an edit (not part of the change): ${r.unattributed.map(safeLine).join(", ")}.`);
   return lines.join("\n");
 }

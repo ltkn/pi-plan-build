@@ -4,24 +4,29 @@
  * committed, explicitly (`git add -- <paths>`, `git commit --only`), never `.pi/`. One commit per repository
  * with the same message; they can't be atomic, so a partial failure names what is still uncommitted.
  */
+import { randomUUID } from "node:crypto";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
-import { appendLog, clearActive } from "./change.ts";
+import { appendLog, changeState, clearActive, readActive } from "./change.ts";
 import type { GateRepo } from "./gate.ts";
 import { activeChange, changeRepos, cmd, post } from "./session.ts";
 import { changedFiles, commitTree, git, head, projectRepo, shownPath, siblingRepos, snapshot, treeId } from "./workspace.ts";
 
 const LIST_CAP = 30;
 
-const FILES_MARKER = "# Files to commit — delete a line to leave that file out. Clear the message to cancel.";
+export const FILES_MARKER = "# Files to commit — delete a line to leave that file out. Clear the message to cancel.";
 
-export const commitEditorText = (message: string, files: string[]): string => `${message}\n\n${FILES_MARKER}\n${files.map((f) => `- ${f}`).join("\n")}\n`;
+const markerFor = (nonce: string): string => `${FILES_MARKER} ${nonce}`;
+
+export const commitEditorText = (message: string, files: string[], nonce: string): string =>
+  `${message}\n\n${markerFor(nonce)}\n${files.map((f) => `- ${f}`).join("\n")}\n`;
 
 /**
  * What the human left in the editor: the message (lines starting with # are comments, as in git) and the
- * files still listed, only ones pb offered, so an edited line can never add a path. A removed marker cancels.
+ * files still listed, only ones pb offered, so an edited line can never add a path. The marker carries a
+ * fresh nonce the model never sees, so text from the brief cannot forge a file list. A removed marker cancels.
  */
-export function readCommitEditor(text: string, offered: string[]): { message: string; files: string[]; invalid?: string } {
-  const at = text.indexOf(FILES_MARKER);
+export function readCommitEditor(text: string, offered: string[], nonce: string): { message: string; files: string[]; invalid?: string } {
+  const at = text.indexOf(markerFor(nonce));
   if (at < 0) return { message: "", files: [], invalid: "Not committed: the file-list marker was removed from the editor. Run the command again and leave the marker in place." };
   const message = text
     .slice(0, at)
@@ -31,7 +36,7 @@ export function readCommitEditor(text: string, offered: string[]): { message: st
     .trim();
   const kept = new Set(
     text
-      .slice(at + FILES_MARKER.length)
+      .slice(at + markerFor(nonce).length)
       .split("\n")
       .map((l) => l.match(/^\s*-\s+(.+?)\s*$/)?.[1])
       .filter((f): f is string => !!f),
@@ -50,6 +55,9 @@ export function registerCommit(pi: ExtensionAPI) {
     description: "Commit the change's files with a message built from its brief, after you confirm in an editor",
     handler: async (_args, ctx) => {
       if (!ctx.isIdle()) return ctx.ui.notify("Pi is busy: wait for the current turn to finish.", "warning");
+      const active = readActive(ctx.cwd);
+      if (active?.name && ["locked", "fixing"].includes(changeState(ctx.cwd, active.name) ?? ""))
+        return ctx.ui.notify(`${active.name} is still building: commit when the gate is green and the review is done.`, "warning");
       const change = activeChange(ctx.cwd);
       const groups: (GateRepo & { files: string[] })[] = (
         change
@@ -69,8 +77,9 @@ export function registerCommit(pi: ExtensionAPI) {
         const shown = files.slice(0, LIST_CAP).map((f) => `- ${f}`);
         return post(pi, [`**Not committed** — nobody is here to confirm. \`/${cmd("commit")}\` would commit:`, "", ...shown, "", "```text", message || "(no message: you write it)", "```"].join("\n"));
       }
-      const edited = await ctx.ui.editor(`Commit: edit the message, delete a file's line to leave it out`, commitEditorText(message, files));
-      const chosen = edited === undefined ? undefined : readCommitEditor(edited, files);
+      const nonce = randomUUID();
+      const edited = await ctx.ui.editor(`Commit: edit the message, delete a file's line to leave it out`, commitEditorText(message, files, nonce));
+      const chosen = edited === undefined ? undefined : readCommitEditor(edited, files, nonce);
       if (chosen?.invalid) return ctx.ui.notify(chosen.invalid, "warning");
       if (!chosen?.message) return ctx.ui.notify("Not committed.", "info");
       if (!chosen.files.length) return ctx.ui.notify("Not committed: no file left to commit.", "info");
@@ -80,8 +89,10 @@ export function registerCommit(pi: ExtensionAPI) {
         const mine = g.files.filter((f) => chosen.files.includes(shownPath(g.repo.name, f)));
         if (!mine.length) continue;
         try {
-          git(g.repo.root, ["add", "--", ...mine]);
-          git(g.repo.root, ["commit", "--file", "-", "--only", "--", ...mine], { input: chosen.message });
+          // `--` ends options, not pathspec magic: a file named `:(icase)*.env` would otherwise match and
+          // commit files the human never saw. filenames from the diff are literal paths, never pathspecs.
+          git(g.repo.root, ["add", "--", ...mine], { env: { GIT_LITERAL_PATHSPECS: "1" } });
+          git(g.repo.root, ["commit", "--no-verify", "--file", "-", "--only", "--", ...mine], { input: chosen.message, env: { GIT_LITERAL_PATHSPECS: "1" } });
           committed.push({ repo: g.repo.name, sha: git(g.repo.root, ["rev-parse", "HEAD"]).trim(), files: mine.length });
         } catch (e) {
           failed.push({ repo: g.repo.name, said: String((e as { stderr?: unknown }).stderr ?? (e as Error).message).trim() });

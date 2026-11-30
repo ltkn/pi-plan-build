@@ -11,18 +11,19 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 import { fileURLToPath } from "node:url";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
-import { type Finding, type ReviewState, STATE_DIR, appendLog, changeDir, now, readGate, writeGate, writeReview } from "./change.ts";
+import { type Finding, type ReviewState, STATE_DIR, appendLog, buildAuthority, changeDir, fixAuthority, now, readGate, writeGate, writeReview } from "./change.ts";
+import { argvCommand } from "./command.ts";
 import { readConfig } from "./config.ts";
 import { autoFixItems, startFixRound } from "./fix.ts";
 import { type GateRepo, type GateResult, gateReport, runGate } from "./gate.ts";
-import { capText, safeLine } from "./markdown.ts";
+import { capText, safeLine, scrubSecrets } from "./markdown.ts";
 import { prepareProbe, runProbe } from "./probe.ts";
 import { REVIEWER_SYSTEM, REVIEW_PROMPT, reviewBrief } from "./prompts.ts";
 import { finalReport, findingsReport, verdictOf } from "./report.ts";
 import { REPORT_TOOL } from "./review-tools.ts";
 import { runFresh } from "./runner.ts";
 import { activeChange, changeRepos, cmd, post, sessionOf } from "./session.ts";
-import { commitTree, diffText, head, projectRepo, siblingRepos, snapshot, treeId } from "./workspace.ts";
+import { commitTree, diffText, head, isShownPath, projectRepo, siblingRepos, snapshot, treeId } from "./workspace.ts";
 
 const REVIEW_TOOLS = fileURLToPath(new URL("./review-tools.ts", import.meta.url));
 const REVIEW_DIFF_CHARS = 150_000;
@@ -31,7 +32,10 @@ const MAX_FINDINGS = 40;
 const RANK = { P0: 0, P1: 1, P2: 2 } as const;
 
 const isRecord = (v: unknown): v is Record<string, unknown> => !!v && typeof v === "object" && !Array.isArray(v);
-const str = (v: unknown, limit: number) => (typeof v === "string" && v.trim() ? safeLine(v).slice(0, limit) : undefined);
+const str = (v: unknown, limit: number) => (typeof v === "string" && v.trim() ? scrubSecrets(safeLine(v)).slice(0, limit) : undefined);
+/** Exact probe text: newlines stay, other control characters go, and the size matches prepareProbe's limits. */
+const probeText = (v: unknown, limit: number): string | undefined =>
+  typeof v === "string" && v.length > 0 && v.length <= limit && !/[\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F]/.test(v) ? v : undefined;
 
 /** The reviewer's report_findings call, validated field by field: what doesn't parse is dropped, never guessed. */
 export function parseFindings(raw: unknown): Finding[] | undefined {
@@ -44,7 +48,10 @@ export function parseFindings(raw: unknown): Finding[] | undefined {
     const title = str(f.title, 600);
     const fix = str(f.fix, 1200);
     if (!priority || !kind || !title || !fix) continue;
-    const probe = isRecord(f.probe) && typeof f.probe.file === "string" && typeof f.probe.old === "string" && typeof f.probe.new === "string" ? { file: f.probe.file, old: f.probe.old, new: f.probe.new } : undefined;
+    const pf = isRecord(f.probe) && isShownPath(f.probe.file) ? f.probe.file : undefined;
+    const po = isRecord(f.probe) ? probeText(f.probe.old, 2000) : undefined;
+    const pn = isRecord(f.probe) ? probeText(f.probe.new, 500) : undefined;
+    const probe = pf && po && pn ? { file: pf, old: po, new: pn } : undefined;
     out.push({
       id: 0,
       priority,
@@ -78,6 +85,9 @@ export function registerReview(pi: ExtensionAPI) {
       if (!ctx.isIdle()) return ctx.ui.notify("Pi is busy: wait for the current turn to finish.", "warning");
       const { config } = readConfig(ctx.cwd);
       const change = activeChange(ctx.cwd);
+      // One authorization point for every state write this command makes: only the build session may
+      // write the gate or the review, and a fresh review can never erase a running fix round's proofs.
+      const authority = change ? buildAuthority(change.active, sessionOf(ctx)) : undefined;
       const status = (t?: string) => ctx.ui.setStatus("pb", t === undefined ? undefined : `pb · ${t}`);
       let repos: GateRepo[];
       let gate: GateResult;
@@ -90,7 +100,7 @@ export function registerReview(pi: ExtensionAPI) {
         if (unchanged && last) gate = last;
         else {
           gate = await runGate({ cwd: ctx.cwd, config, repos, lock: change.lock, brief: change.brief, format: false, signal: ctx.signal, onProgress: (t) => status(`gate · ${t}`) });
-          writeGate(ctx.cwd, change.name, { ...state, last: gate });
+          writeGate(ctx.cwd, change.name, { ...state, last: gate }, authority!);
         }
       } else {
         repos = uncommittedRepos(ctx.cwd);
@@ -152,18 +162,25 @@ export function registerReview(pi: ExtensionAPI) {
           f.status = "lead";
           f.probeOutcome = "invalid";
           f.probeDetail = `the probe doesn't apply: ${prepared.invalid}`;
+          // An inapplicable probe is not a contract: keeping it would poison findings.json so readReview
+          // rejects the whole document, disabling the fix-round guard on read-back.
+          delete f.probe;
           continue;
         }
         probes++;
         status(`probing finding ${f.id}`);
-        const lockCommand = change?.lock.commands.find((c) => c.repo === prepared.at.repo.name)?.command;
-        const r = await runProbe({ cwd: ctx.cwd, config, repos, probe: prepared, lockCommand, signal: ctx.signal });
+        const locked = change?.lock.commands.find((c) => c.repo === prepared.at.repo.name);
+        const lockCommand = locked ? argvCommand(locked.command, locked.argv) : undefined;
+        const r = await runProbe({ cwd: ctx.cwd, config, repos, probe: prepared, lockCommand, signal: ctx.signal, owner: sessionOf(ctx) });
         f.probeOutcome = r.outcome;
         f.probeDetail = r.detail;
         f.status = r.outcome === "confirmed" ? "open" : r.outcome === "disproved" ? "disproved" : "lead";
         if (r.editedMeanwhile) {
+          f.status = "lead";
+          f.probeOutcome = "inconclusive";
+          f.probeDetail = `${f.probeDetail ?? "the probe ran"} — the file changed meanwhile, so pb left it alone`;
           stopProbing = true;
-          post(pi, `**pb** · ${prepared.file} changed while a probe was applied, so pb left it as it is and stopped probing. Check that file.`);
+          post(pi, `**pb** · ${prepared.file} changed while a probe was applied, so pb left it as it is, stopped probing and left the finding unconfirmed.`);
         }
       }
       status();
@@ -187,12 +204,12 @@ export function registerReview(pi: ExtensionAPI) {
         return;
       }
       const state: ReviewState = { at: now(), verdict, gateOk: gate.ok, findings };
-      writeReview(ctx.cwd, change.name, state);
+      writeReview(ctx.cwd, change.name, state, authority!);
       const items = autoFixItems(findings);
       const session = sessionOf(ctx);
       if (config.autoFix && gate.ok && items.length && session && change.active.build === session) {
         post(pi, [`**pb · review of ${change.name} — ${verdict}**: ${findings.length} finding${findings.length === 1 ? "" : "s"}. Fixing ${items.join(", ")} now, each with a proof.`, "", ...findingsReport(findings)].join("\n"));
-        pi.sendUserMessage(startFixRound(ctx.cwd, change.name, state, items));
+        pi.sendUserMessage(startFixRound(ctx.cwd, change.name, state, items, fixAuthority(change.active, session)));
         return;
       }
       post(pi, [finalReport(ctx.cwd, change.name), ...(missing ? ["", missing] : [])].join("\n"));

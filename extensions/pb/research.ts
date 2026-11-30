@@ -1,15 +1,5 @@
-/**
- * pb_explore and pb_try: questions answered from a separate, fresh context, so the session that asked stays
- * lean. pb_explore reads the code with read, grep, find and ls, and has no shell. pb_try runs code through its
- * guard (try-guard.ts): no credentials, no writes to systems outside this machine, a limit on every command.
- * Whatever an experiment changes in the project or the repositories beside it is put back: the workspace's
- * state when the first of the running experiments started is what the last one restores.
- *
- * Both are bounded by work, not time: a local model is slow, and a clock would cut off a run that is working.
- * A run ends after maxResearchSteps tool calls (it answers with what it has), or when it shows no sign of
- * life at all for HUNG_MS (a hung model server); an overall time limit is opt-in.
- */
 import * as fs from "node:fs";
+import * as os from "node:os";
 import * as path from "node:path";
 import type { AgentToolResult, ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { STATE_DIR, readActive } from "./change.ts";
@@ -18,7 +8,7 @@ import { EXPLORER_SYSTEM, TRY_SYSTEM, explorerBrief, tryBrief } from "./prompts.
 import { type RunResult, runFresh } from "./runner.ts";
 import { Type } from "./schema.ts";
 import { TRY_GUARD_ENV, TRY_GUARD_EXTENSION, type TryGuardSettings } from "./try-guard.ts";
-import { type Repo, projectRepo, restoreTo, shownPath, siblingRepos, treeId } from "./workspace.ts";
+import { git, projectRepo, siblingRepos } from "./workspace.ts";
 
 /** No streamed token, no event and no command running for this long: the model server is hung, not slow. */
 const HUNG_MS = 10 * 60 * 1000;
@@ -26,29 +16,69 @@ const PAINT_MS = 500;
 
 const answer = (text: string): AgentToolResult<undefined> => ({ content: [{ type: "text", text }], details: undefined });
 
-/** The workspace's state before the first running experiment, restored when the last one ends. */
-const experiments = { running: 0, baseline: new Map<string, { repo: Repo; tree: string }>() };
+const inside = (root: string, target: string) => {
+  const rel = path.relative(root, target);
+  return rel === "" || (!rel.startsWith("..") && !path.isAbsolute(rel));
+};
 
-function beginExperiment(cwd: string) {
-  if (experiments.running++ > 0) return;
-  experiments.baseline.clear();
-  for (const repo of [projectRepo(cwd), ...siblingRepos(cwd)]) {
-    const tree = treeId(repo);
-    if (tree) experiments.baseline.set(repo.name, { repo, tree });
+/** A copy entry must be a regular file or directory, or a link that stays inside the repository. */
+function copyable(root: string, source: string): boolean {
+  try {
+    const entry = fs.lstatSync(source);
+    // No git metadata is copied: a `.git` pointer or a verbatim config with `core.worktree`/`core.hooksPath`
+    // would let the trier's git read and write the real workspace. Each copy gets a fresh repository instead.
+    if (path.basename(source) === ".git") return false;
+    if (entry.isSymbolicLink()) {
+      const target = fs.realpathSync(source);
+      if (!inside(root, target)) return false;
+      // A link to this directory (or an ancestor) makes a recursive copy loop forever.
+      if (target === root || root.startsWith(`${target}${path.sep}`)) return false;
+      const real = fs.statSync(target);
+      return real.isFile() || real.isDirectory();
+    }
+    return entry.isFile() || entry.isDirectory();
+  } catch {
+    return false;
   }
 }
 
-/** The files put back, once no experiment is running any more; empty while others still run. */
-function endExperiment(): string[] {
-  if (--experiments.running > 0) return [];
-  const restored: string[] = [];
-  for (const { repo, tree } of experiments.baseline.values()) {
-    const now = treeId(repo);
-    if (!now || now === tree) continue;
-    restored.push(...restoreTo(repo, now, tree).map((f) => shownPath(repo.name, f)));
+/** Initialize a fresh repository in a scratch copy: only local, safe config, and one commit so git has a HEAD. */
+function scratchRepo(copy: string): void {
+  git(copy, ["init", "-q"]);
+  // Written from scratch: a global template or config cannot slip a hook, helper or worktree override in.
+  fs.writeFileSync(path.join(copy, ".git/config"), "[core]\n\trepositoryformatversion = 0\n\tbare = false\n\tlogallrefupdates = true\n\thooksPath = /dev/null\n[credential]\n\thelper =\n");
+  // An explicit local worktree also wins over a `core.worktree` in the user's global config.
+  git(copy, ["config", "--local", "core.worktree", copy]);
+  git(copy, ["add", "-A"]);
+  git(copy, ["-c", "user.name=pb", "-c", "user.email=pb@localhost", "commit", "--allow-empty", "-qm", "scratch copy"]);
+}
+
+/**
+ * A scratch copy of the project and the repositories beside it. A trier gets no write or edit tool: all its
+ * changes come through the shell, whose targets pb cannot know. Running in a copy keeps an experiment's writes
+ * out of the workspace, but it is not a sandbox: absolute paths still reach the real files, so the promise is a
+ * scratch copy, never isolation.
+ */
+export async function privateWorkspace(cwd: string): Promise<{ root: string; project: string }> {
+  const root = await fs.promises.mkdtemp(path.join(os.tmpdir(), "pb-try-"));
+  const repos = [projectRepo(cwd), ...siblingRepos(cwd)];
+  try {
+    await Promise.all(
+      repos.map(async (repo) => {
+        const real = fs.realpathSync(repo.root);
+        // Links are dereferenced so a write through one can't reach the real workspace; a link that leaves the
+        // repository (credentials, a whole directory, a device) and anything not a file or directory is skipped.
+        // Distinct destinations: a sibling may legitimately be named `app`, like the project's own folder.
+        const copy = path.join(root, repo.name === "." ? "project" : `sibling-${repo.name.slice(3)}`);
+        await fs.promises.cp(repo.root, copy, { recursive: true, dereference: true, filter: (source) => copyable(real, source) });
+        scratchRepo(copy);
+      }),
+    );
+  } catch (e) {
+    await fs.promises.rm(root, { recursive: true, force: true });
+    throw e;
   }
-  experiments.baseline.clear();
-  return restored;
+  return { root, project: path.join(root, "project") };
 }
 
 /** What the session is working on, for the fresh run's brief. */
@@ -128,19 +158,18 @@ export function registerResearch(pi: ExtensionAPI) {
     name: "pb_try",
     label: "Try",
     description:
-      "When a decision needs something only running code shows (library behaviour or limits, performance, a read-only query), call pb_try with the question to settle: back come Commands, Result and Conclusion. Its shell runs without database, cloud and cluster credentials, pb refuses its writes to systems outside this machine, and anything it changes in the project is put back. Bound the goal: a run gets maxResearchSteps tool calls (40 by default). Several calls can run in parallel.",
+      "When a decision needs something only running code shows (library behaviour or limits, performance, a read-only query), call pb_try with the question to settle: back come Commands, Result and Conclusion. Its shell runs in a scratch copy of the workspace, not a sandbox: commands still run as you, with your environment and filesystem access, so keep secrets out of the experiment. pb refuses its writes to systems outside this machine and stops a command at its limit. Bound the goal: a run gets maxResearchSteps tool calls (40 by default). Several calls can run in parallel.",
     parameters: Type.Object({ goal: Type.String({ description: "the question to settle by running code, specific enough to settle in one go" }) }),
     executionMode: "parallel",
     async execute(_id, params, signal, onUpdate, ctx) {
       const { config } = readConfig(ctx.cwd);
       const settings: TryGuardSettings = { commandSec: config.commandTimeoutSec, runSec: config.tryTimeoutSec };
       const limits = `Limits: a command stops after ${settings.commandSec ? `${settings.commandSec}s` : "no limit"}${settings.runSec ? `; the run ends after ${settings.runSec}s` : ""}.`;
-      beginExperiment(ctx.cwd);
+      const copy = await privateWorkspace(ctx.cwd);
       let r: RunResult;
-      let restored: string[] = [];
       try {
         r = await runFresh({
-          cwd: ctx.cwd,
+          cwd: copy.project,
           role: "trier",
           systemPrompt: TRY_SYSTEM,
           brief: tryBrief(params.goal, limits, config.maxResearchSteps, context(ctx.cwd)),
@@ -158,13 +187,12 @@ export function registerResearch(pi: ExtensionAPI) {
           onActivity: painter(onUpdate),
         });
       } finally {
-        restored = endExperiment();
+        await fs.promises.rm(copy.root, { recursive: true, force: true });
       }
-      const putBack = restored.length ? `\n\npb put back what the experiment changed in the workspace: ${restored.join(", ")}.` : "";
-      if (restored.length) ctx.ui.notify(`pb put back files an experiment changed: ${restored.join(", ")}`, "warning");
+      const note = "\n\npb ran this in a scratch copy of the workspace. It is not a sandbox: the experiment still ran as you, with your environment and filesystem access.";
       const result = outcome("The experiment", r, config.maxResearchSteps, `tryTimeoutSec (${settings.runSec}s)`);
-      if ("error" in result) throw new Error(`${result.error}${putBack}`);
-      return answer(`${result.text}${putBack}`);
+      if ("error" in result) throw new Error(`${result.error}${note}`);
+      return answer(`${result.text}${note}`);
     },
   });
 }

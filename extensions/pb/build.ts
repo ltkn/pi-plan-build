@@ -5,21 +5,20 @@
  */
 import * as fs from "node:fs";
 import type { AgentToolResult, ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
-import { type Lock, appendLog, liveElsewhere, now, readActive, readGate, readLock, readReview, sha256, writeActive, writeGate, writeLock, writeReview } from "./change.ts";
+import { type Lock, MAX_REQUEST_CHARS, appendLog, buildAuthority, humanAuthority, liveElsewhere, markLiveSession, now, readActive, readGate, readLock, readReview, sha256, writeActive, writeGate, writeLock } from "./change.ts";
 import { readConfig } from "./config.ts";
 import { finishFixRound } from "./fix.ts";
 import { gateReport, repoOfShown, runGate } from "./gate.ts";
 import { capText, safeLine } from "./markdown.ts";
 import { builderPrompt, compactionSummary } from "./prompts.ts";
 import { Type } from "./schema.ts";
-import { activeChange, changeRepos, cmd, dispatchAfterRun, post, roleOf, sessionOf } from "./session.ts";
-import { commandCap } from "./shell-rules.ts";
+import { activeChange, changeRepos, cmd, dispatchAfterRun, hasRole, post, requireRole, sessionOf } from "./session.ts";
+import { commandCap, EXECUTION_TOOLS } from "./shell-rules.ts";
 import { stackCommands } from "./stack.ts";
-import { absolutePath, changedFiles, locate, parseShownPath, repoByName, shownPath, snapshot } from "./workspace.ts";
+import { absolutePath, changedFiles, locate, modelPath, repoByName, shownPath, snapshot } from "./workspace.ts";
 
 /** Above this many lines, an existing file is edited, never rewritten whole: a rewrite costs minutes of decode and can drop what it didn't mean to touch. */
 const REWRITE_LINE_LIMIT = 200;
-const MAX_REQUEST_CHARS = 300_000;
 const GREENS_KEPT = 20;
 
 export const text = (t: string, terminate = false): AgentToolResult<undefined> => ({ content: [{ type: "text", text: t }], details: undefined, ...(terminate ? { terminate: true } : {}) });
@@ -52,7 +51,8 @@ function gateCommands(cwd: string, lock: Lock): string[] {
 /** The build's state, for the session that owns it; anything else is refused. */
 function ownBuild(ctx: ExtensionContext) {
   const change = activeChange(ctx.cwd);
-  if (!change || change.active.build !== sessionOf(ctx)) throw new Error("pb's build tools record only into the build this session owns. Start one with /pb:build.");
+  if (!change) throw new Error("No active change: start one with /pb:plan and /pb:build.");
+  requireRole(change.active, sessionOf(ctx), "build");
   return change;
 }
 
@@ -69,16 +69,18 @@ export function registerBuild(pi: ExtensionAPI) {
       const lock = readLock(ctx.cwd, active.name);
       if (!lock) return ctx.ui.notify(`${active.name}'s lock is missing or broken (.pi/pb/changes/${active.name}/lock.json).`, "error");
       const session = sessionOf(ctx);
-      if (liveElsewhere(active, session)) return ctx.ui.notify(`${active.name} is being built in another Pi process.`, "warning");
+      if (liveElsewhere(active, session)) return ctx.ui.notify(`${active.name} is being worked on in another session.`, "warning");
+      if (here && !session) return ctx.ui.notify("pb needs a saved session to build in this one.", "warning");
       if (!ctx.isIdle()) return ctx.ui.notify("Pi is busy: wait for the current turn to finish.", "warning");
       const { config } = readConfig(ctx.cwd);
       const gate = readGate(ctx.cwd, active.name);
       // A resumed build starts its attempts afresh: the human has looked at why it paused.
-      writeGate(ctx.cwd, active.name, { ...gate, attempts: 0 });
+      writeGate(ctx.cwd, active.name, { ...gate, attempts: 0 }, humanAuthority(session));
       const brief = activeChange(ctx.cwd)?.brief ?? "";
       const prompt = builderPrompt({ lock, brief, lastGate: gate.last && !gate.last.ok ? gateReport(gate.last) : undefined, extra: config.extra.build });
       if (here) {
-        writeActive(ctx.cwd, { ...active, build: session, pid: process.pid });
+        markLiveSession(session);
+        writeActive(ctx.cwd, { ...active, build: session, pid: process.pid }, humanAuthority(session));
         pi.sendUserMessage(prompt);
         return;
       }
@@ -87,7 +89,13 @@ export function registerBuild(pi: ExtensionAPI) {
         withSession: async (next) => {
           const current = readActive(next.cwd);
           if (current?.name !== lock.name) return;
-          writeActive(next.cwd, { ...current, build: sessionOf(next), pid: process.pid });
+          const buildSession = sessionOf(next);
+          if (!buildSession) {
+            ctx.ui.notify("pb needs a saved session to own the build.", "warning");
+            return;
+          }
+          markLiveSession(buildSession);
+          writeActive(next.cwd, { ...current, build: buildSession, pid: process.pid }, humanAuthority(buildSession));
           await next.sendUserMessage(prompt);
         },
       });
@@ -97,7 +105,7 @@ export function registerBuild(pi: ExtensionAPI) {
 
   pi.on("tool_call", (e, ctx) => {
     const active = readActive(ctx.cwd);
-    if (roleOf(active, sessionOf(ctx)) !== "build" || !active?.name) return undefined;
+    if (!active?.name || !hasRole(active, sessionOf(ctx), "build")) return undefined;
     const lock = readLock(ctx.cwd, active.name);
     if (!lock) return undefined;
     const ev = e as { toolName: string; input: Record<string, unknown> };
@@ -109,16 +117,13 @@ export function registerBuild(pi: ExtensionAPI) {
       if (lockedPaths(lock).has(shown)) return { block: true, reason: `${shown} is locked: it is part of the agreed contract. If it is wrong, call pb_lock_change (the human decides) and carry on with the rest.` };
       if (ev.toolName === "write" && lineCount(absolutePath(at)) > REWRITE_LINE_LIMIT)
         return { block: true, reason: `${shown} has more than ${REWRITE_LINE_LIMIT} lines: change it with edit instead of rewriting it whole.` };
-      if (!lock.repos.some((r) => r.name === at.repo.name)) {
-        // A sibling the builder starts editing joins the change, measured from its state before this first edit.
-        const base = snapshot(at.repo, `pb: ${at.repo.name} joins ${lock.name}`);
-        if (!base) return { block: true, reason: `pb could not snapshot ${at.repo.name} before its first edit, so it can't be part of the change.` };
-        writeLock(ctx.cwd, { ...lock, repos: [...lock.repos, { name: at.repo.name, base }], others: lock.others.filter((o) => o.name !== at.repo.name) });
-        post(pi, `**pb** · ${at.repo.name} joins ${lock.name}: the builder started editing it.`);
-      }
+      if (!lock.repos.some((r) => r.name === at.repo.name))
+        // A change's repositories are fixed at lock time: the gate measures every workspace repository, so a
+        // builder must never be able to widen what the human agreed to by starting to edit a new one.
+        return { block: true, reason: `${at.repo.name} is not part of ${lock.name}. The human must add it at lock time; pb does not widen a change silently.` };
       return undefined;
     }
-    if (ev.toolName === "bash") {
+    if (EXECUTION_TOOLS.has(ev.toolName)) {
       const { config } = readConfig(ctx.cwd);
       const cap = commandCap({ command: String(ev.input.command ?? ""), asked: ev.input.timeout as number | undefined, shellSec: config.commandTimeoutSec, gateSec: config.gateTimeoutSec, gateCommands: gateCommands(ctx.cwd, lock) });
       if (cap !== undefined) ev.input.timeout = cap;
@@ -136,15 +141,20 @@ export function registerBuild(pi: ExtensionAPI) {
       reason: Type.String({ description: "why the locked version is wrong, with the evidence" }),
     }),
     async execute(_id, params, _signal, _onUpdate, ctx) {
-      const { lock } = ownBuild(ctx);
-      const at = parseShownPath(ctx.cwd, params.path);
+      const change = ownBuild(ctx);
+      const { lock } = change;
+      const at = modelPath(ctx.cwd, params.path);
       const shown = at ? shownPath(at.repo.name, at.rel) : "";
       if (!lockedPaths(lock).has(shown)) throw new Error(`${safeLine(params.path).slice(0, 100)} is not a locked file of ${lock.name}.`);
       const reason = safeLine(params.reason);
       if (!reason) throw new Error("Say why the locked version is wrong.");
       if (!params.content || params.content.length > MAX_REQUEST_CHARS) throw new Error(`content: 1 to ${MAX_REQUEST_CHARS} characters`);
+      // The human approves the text they see; pb writes those exact bytes. Newlines, tabs and carriage
+      // returns are code, but a control character that reorders or repaints the dialog would forge the grant.
+      if (/[\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F-\u009F\u202A-\u202E\u2066-\u2069\u2028\u2029]/.test(params.content))
+        throw new Error("content: no control characters other than newlines, tabs and carriage returns — the human must see exactly what pb writes");
       const id = Math.max(0, ...lock.requests.map((r) => r.id)) + 1;
-      writeLock(ctx.cwd, { ...lock, requests: [...lock.requests, { id, path: shown, reason, content: params.content, status: "pending", at: now() }] });
+      writeLock(ctx.cwd, { ...lock, requests: [...lock.requests, { id, path: shown, reason, content: params.content, status: "pending", at: now() }] }, buildAuthority(change.active, sessionOf(ctx)));
       appendLog(ctx.cwd, { type: "lock-change", change: lock.name, path: shown });
       return text(`Recorded request ${id} for ${shown}. The human decides when you call pb_done; carry on with the rest.`);
     },
@@ -156,26 +166,18 @@ export function registerBuild(pi: ExtensionAPI) {
     description: "In a pb build or fix round: you believe it's done. pb runs the whole gate and says what comes next.",
     parameters: Type.Object({
       assumed: Type.Optional(Type.String({ description: "what you assumed where the brief was silent" })),
-      untested: Type.Optional(Type.Array(Type.Object({ finding: Type.Number(), reason: Type.String({ description: "why no test can cover it" }) }), { description: "in a fix round: findings no test can cover" })),
     }),
     async execute(_id, params, signal, _onUpdate, ctx) {
       const change = ownBuild(ctx);
+      const authority = buildAuthority(change.active, sessionOf(ctx));
       const { config } = readConfig(ctx.cwd);
       let lock = change.lock;
       const pending = lock.requests.filter((r) => r.status === "pending");
       if (pending.length && ctx.hasUI) {
-        const decided = await decideLockChanges(ctx, lock);
-        lock = decided;
-        writeLock(ctx.cwd, lock);
+        lock = await decideLockChanges(ctx, lock);
+        writeLock(ctx.cwd, lock, authority);
       }
       const review = readReview(ctx.cwd, change.name);
-      if (review?.fixRound?.status === "running" && params.untested?.length) {
-        for (const u of params.untested) {
-          const f = review.findings.find((x) => x.id === u.finding && review.fixRound!.items.includes(x.id));
-          if (f && safeLine(u.reason)) f.reason = safeLine(u.reason);
-        }
-        writeReview(ctx.cwd, change.name, review);
-      }
       const result = await runGate({ cwd: ctx.cwd, config, repos: changeRepos(ctx.cwd, lock), lock, brief: change.brief, format: true, signal, onProgress: (t) => ctx.ui.setStatus("pb", `pb · gate · ${t}`) });
       ctx.ui.setStatus("pb", undefined);
       const gate = readGate(ctx.cwd, change.name);
@@ -183,7 +185,7 @@ export function registerBuild(pi: ExtensionAPI) {
       gate.last = result;
       if (result.ok) gate.greens = [...gate.greens, { at: result.at, snapshots: result.snapshots }].slice(-GREENS_KEPT);
       const assumed = params.assumed ? safeLine(params.assumed) : "";
-      writeGate(ctx.cwd, change.name, { ...gate, ...(assumed ? { assumed: [...(gate.assumed ?? []), assumed] } : {}) });
+      writeGate(ctx.cwd, change.name, { ...gate, ...(assumed ? { assumed: [...(gate.assumed ?? []), assumed] } : {}) }, authority);
       appendLog(ctx.cwd, { type: "gate", change: change.name, ok: result.ok, attempt: gate.attempts, failed: result.checks.filter((c) => c.status === "failed").length + result.weakening.length + result.blocking.length });
       const report = gateReport(result, { attempt: gate.attempts, maxAttempts: config.maxAttempts });
       if (!result.ok) {
@@ -202,7 +204,7 @@ export function registerBuild(pi: ExtensionAPI) {
 
   pi.on("session_before_compact", (e, ctx) => {
     const active = readActive(ctx.cwd);
-    if (roleOf(active, sessionOf(ctx)) !== "build" || !active?.name) return undefined;
+    if (!active?.name || !hasRole(active, sessionOf(ctx), "build")) return undefined;
     const change = activeChange(ctx.cwd);
     if (!change) return undefined;
     const changed = changeRepos(ctx.cwd, change.lock).flatMap(({ repo, base }) => {
@@ -223,27 +225,49 @@ export function registerBuild(pi: ExtensionAPI) {
   });
 }
 
-/** The human grants or refuses each pending lock-change request; a granted one is written and re-locked. */
+/**
+ * The human grants or refuses each pending lock-change request; a granted one is written and re-locked. The
+ * request is re-validated at apply time against the *current* lock (`lockedPaths`, fixture closure), the target
+ * is resolved with `modelPath` (no symlink), the file must still be exactly the locked bytes pb recorded, and
+ * the write is atomic (temp + rename onto a re-resolved real path) so nothing can swap it for a link meanwhile.
+ */
 async function decideLockChanges(ctx: ExtensionContext, lock: Lock): Promise<Lock> {
   const requests = [...lock.requests];
   let tests = [...lock.tests];
   let fixtureFiles = [...lock.fixtureFiles];
   for (const r of requests.filter((x) => x.status === "pending")) {
-    const preview = r.content.split("\n").slice(0, 40).join("\n");
-    const ok = await ctx.ui.confirm(`Change the locked file ${r.path}?`, `The builder says: ${r.reason}\n\nIts new content begins:\n${preview}`);
-    r.status = ok ? "granted" : "refused";
-    if (!ok) continue;
+    const ok = await ctx.ui.confirm(`Change the locked file ${safeLine(r.path)}?`, `The builder says: ${safeLine(r.reason)}\n\nIts new content (${r.content.length} characters, ${sha256(r.content)}):\n${r.content}`);
+    if (!ok) { r.status = "refused"; continue; }
+    // `lockedPaths` membership is re-checked on the write path, not only at `pb_lock_change` time.
+    if (!lockedPaths(lock).has(r.path)) { r.status = "refused"; continue; }
     const fixture = lock.fixtures.find((f) => f.source === r.path || f.copies.includes(r.path));
     const targets = fixture ? [fixture.source, ...fixture.copies] : [r.path];
-    for (const shown of targets) {
-      const at = parseShownPath(ctx.cwd, shown);
+    const lockedNow = [...tests, ...fixtureFiles];
+    const applicable = targets.filter((shown) => lockedNow.some((t) => t.path === shown));
+    let applied = 0;
+    for (const shown of applicable) {
+      const at = modelPath(ctx.cwd, shown);
       if (!at) continue;
-      fs.writeFileSync(absolutePath(at), r.content);
+      const abs = absolutePath(at);
+      // The locked bytes must be unchanged since lock/`pb_lock_change`; a shell edit can't be laundered into the grant.
+      const lockedHash = lockedNow.find((t) => t.path === shown)!.sha256;
+      let current: Buffer;
+      try { current = fs.readFileSync(abs); } catch { continue; }
+      if (sha256(current) !== lockedHash) continue;
+      try {
+        const tmp = `${abs}.${process.pid}.pb.tmp`;
+        fs.writeFileSync(tmp, r.content);
+        if (modelPath(ctx.cwd, shown) === undefined) { fs.rmSync(tmp, { force: true }); continue; }
+        fs.renameSync(tmp, abs);
+      } catch { continue; }
+      applied++;
       const hash = sha256(r.content);
       tests = tests.map((t) => (t.path === shown ? { ...t, sha256: hash } : t));
       fixtureFiles = fixtureFiles.map((t) => (t.path === shown ? { ...t, sha256: hash } : t));
     }
-    appendLog(ctx.cwd, { type: "lock-change-granted", change: lock.name, path: r.path, repo: repoOfShown(r.path) });
+    // A grant is recorded only when every target was actually written: no "granted" that changed no bytes.
+    r.status = applicable.length > 0 && applied === applicable.length ? "granted" : "refused";
+    if (r.status === "granted") appendLog(ctx.cwd, { type: "lock-change-granted", change: lock.name, path: r.path, repo: repoOfShown(r.path) });
   }
   return { ...lock, requests, tests, fixtureFiles };
 }

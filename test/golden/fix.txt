@@ -1,15 +1,15 @@
-words: 193
+words: 238
 
 [pb:fix order-cancel] Fix these review findings, one at a time, in order.
 
 For a bug:
 1. Write a regression test that fails now because of the bug.
-2. Call pb_red with the finding's number and a command that runs that test: pb must see it fail.
+2. Call pb_red with the finding's number and `{ runner, files, repo? }` pointing at that test: pb builds the command and must see it fail. Set `repo` when the test lives in a different repository from the finding (`".` or `../<name>`).
 3. Fix the code.
 For a test gap (the code may be right, but nothing tests it):
 1. Write the missing test.
-2. Call pb_probe_check with the finding's number and a command that runs that test: pb breaks the code with the reviewer's probe, and your test must fail, then pass once pb restores the code.
-A finding no test can cover: give the reason in pb_done's `untested`.
+2. Call pb_probe_check with the finding's number and `{ runner, files, repo? }` pointing at that test (`repo` defaults to the probe's repository): pb builds the command, breaks the code with the reviewer's probe, and your test must fail, then pass once pb restores the code.
+A finding no test can cover: leave it open, say why in your final message, and carry on; pb keeps it open.
 When every finding is handled, call pb_done: pb reruns each proof (it must pass now) and the whole gate.
 
 Findings:

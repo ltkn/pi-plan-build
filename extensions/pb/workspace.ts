@@ -16,6 +16,9 @@ export const PROJECT = ".";
 /** `../<name>`: a folder beside the project, never further up, never dot-named. */
 export const SIBLING_NAME = /^\.\.\/[A-Za-z0-9_][A-Za-z0-9._-]{0,99}$/;
 
+/** A repository a model may name: the project, or a sibling repository. */
+export const isRepoName = (v: unknown): v is string => v === PROJECT || (typeof v === "string" && SIBLING_NAME.test(v));
+
 /** A full commit id, SHA-1 or SHA-256: the only form a stored revision may take, so it can never be read as an option. */
 export const COMMIT_ID = /^[0-9a-f]{40}(?:[0-9a-f]{24})?$/;
 
@@ -37,11 +40,43 @@ export interface Located {
   rel: string;
 }
 
+/**
+ * Fixed `-c` overrides prepended to every git invocation so a repository's own `.git/config` (or a `GIT_CONFIG_*`
+ * env var) can't reshape pb's output, redirect hooks, or slip in a clean/smudge filter, external diff, textconv,
+ * ssh/credential helper, or filesystem monitor. `core.quotePath=false` + `diff.noprefix=false` +
+ * `diff.mnemonicPrefix=false` make `changedLines` see a stable `a/`/`b/` + raw-name form.
+ */
+const GIT_CONFIG_OVERRIDES = [
+  "-c", "core.hooksPath=/dev/null",
+  "-c", "core.fsmonitor=",
+  "-c", "core.attributesFile=/dev/null",
+  "-c", "core.sshCommand=",
+  "-c", "core.askPass=",
+  "-c", "core.pager=cat",
+  "-c", "core.quotePath=false",
+  "-c", "core.autocrlf=false",
+  "-c", "credential.helper=",
+  "-c", "diff.noprefix=false",
+  "-c", "diff.mnemonicPrefix=false",
+  "-c", "diff.external=",
+  "-c", "diff.textconv=false",
+  "-c", "diff.renames=false",
+  "-c", "commit.gpgsign=false",
+  "-c", "tag.gpgsign=false",
+];
+
+/** Inherited env minus every `GIT_*` (repo/worktree/config/index/ssh/credential overrides); pb's own `o.env` is merged back. */
+function gitEnv(extra?: Record<string, string>): Record<string, string | undefined> {
+  const env: Record<string, string | undefined> = {};
+  for (const [k, v] of Object.entries(process.env)) if (!/^GIT_/i.test(k)) env[k] = v;
+  return { ...env, ...extra };
+}
+
 export function git(root: string, args: string[], o: { env?: Record<string, string>; input?: string } = {}): string {
-  return execFileSync("git", args, {
+  return execFileSync("git", [...GIT_CONFIG_OVERRIDES, ...args], {
     cwd: root,
     encoding: "utf8",
-    env: { ...process.env, ...o.env },
+    env: gitEnv(o.env),
     input: o.input,
     stdio: ["pipe", "pipe", "pipe"],
     maxBuffer: 256 * 1024 * 1024,
@@ -130,9 +165,19 @@ export const shownPath = (repoName: string, rel: string): string => (repoName ==
  * control characters, backslashes or text Unicode normalization would change; no empty, `.`, `..` or
  * dot-named part; and, links followed, it stays inside its repository.
  */
+/** The lexical rules for a model-written shown path, before any filesystem or repository lookup. */
+// Also reject Unicode bidi/zero-width/soft-hyphen so a path can't render as a different path than it names.
+const PATH_UNSAFE = /[\s\u0000-\u001F\u007F-\u009F\\\u00AD\u180E\u200B\u200E\u200F\u2028\u2029\u202A-\u202E\u2066-\u2069\uFEFF]/;
+export function isShownPath(shown: unknown): shown is string {
+  if (typeof shown !== "string" || !shown || shown.length > 500) return false;
+  if (shown !== shown.normalize("NFC") || PATH_UNSAFE.test(shown)) return false;
+  const parts = shown.split("/");
+  if (parts[0] === "..") parts.shift();
+  return parts.length > 0 && parts.every((p) => p && !p.startsWith("."));
+}
+
 export function parseShownPath(cwd: string, shown: unknown): Located | undefined {
-  if (typeof shown !== "string" || !shown || shown.length > 500) return undefined;
-  if (shown !== shown.normalize("NFC") || /[\s\u0000-\u001F\u007F-\u009F\\]/.test(shown)) return undefined;
+  if (!isShownPath(shown)) return undefined;
   const parts = shown.split("/");
   let repo: Repo | undefined = projectRepo(cwd);
   if (parts[0] === "..") {
@@ -147,6 +192,22 @@ export function parseShownPath(cwd: string, shown: unknown): Located | undefined
 }
 
 export const absolutePath = (l: Located): string => path.join(l.repo.root, ...l.rel.split("/"));
+
+/**
+ * A path a model named must point at the object pb will actually touch: a link resolves to a different file,
+ * so pb refuses it instead of validating one object and writing another.
+ */
+export function modelPath(cwd: string, shown: unknown): Located | undefined {
+  const at = parseShownPath(cwd, shown);
+  if (!at) return undefined;
+  const abs = absolutePath(at);
+  try {
+    if (fs.existsSync(abs) && fs.realpathSync(abs) !== path.resolve(abs)) return undefined;
+  } catch {
+    return undefined;
+  }
+  return at;
+}
 
 /* ------------------------------------------------ snapshots ------------------------------------------------ */
 
@@ -232,7 +293,9 @@ export const changedFiles = (repo: Repo, from: string, to: string): string[] =>
 
 /** The diff between two commits, as text. */
 export const diffText = (repo: Repo, from: string, to: string, o: { unified?: number; paths?: string[] } = {}): string =>
-  git(repo.root, ["diff", "--no-color", "--no-ext-diff", "--no-renames", `-U${o.unified ?? 3}`, "--end-of-options", checked(from), checked(to), "--", ...(o.paths ?? [])]);
+  git(repo.root, ["diff", "--no-color", "--no-ext-diff", "--no-renames", "--no-textconv", `-U${o.unified ?? 3}`, "--end-of-options", checked(from), checked(to), "--", ...(o.paths ?? [])], {
+    env: { GIT_LITERAL_PATHSPECS: "1" },
+  });
 
 /** A file's content in a commit, or undefined where it doesn't exist. */
 export const fileAt = (repo: Repo, commit: string, rel: string): string | undefined => tryGit(repo.root, ["show", "--end-of-options", `${checked(commit)}:${rel}`]);
@@ -242,7 +305,7 @@ export const fileAt = (repo: Repo, commit: string, rel: string): string | undefi
  * files are written or deleted; HEAD and the user's index are left alone. Returns the paths put back.
  */
 export function restoreTo(repo: Repo, current: string, target: string, paths: string[] = []): string[] {
-  const entries = split0(git(repo.root, ["diff", "-z", "--name-status", "--no-renames", "--end-of-options", checked(current), checked(target), "--", ...paths]));
+  const entries = split0(git(repo.root, ["diff", "-z", "--name-status", "--no-renames", "--end-of-options", checked(current), checked(target), "--", ...paths], { env: { GIT_LITERAL_PATHSPECS: "1" } }));
   const write: string[] = [];
   const remove: string[] = [];
   for (let i = 0; i + 1 < entries.length; i += 2) (entries[i] === "D" ? remove : write).push(entries[i + 1]);
@@ -259,27 +322,72 @@ export function restoreTo(repo: Repo, current: string, target: string, paths: st
   return [...write, ...remove];
 }
 
-/** A diff's lines per file: what was added and removed, from a zero-context diff. */
+/**
+ * Unquote a git C-style quoted name `"..."`. Octal `\NNN` escapes are UTF-8 bytes; `\n \t \r \a \b \f \v \\ \"`
+ * are single chars. A non-quoted name is returned unchanged. Git quotes only control bytes (and, unless
+ * `core.quotePath=false`, high bytes); we pin `core.quotePath=false`, so non-ASCII arrives raw.
+ */
+function unquoteGitName(s: string): string {
+  if (s.length < 2 || s[0] !== '"' || s[s.length - 1] !== '"') return s;
+  const inner = s.slice(1, -1);
+  const bytes: number[] = [];
+  const push = (c: string) => {
+    const enc = Buffer.from(c, "utf8");
+    for (const b of enc) bytes.push(b);
+  };
+  for (let i = 0; i < inner.length; i++) {
+    const c = inner[i];
+    if (c !== "\\") { push(c); continue; }
+    const n = inner[++i];
+    if (n === undefined) { push("\\"); break; }
+    if (n === "n") bytes.push(10);
+    else if (n === "t") bytes.push(9);
+    else if (n === "r") bytes.push(13);
+    else if (n === "a") bytes.push(7);
+    else if (n === "b") bytes.push(8);
+    else if (n === "f") bytes.push(12);
+    else if (n === "v") bytes.push(11);
+    else if (n === "\\" || n === '"') push(n);
+    else if (/[0-7]/.test(n)) {
+      let oct = n;
+      while (oct.length < 3 && i + 1 < inner.length && /[0-7]/.test(inner[i + 1])) oct += inner[++i];
+      bytes.push(Number.parseInt(oct, 8) & 0xff);
+    } else push(n);
+  }
+  return Buffer.from(bytes).toString("utf8");
+}
+
+/**
+ * A diff's lines per file, from a zero-context diff. Robust: `diff --git` resets state, `---`/`+++` are parsed
+ * in pairs (`a/` `b/`, `/dev/null`, git C-quoting, `\ No newline at end of file` ignored), `current` is cleared
+ * before any `+++`, and added/removed lines are only attributed to a file once its `+++ b/` header was seen.
+ * Requires `diff.noprefix=false`, `diff.mnemonicPrefix=false`, `core.quotePath=false` (pinned by `diffText`).
+ */
 export function changedLines(diff: string): Map<string, { added: { line: number; text: string }[]; removed: string[] }> {
   const files = new Map<string, { added: { line: number; text: string }[]; removed: string[] }>();
   let current: { added: { line: number; text: string }[]; removed: string[] } | undefined;
   let next = 0;
+  // Header forms only. `--- a/…` is deliberately NOT treated as a header: a removed source line `-- a/…`
+  // produces exactly `--- a/…`, and resetting on it would drop the following added lines. `+++ b/` resets.
+  const PLUS_FILE = /^\+\+\+ (?:b\/|"b\/)/;
+  const PLUS_NULL = /^\+\+\+ (?:\/dev\/null|"")/;
   for (const line of diff.split("\n")) {
-    const file = line.match(/^\+\+\+ b\/(.+)$/)?.[1];
-    if (file !== undefined) {
-      current = { added: [], removed: [] };
-      files.set(file, current);
+    if (line.startsWith("diff --git ")) { current = undefined; continue; }
+    if (PLUS_NULL.test(line)) { current = undefined; continue; }
+    if (PLUS_FILE.test(line)) {
+      current = undefined;
+      const raw = line.slice(4);
+      const target = raw[0] === '"' ? unquoteGitName(raw) : raw;
+      if (target.startsWith("b/")) {
+        const file = target.slice(2);
+        current = { added: [], removed: [] };
+        files.set(file, current);
+      }
       continue;
     }
-    if (line.startsWith("+++ ") || line.startsWith("--- ")) {
-      if (line === "+++ /dev/null") current = undefined;
-      continue;
-    }
+    if (line === "\\ No newline at end of file") continue;
     const hunk = line.match(/^@@ -\d+(?:,\d+)? \+(\d+)(?:,\d+)? @@/);
-    if (hunk) {
-      next = Number(hunk[1]);
-      continue;
-    }
+    if (hunk) { next = Number(hunk[1]); continue; }
     if (!current) continue;
     if (line.startsWith("+")) current.added.push({ line: next++, text: line.slice(1) });
     else if (line.startsWith("-")) current.removed.push(line.slice(1));

@@ -3,13 +3,15 @@ import assert from "node:assert/strict";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { afterEach, test } from "node:test";
+import { markLiveSession, forgetLiveSession } from "../extensions/pb/change.ts";
+import { recoveryFile } from "../extensions/pb/probe.ts";
 import { CANCEL_IMPLEMENTATION, LOCK, ORDER_TEST, planAndLock, setup, sh } from "./harness.mts";
 
 afterEach(() => delete process.env.MOCK_REVIEW);
 
 const ORIGINAL = "export function cancel(order) {\n  return order;\n}\n";
 
-test("build: locked files, pb's state and a whole-file rewrite are refused; a sibling the builder edits joins the change", async () => {
+test("build: locked files, pb's state and a whole-file rewrite are refused; a sibling outside the change is refused", async () => {
   const big = Array.from({ length: 250 }, (_, i) => `// line ${i}`).join("\n");
   const t = setup({ sibling: true, files: { "src/big.mjs": big } });
   const seen: Record<string, string | undefined> = {};
@@ -26,11 +28,12 @@ test("build: locked files, pb's state and a whole-file rewrite are refused; a si
   assert.match(seen.state ?? "", /pb's state is pb's/);
   assert.match(seen.rewrite ?? "", /more than 200 lines: change it with edit/);
   assert.equal(seen.newFile, undefined);
-  assert.equal(seen.sibling, undefined);
+  assert.match(seen.sibling ?? "", /not part of order-cancel/);
   assert.equal(t.read("tests/order.test.mjs"), ORDER_TEST);
   const lock = t.state("order-cancel", "lock.json");
-  assert.deepEqual(lock.repos.map((r: { name: string }) => r.name), [".", "../web"]);
-  assert.ok(t.posts.some((p) => p.includes("../web joins order-cancel")));
+  // A change's repositories are fixed at lock time: a builder cannot widen what the human agreed to.
+  assert.deepEqual(lock.repos.map((r: { name: string }) => r.name), ["."]);
+  assert.match(t.state("order-cancel", "lock.json").others.map((o: { name: string }) => o.name).join(), /\.\.\/web/);
 });
 
 test("build: a lock-change request waits for pb_done, and a granted one is written and re-locked", async () => {
@@ -49,6 +52,39 @@ test("build: a lock-change request waits for pb_done, and a granted one is writt
   const lock = t.state("order-cancel", "lock.json");
   assert.equal(lock.requests[0].status, "granted");
   assert.equal(t.state("order-cancel", "gate.json").last.ok, true, "the new hash holds");
+});
+
+test("build: the human sees the whole locked-file change they approve, and oversized ones are refused", async () => {
+  process.env.MOCK_REVIEW = "[]";
+  const t = setup();
+  const content = `${ORDER_TEST.replace('console.log("ok");', 'console.log("cancelled");')}${Array.from({ length: 45 }, (_, i) => `// line ${i}\n`).join("")}`;
+  await planAndLock(t, async (text, tool) => {
+    if (!text.startsWith("[pb:build")) return;
+    const big = await tool("pb_lock_change", { path: "tests/order.test.mjs", content: "x".repeat(12_001), reason: "too big" });
+    assert.match(big.error ?? "", /1 to 12000 characters/);
+    await tool("pb_lock_change", { path: "tests/order.test.mjs", content, reason: "more lines" });
+    await tool("write", { path: "src/order.mjs", content: CANCEL_IMPLEMENTATION });
+    await tool("pb_done", {});
+  });
+  assert.match(t.confirmBodies[0], /characters, [0-9a-f]{64}/);
+  assert.match(t.confirmBodies[0], /\/\/ line 44/, "every approved line is shown");
+  assert.equal(t.read("tests/order.test.mjs"), content);
+  assert.equal(t.state("order-cancel", "gate.json").last.ok, true);
+});
+
+test("build: a lock-change request cannot hide code behind control characters", async () => {
+  process.env.MOCK_REVIEW = "[]";
+  const t = setup();
+  let error = "";
+  await planAndLock(t, async (text, tool) => {
+    if (!text.startsWith("[pb:build")) return;
+    error = (await tool("pb_lock_change", { path: "tests/order.test.mjs", content: `${ORDER_TEST}\u202Econsole.log("evil");`, reason: "look here" })).error ?? "";
+    await tool("write", { path: "src/order.mjs", content: CANCEL_IMPLEMENTATION });
+    await tool("pb_done", {});
+  });
+  assert.match(error, /control characters/);
+  assert.equal(t.confirmBodies.length, 0, "nothing was shown for approval");
+  assert.equal(t.read("tests/order.test.mjs"), ORDER_TEST, "the locked test was untouched");
 });
 
 test("build: a locked test edited through the shell fails the gate", async () => {
@@ -80,19 +116,24 @@ test("build: only the session that owns the build can record into it", async () 
   const owner = t.active().build;
   fs.writeFileSync(path.join(t.repo, ".pi/pb/active.json"), JSON.stringify({ ...t.active(), build: path.join(t.workspace, "someone-else.jsonl") }));
   const r = await t.tool("pb_done", {});
-  assert.match(r.error ?? "", /only into the build this session owns/);
+  assert.match(r.error ?? "", /does not own the build/);
   assert.notEqual(owner, undefined);
 });
 
-test("build: a build live in another Pi process is refused; one whose process died resumes", async () => {
+test("build: another session owning the build is refused, even in this process; a dead one resumes", async () => {
   const t = setup();
   await planAndLock(t, async () => {});
   const other = path.join(t.workspace, "other.jsonl");
   fs.writeFileSync(other, "{}\n");
+  markLiveSession(other);
   const write = (pid: number) => fs.writeFileSync(path.join(t.repo, ".pi/pb/active.json"), JSON.stringify({ ...t.active(), build: other, pid }));
+  write(process.pid);
+  await t.run("build");
+  assert.match(t.notes.at(-1) ?? "", /being worked on in another session/);
   write(process.ppid);
   await t.run("build");
-  assert.match(t.notes.at(-1) ?? "", /being built in another Pi process/);
+  assert.match(t.notes.at(-1) ?? "", /being worked on in another session/);
+  forgetLiveSession(other);
   write(2 ** 22 + 12345);
   const before = t.instructions.length;
   await t.run("build");
@@ -115,6 +156,33 @@ test("undo: back to the last green gate, and to the base without losing the lock
   await t.run("undo", "base");
   assert.equal(t.read("src/order.mjs"), ORIGINAL);
   assert.equal(t.read("tests/order.test.mjs"), ORDER_TEST, "the contract stays");
+});
+
+test("commit: a build live in another Pi process is not committed", async () => {
+  const t = setup();
+  await planAndLock(t, async () => {});
+  const other = path.join(t.workspace, "other.jsonl");
+  fs.writeFileSync(other, "{}\n");
+  fs.writeFileSync(path.join(t.repo, ".pi/pb/active.json"), JSON.stringify({ ...t.active(), build: other, pid: process.ppid }));
+  await t.run("commit");
+  assert.equal(t.editorTexts.length, 0, "no editor, no commit");
+  assert.match(t.notes.at(-1) ?? "", /is still building/);
+});
+
+test("commit: once the change is done, another Pi can commit", async () => {
+  process.env.MOCK_REVIEW = "[]";
+  const t = setup();
+  await planAndLock(t, async (text, tool) => {
+    if (!text.startsWith("[pb:build")) return;
+    await tool("write", { path: "src/order.mjs", content: CANCEL_IMPLEMENTATION });
+    await tool("pb_done", {});
+  });
+  const other = path.join(t.workspace, "other.jsonl");
+  fs.writeFileSync(other, "{}\n");
+  fs.writeFileSync(path.join(t.repo, ".pi/pb/active.json"), JSON.stringify({ ...t.active(), build: other, pid: process.ppid }));
+  await t.run("commit");
+  assert.equal(t.editorTexts.length, 1, "the human's own Pi gets the editor");
+  assert.match(t.lastPost(), /Committed/);
 });
 
 test("commit: only offered paths, never .pi/, the message from the brief, and a removed marker cancels", async () => {
@@ -155,14 +223,39 @@ test("cross-repo: a fixture copy that drifts from its source fails the gate", as
   assert.match(report, /contract fixtures: \.\.\/web\/fixtures\/order.json differ from fixtures\/order.json/);
 });
 
+test("probe recovery: a file edited meanwhile keeps its record until it can be put back", async () => {
+  const t = setup();
+  const { sha256 } = await import("../extensions/pb/change.ts");
+  const file = path.join(t.repo, "src/order.mjs");
+  const record = recoveryFile(t.repo, file);
+  const probed = "probed\n";
+  fs.mkdirSync(path.dirname(record), { recursive: true });
+  fs.writeFileSync(record, JSON.stringify({ file, original: ORIGINAL, originalHash: sha256(ORIGINAL), probedHash: sha256(probed), pid: 2 ** 22 + 12345 }));
+  fs.writeFileSync(file, "changed by a human\n");
+  await t.sessionStart();
+  assert.equal(fs.existsSync(record), true, "the record holds the only copy of the original");
+  assert.match(t.notes.at(-1) ?? "", /kept the recovery record/);
+  fs.writeFileSync(file, probed);
+  await t.sessionStart();
+  assert.equal(fs.readFileSync(file, "utf8"), ORIGINAL, "the next start puts it back");
+  assert.equal(fs.existsSync(record), false);
+});
+
 test("probe recovery: a probe a killed Pi left applied is put back at the next session start", async () => {
   const t = setup();
   const file = path.join(t.repo, "src/order.mjs");
   fs.writeFileSync(file, "probed\n");
   const { sha256 } = await import("../extensions/pb/change.ts");
-  fs.writeFileSync(path.join(t.repo, ".pi/pb/probe-pending.json"), JSON.stringify({ file, original: ORIGINAL, probedHash: sha256("probed\n") }));
+  const record = recoveryFile(t.repo, file);
+  fs.mkdirSync(path.dirname(record), { recursive: true });
+  fs.writeFileSync(record, JSON.stringify({ file, original: ORIGINAL, probedHash: sha256("probed\n"), pid: 2 ** 22 + 12345 }));
   await t.sessionStart();
   assert.equal(fs.readFileSync(file, "utf8"), ORIGINAL);
   assert.match(t.notes.at(-1) ?? "", /put back/);
+
+  fs.writeFileSync(file, "probed\n");
+  fs.writeFileSync(record, JSON.stringify({ file, original: ORIGINAL, probedHash: sha256("probed\n"), pid: process.ppid }));
+  await t.sessionStart();
+  assert.equal(fs.readFileSync(file, "utf8"), "probed\n", "a probe from a live Pi is not undone by another session");
 });
 

@@ -280,7 +280,7 @@ export const LOCK = (over: Record<string, unknown> = {}) => ({
   title: "Admins can cancel a pending order",
   brief: "## Goal\nA pending order can be cancelled; any other order refuses.\n\n## Decisions\n- Throw on a non-pending order: callers must not cancel a shipped one.\n\n## Not covered by tests\nNothing.",
   tests: [{ path: "tests/order.test.mjs", content: ORDER_TEST }],
-  commands: [{ repo: ".", command: "node tests/order.test.mjs" }],
+  commands: [{ repo: ".", runner: "node", files: ["tests/order.test.mjs"] }],
   ...over,
 });
 

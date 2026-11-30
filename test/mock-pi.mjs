@@ -47,7 +47,19 @@ if (system.includes("You are an EXPLORER")) {
 }
 if (system.includes("You are a TRIER")) {
   if (process.env.MOCK_GUARD_OUT) fs.writeFileSync(process.env.MOCK_GUARD_OUT, `${process.env.PI_PB_TRY_GUARD ?? ""}\n${argv.join("\n")}`);
-  for (const [file, content] of Object.entries(JSON.parse(process.env.MOCK_TRY_WRITE ?? "{}"))) if (brief.includes(file)) fs.writeFileSync(file, content);
+  const writes = Object.entries(JSON.parse(process.env.MOCK_TRY_WRITE ?? "{}")).filter(([file]) => brief.includes(file));
+  if (brief.includes("hang") && writes.length) {
+    console.log(JSON.stringify({ type: "tool_execution_start", toolCallId: "hang-write", toolName: "write", args: { paths: writes.map(([f]) => f) } }));
+    await new Promise((r) => setTimeout(r, 100));
+    for (const [file, content] of writes) fs.writeFileSync(file, content);
+    await new Promise((r) => setTimeout(r, 5000)); // no end event: the runner must kill and flush
+  }
+  if (writes.length) {
+    console.log(JSON.stringify({ type: "tool_execution_start", toolCallId: "mock-write", toolName: "write", args: { paths: writes.map(([f]) => f) } }));
+    await new Promise((r) => setTimeout(r, 200));
+  }
+  for (const [file, content] of writes) fs.writeFileSync(file, content);
+  if (writes.length) console.log(JSON.stringify({ type: "tool_execution_end", toolCallId: "mock-write" }));
   if (brief.includes("slow")) await new Promise((r) => setTimeout(r, 300));
   say([{ type: "text", text: "## Conclusion\nIt works." }]);
   process.exit(0);

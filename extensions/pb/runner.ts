@@ -247,7 +247,7 @@ async function runFreshProcess(o: RunOptions): Promise<RunResult> {
         }
         // Every message's text is kept: answers routinely span turns (analysis, calls, conclusion).
         if (texts.length) res.text = res.text ? `${res.text}\n${texts.join("\n")}` : texts.join("\n");
-        if (o.maxToolCalls && res.toolCalls.length > o.maxToolCalls) stop("steps");
+        if (o.maxToolCalls && res.toolCalls.length >= o.maxToolCalls) stop("steps");
       };
 
       proc.stdout.on("data", (d) => {
@@ -265,6 +265,7 @@ async function runFreshProcess(o: RunOptions): Promise<RunResult> {
         if (idleTimer) clearTimeout(idleTimer);
         if (o.signal) o.signal.removeEventListener("abort", onAbort);
         if (buf.trim()) onLine(buf);
+        running.clear();
         if (res.aborted || res.stoppedBy) return resolve(1);
         if (signal) {
           res.error = res.error || `killed by ${signal}${stderr.trim() ? `: ${stderr.trim().slice(-2000)}` : ""}`;

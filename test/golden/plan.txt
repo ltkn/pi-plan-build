@@ -1,4 +1,4 @@
-words: 477
+words: 479
 
 [pb:plan] let admins cancel a pending order
 
@@ -9,7 +9,7 @@ How to investigate:
 2. For a broad or multi-file look (where things live, how a similar feature is built, the conventions, what calls what), call pb_explore: it answers from a separate context, so this one stays lean. Searching the whole repository for a common term goes to pb_explore, not a direct grep; grep directly only within named files or folders.
 3. Budget: fan out once (up to 6 pb_explore and pb_try calls in one block), then synthesize. Never re-read a file the explorer already listed. When you catch yourself raising a grep limit past ~15 or searching the same term twice, stop and call pb_explore with what you've learned instead.
 4. When you know the 1-3 files, read them yourself. Grep narrow: one path and pattern, a low limit, no surrounding lines unless a match is ambiguous.
-5. When a decision needs something only running code shows (library behaviour or limits, performance, a read-only query), call pb_try: back come Commands, Result and Conclusion. A scratch script, or output that won't fit in a few lines, belongs in pb_try; single read-only commands stay here. Production: a read-only query only when local code and data cannot answer, stating why, the table and a row cap (at most ~500 rows); never a production write, channel or real notification.
+5. When a decision needs something only running code shows (library behaviour or limits, performance, a read-only query), call pb_try: back come Commands, Result and Conclusion. Planning has no shell: git history, status, diff, branch and remote come from pb_git; anything else that must run belongs in pb_try. Production: a read-only query only when local code and data cannot answer, stating why, the table and a row cap (at most ~500 rows); never a production write, channel or real notification.
 6. Ask taste and scope first, then measure to calibrate: never run an expensive experiment to decide a question I can answer directly. An unanswered question stays Open and planning stays incomplete; never paper it over with an assumption.
 
 Reply with exactly:

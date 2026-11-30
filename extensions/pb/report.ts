@@ -7,9 +7,11 @@ import { type Finding, type ReviewState, type Verdict, readGate, readLock, readR
 import { gateReport } from "./gate.ts";
 import { safeLine } from "./markdown.ts";
 import { changeRepos, cmd } from "./session.ts";
+import { renderTestCommand } from "./test-spec.ts";
 import { changedFiles, shownPath, snapshot } from "./workspace.ts";
 
-const blockingOpen = (f: Finding) => f.priority !== "P2" && (f.status === "open" || f.status === "left") && (f.kind === "bug" || f.probeOutcome === "confirmed");
+const blockingOpen = (f: Finding) =>
+  (f.status === "open" || f.status === "left") && (f.kind === "gap" ? f.probeOutcome === "confirmed" : f.priority !== "P2");
 
 export function verdictOf(o: { reported: boolean; gateOk: boolean; findings: Finding[] }): Verdict {
   if (!o.reported) return "NO VERDICT";
@@ -19,7 +21,7 @@ export function verdictOf(o: { reported: boolean; gateOk: boolean; findings: Fin
 
 const STATUS_TEXT: Record<Finding["status"], (f: Finding) => string> = {
   open: (f) => (f.kind === "gap" ? `open — confirmed: ${f.probeDetail ?? "the probe survived"}` : "open"),
-  fixed: (f) => `fixed — proven by \`${f.proof}\``,
+  fixed: (f) => `fixed — proven by \`${(f.proof && renderTestCommand(f.proof)?.command) ?? "a test command"}\``,
   untested: (f) => `closed without a test — ${f.reason ?? "no reason given"}`,
   disproved: (f) => `dropped — ${f.probeDetail ?? "a test caught the probe"}`,
   lead: (f) => `unconfirmed lead${f.probeDetail ? ` — ${f.probeDetail}` : ""}`,
@@ -28,12 +30,13 @@ const STATUS_TEXT: Record<Finding["status"], (f: Finding) => string> = {
 };
 
 export function findingsReport(findings: Finding[]): string[] {
-  return findings.map((f) => `${f.id}. [${f.priority} ${f.kind}]${f.file ? ` ${f.file}${f.line ? `:${f.line}` : ""}` : ""} ${safeLine(f.title)} — ${STATUS_TEXT[f.status](f)}`);
+  return findings.map((f) => `${f.id}. [${f.priority} ${f.kind}]${f.file ? ` ${safeLine(f.file)}${f.line ? `:${f.line}` : ""}` : ""} ${safeLine(f.title)} — ${safeLine(STATUS_TEXT[f.status](f))}`);
 }
 
 /** The verdict now: a fix round that closed every P0/P1 turns CHANGES NEEDED into PASS, with no second review. */
 export function currentVerdict(review: ReviewState, gateOk: boolean): Verdict {
-  if (review.verdict === "NO VERDICT") return review.verdict;
+  // A review done against a red gate was never verified: a later green gate doesn't make its old findings new.
+  if (review.verdict === "NO VERDICT" || review.verdict === "UNVERIFIED") return review.verdict;
   return verdictOf({ reported: true, gateOk, findings: review.findings });
 }
 
@@ -47,7 +50,7 @@ export function finalReport(cwd: string, name: string): string {
   const built = changeRepos(cwd, lock).map(({ repo, base }) => {
     const current = snapshot(repo, "pb: report");
     const files = current ? changedFiles(repo, base, current).filter((f) => !f.startsWith(".pi/")) : [];
-    return `${repo.name === "." ? "the project" : repo.name}: ${files.length} file${files.length === 1 ? "" : "s"} changed${files.length && files.length <= 12 ? ` (${files.map((f) => shownPath(repo.name, f)).join(", ")})` : ""}`;
+    return `${safeLine(repo.name === "." ? "the project" : repo.name)}: ${files.length} file${files.length === 1 ? "" : "s"} changed${files.length && files.length <= 12 ? ` (${files.map((f) => safeLine(shownPath(repo.name, f))).join(", ")})` : ""}`;
   });
   const pending = lock.requests.filter((r) => r.status === "pending");
   const lines = [
@@ -58,9 +61,9 @@ export function finalReport(cwd: string, name: string): string {
     gate.last ? gateReport(gate.last) : "The gate hasn't run.",
   ];
   if (review) lines.push("", review.findings.length ? `The review (${review.at}):` : "The review found nothing.", ...findingsReport(review.findings));
-  if (lock.passingAtLock.length) lines.push("", `Locked while still passing: ${lock.passingAtLock.join(", ")}.`);
-  if (pending.length) lines.push("", `Lock-change requests nobody decided (no UI): ${pending.map((r) => `${r.path} — ${r.reason}`).join("; ")}. \`/${cmd("build")}\` asks again.`);
-  if (gate.assumed?.length) lines.push("", `The builder assumed: ${gate.assumed.join("; ")}.`);
+  if (lock.passingAtLock.length) lines.push("", `Locked while still passing: ${lock.passingAtLock.map(safeLine).join(", ")}.`);
+  if (pending.length) lines.push("", `Lock-change requests nobody decided (no UI): ${pending.map((r) => `${safeLine(r.path)} — ${safeLine(r.reason)}`).join("; ")}. \`/${cmd("build")}\` asks again.`);
+  if (gate.assumed?.length) lines.push("", `The builder assumed: ${gate.assumed.map(safeLine).join("; ")}.`);
   const open = review?.findings.filter((f) => f.status === "open" || f.status === "left" || f.status === "lead") ?? [];
   const next = !gateOk ? `\`/${cmd("build")}\` to go on` : open.length ? `\`/${cmd("fix")} ${open.map((f) => f.id).join(" ")}\` for what's open, or \`/${cmd("commit")}\`` : `\`/${cmd("commit")}\``;
   lines.push("", `Next: ${next}.`);

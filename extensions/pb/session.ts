@@ -22,6 +22,17 @@ export function roleOf(active: Active | undefined, session: string | undefined):
   return undefined;
 }
 
+/** The one role check for guards: a session without a saved file has no role, and ownership must be exact. */
+export function hasRole(active: Active | undefined, session: string | undefined, role: Role): boolean {
+  return !!session && roleOf(active, session) === role;
+}
+
+/** The one authorization point for pb's tools: throws unless this session owns the role of the active change. */
+export function requireRole(active: Active | undefined, session: string | undefined, role: Role): void {
+  if (!session) throw new Error(`pb needs a saved session to ${role === "build" ? "build" : "plan"}.`);
+  if (roleOf(active, session) !== role) throw new Error(`This session does not own the ${role} of the active change.`);
+}
+
 export interface ActiveChange {
   active: Active;
   name: string;

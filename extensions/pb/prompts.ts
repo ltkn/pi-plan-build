@@ -46,7 +46,7 @@ const INVESTIGATION = `1. ${MAP_FIRST}
 2. For a broad or multi-file look (where things live, how a similar feature is built, the conventions, what calls what), call pb_explore: it answers from a separate context, so this one stays lean. Searching the whole repository for a common term goes to pb_explore, not a direct grep; grep directly only within named files or folders.
 3. Budget: fan out once (up to 6 pb_explore and pb_try calls in one block), then synthesize. Never re-read a file the explorer already listed. When you catch yourself raising a grep limit past ~15 or searching the same term twice, stop and call pb_explore with what you've learned instead.
 4. When you know the 1-3 files, read them yourself. Grep narrow: one path and pattern, a low limit, no surrounding lines unless a match is ambiguous.
-5. When a decision needs something only running code shows (library behaviour or limits, performance, a read-only query), call pb_try: back come Commands, Result and Conclusion. A scratch script, or output that won't fit in a few lines, belongs in pb_try; single read-only commands stay here. ${PRODUCTION_RULE}
+5. When a decision needs something only running code shows (library behaviour or limits, performance, a read-only query), call pb_try: back come Commands, Result and Conclusion. Planning has no shell: git history, status, diff, branch and remote come from pb_git; anything else that must run belongs in pb_try. ${PRODUCTION_RULE}
 6. Ask taste and scope first, then measure to calibrate: never run an expensive experiment to decide a question I can answer directly. An unanswered question stays Open and planning stays incomplete; never paper it over with an assumption.`;
 
 /** How the planner writes the lock: the brief, the acceptance tests and how to run them. */
@@ -64,7 +64,7 @@ const LOCK_RULES = `When I agree with the plan, call pb_lock once with:
   - At least one abuse case when the change adds or modifies an entry point: what hostile or broken input does there (a caller over the limit, a file whose references form a cycle, a file name carrying shell syntax).
   - Failing now, for the behaviour that is missing: pb runs them and sends back any that already pass. A test may reference code that doesn't exist yet.
   - Reusing the project's test helpers and fixtures; each readable on its own.
-- commands: for each repository with tests, one command that runs exactly those test files (for example \`npx vitest run <files>\`, or \`./mvnw -B -pl <module> -am test -Dtest=<Classes> -Dsurefire.failIfNoSpecifiedTests=false\`). No \`;\`, \`|\`, \`&&\`, \`$\` or network access: pb asks me before running such a command.
+- commands: for each repository with tests, one \`{ repo, runner, files }\`: \`runner\` must be \`node\`, so pb executes each locked test file directly and its exit status proves that file ran; framework runners take the path as a filter and cannot prove it, so they are refused. \`files\` are repository-relative paths of the test files (for example \`["tests/order.test.mjs"]\`). Write acceptance tests as standalone Node scripts that exit non-zero on failure; pb builds \`node <file>\` itself, so no flag, shell, wrapper or outside path can reach the runner.
 - fixtures, for a change across repositories: the contract both sides share (an API response, say) as one file in the repository that provides it and an identical copy in each one that consumes it. The provider's tests assert the real response matches it; the consumer's tests use the copy as their mocked response.
 - repos: the sibling repositories (\`../<name>\`) the change will modify, those without tests included.`;
 
@@ -125,7 +125,7 @@ export function explorerBrief(question: string, steps: number, context?: string)
   return `# Question\n\n${safeBlock(question).trim()}${context ? `\n\n# What is being worked on\n\n${safeLine(context)}` : ""}\n\nBudget: read at most ~20 files. pb stops you after ${steps} tool calls, so answer before that: if the question needs more, answer what you have and say which sub-question to split off.\n\n# Return exactly\n\n## Answer — the conclusion first, 5-15 lines\n## Files — \`path:line — role\`, up to ~20, no pastes; one role is \`pattern to imitate\` when relevant\n## Uncertainties — what wasn't found, or would need running code`;
 }
 
-export const TRY_SYSTEM = `You are a TRIER in a fresh context: you settle a question by running code, so the conversation that asked doesn't pay for the output. ${MAP_FIRST} Then run commands, one-off scripts or single-file programs in a temporary directory outside the project: never create or change a project file (pb puts back anything you change there, and says so). For a database, read-only queries only. ${PRODUCTION_RULE} pb refuses commands that write to a system outside this machine (database writes, cluster, cloud and infrastructure changes, HTTP writes, remote shells, pushes), and your shell runs without database, cloud and cluster credentials: use a local or scratch copy. Bound every command before you run it: size the input and the loop first, and wrap anything that could hang in \`timeout <seconds>\`; pb stops a command, and the run, at its limit. Be concise: conclusion first. Include only the evidence the question asked for. Your answer is all that goes back.`;
+export const TRY_SYSTEM = `You are a TRIER in a fresh context: you settle a question by running code, so the conversation that asked doesn't pay for the output. ${MAP_FIRST} Then run commands, one-off scripts or single-file programs in the scratch copy pb gives you, or a temporary directory outside it: never write outside the copy. For a database, read-only queries only. ${PRODUCTION_RULE} pb refuses commands that write to a system outside this machine (database writes, cluster, cloud and infrastructure changes, HTTP writes, remote shells, pushes), and your shell starts without database, cloud and cluster credentials from the environment: use a local or scratch copy. Commands still run as the user, with their environment and filesystem access: do not read secrets. Bound every command before you run it: size the input and the loop first, and wrap anything that could hang in \`timeout <seconds>\`; pb stops a command, and the run, at its limit. Be concise: conclusion first. Include only the evidence the question asked for. Your answer is all that goes back.`;
 
 export function tryBrief(goal: string, limits: string, steps: number, context?: string): string {
   return `# Goal\n\n${safeBlock(goal).trim()}${context ? `\n\n# What is being worked on\n\n${safeLine(context)}` : ""}\n\n${limits}\nBudget: pb stops you after ${steps} tool calls, so conclude before that.\n\n# Return exactly\n\n## Commands — what you ran, one line each\n## Result — evidence: exits and output excerpts, up to ~20 lines\n## Conclusion — what this establishes, 3-10 lines`;
@@ -188,12 +188,12 @@ export function fixPrompt(o: { name: string; items: Finding[]; direction?: strin
 
 For a bug:
 1. Write a regression test that fails now because of the bug.
-2. Call pb_red with the finding's number and a command that runs that test: pb must see it fail.
+2. Call pb_red with the finding's number and \`{ runner, files, repo? }\` pointing at that test: pb builds the command and must see it fail. Set \`repo\` when the test lives in a different repository from the finding (\`".\` or \`../<name>\`).
 3. Fix the code.
 For a test gap (the code may be right, but nothing tests it):
 1. Write the missing test.
-2. Call pb_probe_check with the finding's number and a command that runs that test: pb breaks the code with the reviewer's probe, and your test must fail, then pass once pb restores the code.
-A finding no test can cover: give the reason in pb_done's \`untested\`.
+2. Call pb_probe_check with the finding's number and \`{ runner, files, repo? }\` pointing at that test (\`repo\` defaults to the probe's repository): pb builds the command, breaks the code with the reviewer's probe, and your test must fail, then pass once pb restores the code.
+A finding no test can cover: leave it open, say why in your final message, and carry on; pb keeps it open.
 When every finding is handled, call pb_done: pb reruns each proof (it must pass now) and the whole gate.
 
 Findings:

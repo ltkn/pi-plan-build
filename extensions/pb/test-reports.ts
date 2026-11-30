@@ -7,7 +7,9 @@
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
+import { type CommandInput, argvCommand, commandText, shellCommand } from "./command.ts";
 import { packageScript } from "./manifest.ts";
+import { safeLine, scrubSecrets } from "./markdown.ts";
 import { shellQuote } from "./shell-rules.ts";
 
 export interface TestFailure {
@@ -19,10 +21,32 @@ export interface TestFailure {
 export interface TestReport {
   passed: string[];
   failures: TestFailure[];
+  /** repository-relative paths the runner itself attributes results to; the only sound test identity */
+  files: string[];
 }
 
+/** A parsed report can show failures even when the runner exits 0 (e.g. maven.test.failure.ignore). */
+export const testsFailed = (result: { ok: boolean }, failures?: readonly unknown[]): boolean => !result.ok || (failures?.length ?? 0) > 0;
+
+const usesVitest = (command: CommandInput, root: string): boolean => {
+  const text = commandText(command);
+  const argv = "argv" in command ? command.argv.join(" ") : "";
+  return /\bvitest\b/.test(`${text} ${argv}`) || (/^npm (?:run )?test\b/.test(text.trim()) && /\bvitest\b/.test(packageScript(root, "test") ?? ""));
+};
+
+/** For these runners pb redirects the report to a private file: no file means the tests never ran. */
+export const expectsReport = (command: CommandInput, root: string): boolean => {
+  const text = commandText(command);
+  return usesVitest(command, root) || /\bpytest\b/.test(text) || (/\b(?:mvn|mvnw|gradle|gradlew)\b/.test(text) && /\btest\b/.test(text));
+};
+
 const ENTITIES: Record<string, string> = { lt: "<", gt: ">", amp: "&", quot: '"', apos: "'" };
-const decode = (s: string) => s.replace(/&(lt|gt|amp|quot|apos|#\d+|#x[0-9a-f]+);/gi, (m, e: string) => (e[0] === "#" ? String.fromCodePoint(e[1] === "x" || e[1] === "X" ? parseInt(e.slice(2), 16) : Number(e.slice(1))) : (ENTITIES[e.toLowerCase()] ?? m)));
+const decode = (s: string) =>
+  s.replace(/&(lt|gt|amp|quot|apos|#\d+|#x[0-9a-f]+);/gi, (m, e: string) => {
+    if (e[0] !== "#") return ENTITIES[e.toLowerCase()] ?? m;
+    const point = e[1] === "x" || e[1] === "X" ? Number.parseInt(e.slice(2), 16) : Number.parseInt(e.slice(1), 10);
+    return Number.isInteger(point) && point >= 0 && point <= 0x10ffff && !(point >= 0xd800 && point <= 0xdfff) ? String.fromCodePoint(point) : m;
+  });
 const attributes = (s: string) => Object.fromEntries([...s.matchAll(/([\w:-]+)="([^"]*)"/g)].map((m) => [m[1], decode(m[2])]));
 
 /** Stack frames of test frameworks and runtimes: never the place a failure is in the project's code. */
@@ -32,9 +56,10 @@ const firstLine = (s: string) => s.split("\n").map((l) => l.trim()).find(Boolean
 
 /** A JUnit XML report: every testcase, with a failure or error as its message and first project frame. */
 export function parseJUnitXml(xml: string): TestReport {
-  const report: TestReport = { passed: [], failures: [] };
+  const report: TestReport = { passed: [], failures: [], files: [] };
   for (const m of xml.matchAll(/<testcase\b([^>]*?)(?:\/>|>([\s\S]*?)<\/testcase>)/g)) {
     const a = attributes(m[1]);
+    if (a.file) report.files.push(a.file.replace(/\\/g, "/").replace(/^\.\//, ""));
     const name = [a.classname, a.name].filter(Boolean).join(".");
     const body = m[2] ?? "";
     if (/<skipped\b/.test(body)) continue;
@@ -53,7 +78,7 @@ export function parseJUnitXml(xml: string): TestReport {
 
 /** vitest's JSON reporter output. */
 export function parseVitestJson(json: string, root: string): TestReport {
-  const report: TestReport = { passed: [], failures: [] };
+  const report: TestReport = { passed: [], failures: [], files: [] };
   let data: unknown;
   try {
     data = JSON.parse(json);
@@ -63,6 +88,13 @@ export function parseVitestJson(json: string, root: string): TestReport {
   const files = (data as { testResults?: unknown }).testResults;
   if (!Array.isArray(files)) return report;
   for (const file of files) {
+    // `name` is the path the runner actually loaded: unlike the test title, the model cannot forge it by
+    // naming a test after a locked file.
+    if (typeof (file as { name?: unknown }).name === "string") {
+      const abs = path.resolve(root, (file as { name: string }).name);
+      const rel = path.relative(root, abs).split(path.sep).join("/");
+      if (rel && !rel.startsWith("..") && !path.isAbsolute(rel)) report.files.push(rel);
+    }
     const results = (file as { assertionResults?: unknown }).assertionResults;
     if (!Array.isArray(results)) continue;
     for (const r of results as { fullName?: string; title?: string; status?: string; failureMessages?: string[] }[]) {
@@ -78,7 +110,7 @@ export function parseVitestJson(json: string, root: string): TestReport {
   return report;
 }
 
-export const mergeReports = (reports: TestReport[]): TestReport => ({ passed: reports.flatMap((r) => r.passed), failures: reports.flatMap((r) => r.failures) });
+export const mergeReports = (reports: TestReport[]): TestReport => ({ passed: reports.flatMap((r) => r.passed), failures: reports.flatMap((r) => r.failures), files: reports.flatMap((r) => r.files) });
 
 /** Where JUnit-writing build tools put their reports, below a repository root (bounded depth). */
 const REPORT_DIRS = new Set(["surefire-reports", "failsafe-reports", "test-results"]);
@@ -124,18 +156,25 @@ const readCapped = (file: string) => {
  * A test command set up to leave a report pb can read: vitest and pytest get a reporter flag pointing at a
  * private file; JUnit-writing build tools (Maven, Gradle) are read from their report folders afterwards.
  */
-export function withReport(command: string, root: string): { command: string; read: (sinceMs: number) => TestReport | undefined; cleanup: () => void } {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "pb-report-"));
+export function withReport(command: CommandInput, root: string, reportDir?: string): { command: CommandInput; read: (sinceMs: number) => TestReport | undefined; cleanup: () => void } {
+  const dir = fs.mkdtempSync(path.join(reportDir ?? os.tmpdir(), "pb-report-"));
   const file = path.join(dir, "report");
   const cleanup = () => fs.rmSync(dir, { recursive: true, force: true });
-  const usesVitest = /\bvitest\b/.test(command) || (/^npm (?:run )?test\b/.test(command.trim()) && /\bvitest\b/.test(packageScript(root, "test") ?? ""));
-  if (usesVitest) {
-    const flags = `--reporter=default --reporter=json --outputFile.json=${shellQuote(`${file}.json`)}`;
-    const wrapped = /\bvitest\b/.test(command) ? `${command} ${flags}` : `${command} -- ${flags}`;
+  const text = commandText(command);
+  const argv = "argv" in command ? command.argv : undefined;
+  /** Append reporter flags as data for argv, as one quoted suffix for a project's own shell command. */
+  const withFlags = (flags: string[], separate: boolean): CommandInput => {
+    if (!argv) return shellCommand(`${text}${separate ? " --" : ""} ${flags.map(shellQuote).join(" ")}`);
+    return argvCommand(text, [...argv, ...(separate ? ["--"] : []), ...flags]);
+  };
+  if (usesVitest(command, root)) {
+    const flags = ["--reporter=default", "--reporter=json", `--outputFile.json=${file}.json`];
+    // A package script needs `--` before the runner's flags; a direct runner does not.
+    const wrapped = withFlags(flags, !/\bvitest\b/.test(text));
     return { command: wrapped, read: () => (fs.existsSync(`${file}.json`) ? parseVitestJson(readCapped(`${file}.json`), root) : undefined), cleanup };
   }
-  if (/\bpytest\b/.test(command)) {
-    return { command: `${command} --junitxml=${shellQuote(`${file}.xml`)}`, read: () => (fs.existsSync(`${file}.xml`) ? parseJUnitXml(readCapped(`${file}.xml`)) : undefined), cleanup };
+  if (/\bpytest\b/.test(text)) {
+    return { command: withFlags([`--junitxml=${file}.xml`], false), read: () => (fs.existsSync(`${file}.xml`) ? parseJUnitXml(readCapped(`${file}.xml`)) : undefined), cleanup };
   }
   return {
     command,
@@ -149,6 +188,11 @@ export function withReport(command: string, root: string): { command: string; re
 
 /** Failures as the builder reads them: one line each, capped. */
 export function failureLines(failures: TestFailure[], limit = 30): string[] {
-  const lines = failures.slice(0, limit).map((f) => `  - ${f.name}: ${f.message.slice(0, 300)}${f.at ? ` (at ${f.at})` : ""}`);
+  const lines = failures.slice(0, limit).map((f) => {
+    const name = scrubSecrets(safeLine(f.name)).slice(0, 200);
+    const message = scrubSecrets(safeLine(f.message)).slice(0, 300);
+    const at = f.at ? ` (at ${scrubSecrets(safeLine(f.at)).slice(0, 200)})` : "";
+    return `  - ${name}: ${message}${at}`;
+  });
   return failures.length > limit ? [...lines, `  - … and ${failures.length - limit} more`] : lines;
 }

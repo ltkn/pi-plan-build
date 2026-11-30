@@ -17,7 +17,11 @@ const LOCK: Lock = {
   tests: [{ path: "src/order/cancel.test.ts", sha256: "0".repeat(64) }, { path: "../web/src/cancel.test.ts", sha256: "1".repeat(64) }],
   fixtures: [{ source: "fixtures/order.json", copies: ["../web/fixtures/order.json"] }],
   fixtureFiles: [],
-  commands: [{ repo: ".", command: "npx vitest run src/order/cancel.test.ts" }, { repo: "../web", command: "npx vitest run src/cancel.test.ts" }],
+  commands: [
+    { repo: ".", runner: "npx-vitest", files: ["src/order/cancel.test.ts"], command: "npx vitest run src/order/cancel.test.ts", argv: ["npx", "vitest", "run", "src/order/cancel.test.ts"] },
+    { repo: "../web", runner: "npx-vitest", files: ["src/cancel.test.ts"], command: "npx vitest run src/cancel.test.ts", argv: ["npx", "vitest", "run", "src/cancel.test.ts"] },
+  ],
+  commandInputs: [],
   repos: [],
   others: [],
   changedWhilePlanning: [],

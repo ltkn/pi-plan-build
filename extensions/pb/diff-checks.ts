@@ -3,6 +3,7 @@
  * and hygiene on the lines the change adds. A secret is reported by file and line, never echoed.
  */
 import { dependenciesIn, isDependencyManifest, isLockfile } from "./manifest.ts";
+import { safeLine } from "./markdown.ts";
 import { type Repo, changedLines, diffText, fileAt, shownPath } from "./workspace.ts";
 
 export const TEST_FILE =
@@ -24,7 +25,7 @@ export function weakening(repo: Repo, base: string, current: string, files: stri
   for (const f of files.filter(isTestPath)) {
     const before = fileAt(repo, base, f);
     if (before === undefined) continue;
-    const shown = shownPath(repo.name, f);
+    const shown = safeLine(shownPath(repo.name, f));
     const after = fileAt(repo, current, f);
     if (after === undefined) {
       out.push(`${shown}: deleted`);
@@ -71,21 +72,24 @@ export function hygiene(repo: Repo, base: string, current: string, files: string
   if (!files.length) return result;
   const lines = changedLines(diffText(repo, base, current, { unified: 0, paths: files }));
   for (const [file, { added }] of lines) {
-    const shown = shownPath(repo.name, file);
+    const shown = safeLine(shownPath(repo.name, file));
     const test = isTestPath(file);
     for (const { line, text } of added) {
+      let secret = false;
       for (const s of SECRETS) {
         if (!s.re.test(text)) continue;
+        secret = true;
         if (test) result.notes.push(`${shown}:${line}: ${s.kind} in a test file (a throwaway fixture?)`);
         else result.blocking.push(`${shown}:${line}: ${s.kind}. Remove it and keep secrets out of the code`);
       }
       if (CONFLICT.test(text)) result.blocking.push(`${shown}:${line}: a merge-conflict marker`);
-      if (!test && DEBUG.some((d) => d.files.test(file) && d.re.test(text))) result.notes.push(`${shown}:${line}: a debug statement: ${text.trim().slice(0, 120)}`);
+      // A secret is reported by file and line only: never echo the line that carried it, even as a debug note.
+      if (!secret && !test && DEBUG.some((d) => d.files.test(file) && d.re.test(text))) result.notes.push(`${shown}:${line}: a debug statement: ${safeLine(text).slice(0, 120)}`);
     }
   }
   const mentioned = (name: string) => brief.toLowerCase().includes(name.toLowerCase());
   for (const file of files) {
-    const shown = shownPath(repo.name, file);
+    const shown = safeLine(shownPath(repo.name, file));
     if (isLockfile(file)) {
       result.notes.push(`${shown}: the lockfile changed`);
       continue;
