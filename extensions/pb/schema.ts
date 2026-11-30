@@ -1,4 +1,4 @@
-/** Tool-parameter schemas: TypeBox, the same package Pi 1.5+ hands its extensions for `typebox`. */
+/** Tool-parameter schemas: TypeBox, the same package Pi hands its extensions for `typebox`. */
 import { type TUnsafe, Type } from "typebox";
 
 export { Type };
