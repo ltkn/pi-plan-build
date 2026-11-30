@@ -367,7 +367,11 @@ function claimLease(root: string): { name: string; held: boolean } | undefined {
   }
 }
 
-/** Throw away an unusable warm copy where no other run is looking: the rename gives this run a path only it names. */
+/**
+ * Throw away a warm copy no other run is looking at. The rename comes first, so this run deletes a path only it
+ * names: the change's own path is free immediately, and no run can claim a folder that is halfway deleted. The
+ * name it moves to says what it is, for the session-start sweep to take if this deletion cannot finish.
+ */
 function discardWarmCopy(root: string): void {
   const aside = path.join(path.dirname(root), `${TRASH_PREFIX}${path.basename(root)}-${randomBytes(4).toString("hex")}`);
   try {
@@ -415,9 +419,9 @@ export function removeGateWorkspace(cwd: string, changeName: string): void {
   if (!mine) return;
   if (!mine.held) return releaseLease(root, mine.name);
   try {
-    fs.rmSync(root, { recursive: true, force: true }); // takes this run's own claim with it
+    discardWarmCopy(root); // this run's own claim goes with the folder
   } catch {
-    // A cache that won't go is only disk: the next session start asks again.
+    // A cache that won't go is only disk: it waits under a name that says so, and the next session start asks again.
   }
 }
 
@@ -443,7 +447,11 @@ export function removeStaleGateWorkspaces(cwd: string, activeName?: string): voi
   }
   for (const name of names) {
     if (name.startsWith(TRASH_PREFIX)) {
-      fs.rmSync(path.join(project, name), { recursive: true, force: true });
+      try {
+        fs.rmSync(path.join(project, name), { recursive: true, force: true });
+      } catch {
+        // One leftover that won't go doesn't hold up the copies beside it: it is asked for again next time.
+      }
       continue;
     }
     if (!KEBAB_NAME.test(name) || name === activeName) continue;

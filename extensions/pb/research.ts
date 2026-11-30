@@ -24,10 +24,16 @@ export const MAX_COPY_BYTES = 2 * 1024 * 1024 * 1024;
 /** How deep a copy follows submodules. Working trees nested deeper than this are not workspaces to experiment in. */
 const MAX_SUBMODULE_DEPTH = 3;
 
-/** The bytes a copy may still take: one total over a repository and the submodules inside it, not one each. */
+/** The bytes one copy may take: a bound, and what of it is still unspent over a repository and its submodules. */
 export interface CopyBudget {
+  /** The whole bound for one copy, which is what a refusal names however much has been spent. */
+  limit: number;
+  /** What the bound still allows, spent by a repository and the submodules inside it together. */
   left: number;
 }
+
+/** The bound for one copy, nothing spent against it yet. */
+export const copyBudget = (limit = MAX_COPY_BYTES): CopyBudget => ({ limit, left: limit });
 
 const fileSize = (bytes: number): string =>
   bytes >= 1024 ** 3 ? `${(bytes / 1024 ** 3).toFixed(1)} GB` : bytes >= 1024 ** 2 ? `${Math.round(bytes / 1024 ** 2)} MB` : bytes >= 1024 ? `${Math.round(bytes / 1024)} KB` : `${bytes} bytes`;
@@ -47,22 +53,32 @@ const answer = (text: string): AgentToolResult<undefined> => ({ content: [{ type
  */
 type CopyEntry = { rel: string; kind: "file"; mode: number; size: number } | { rel: string; kind: "link"; to: string };
 
+/** A listed or recorded name that can name a path inside a repository: relative, cleaned, and never empty. */
+const listedInside = (rel: string): boolean => !!rel && !path.isAbsolute(rel) && !rel.split("/").some((p) => p === "" || p === "..");
+
+/**
+ * Where a resolved path belongs inside a repository: its name there, or undefined when it is the repository
+ * itself or lies outside it. The repository is measured by its real path, so a path is judged by where it lands;
+ * a copy of the repository inside itself would never end.
+ */
+function insideRepository(root: string, target: string): string | undefined {
+  const where = path.relative(fs.realpathSync(root), target);
+  return where === "" || where.startsWith("..") || path.isAbsolute(where) ? undefined : where;
+}
+
 function copyEntry(root: string, rel: string): CopyEntry | undefined {
   // A listed name is repository-relative by construction; anything else is not something pb was told to copy.
   const parts = rel.split("/");
-  if (!rel || path.isAbsolute(rel) || parts.some((p) => p === ".." || p === "")) return undefined;
-  if (parts.some((p) => p === ".git" || p === "node_modules")) return undefined;
+  if (!listedInside(rel) || parts.some((p) => p === ".git" || p === "node_modules")) return undefined;
   const abs = path.join(root, ...parts);
   try {
     const listed = fs.lstatSync(abs);
     // The bytes and bits that matter are the ones that travel: a link carries what it points at.
     if (!listed.isSymbolicLink()) return listed.isFile() ? { rel, kind: "file", mode: listed.mode, size: listed.size } : undefined;
-    const target = fs.realpathSync(abs);
-    const where = path.relative(root, target);
-    // A link that leaves the repository, or that points at the repository itself, is not part of it: the copy is
-    // written into a tree beside it, and a copy of the repository inside itself would never end.
-    if (where === "" || where.startsWith("..") || path.isAbsolute(where)) return undefined;
-    const real = fs.statSync(target);
+    // A link that leaves the repository, or that points at the repository itself, is not part of it.
+    const where = insideRepository(root, fs.realpathSync(abs));
+    if (where === undefined) return undefined;
+    const real = fs.statSync(path.join(root, ...where.split("/")));
     return real.isDirectory() ? { rel, kind: "link", to: where } : real.isFile() ? { rel, kind: "file", mode: real.mode, size: real.size } : undefined;
   } catch {
     return undefined; // gone since git listed it, or a link that goes nowhere
@@ -74,7 +90,7 @@ function submodulePaths(root: string): string[] {
   return split0(tryGit(root, ["ls-files", "-z", "--cached", "-s"]))
     .filter((record) => record.startsWith("160000 "))
     .map((record) => record.slice(record.indexOf("\t") + 1))
-    .filter((rel) => !!rel && !path.isAbsolute(rel) && !rel.split("/").some((p) => p === "" || p === ".."))
+    .filter(listedInside)
     .sort();
 }
 
@@ -96,7 +112,7 @@ function scratchRepo(copy: string): void {
  * written, so an oversized repository is refused rather than half-copied. A recorded submodule comes as its own
  * working files, without its git metadata, spending what the repository's byte bound still allows.
  */
-export async function copyRepositoryFiles(root: string, copy: string, name: string, signal?: AbortSignal, budget: CopyBudget = { left: MAX_COPY_BYTES }, depth = 0): Promise<void> {
+export async function copyRepositoryFiles(root: string, copy: string, name: string, signal?: AbortSignal, budget = copyBudget(), depth = 0): Promise<void> {
   const listed = split0(git(root, ["ls-files", "-z", "--cached", "--others", "--exclude-standard"]));
   const files: { rel: string; mode: number; link?: string }[] = [];
   let total = 0;
@@ -113,7 +129,7 @@ export async function copyRepositoryFiles(root: string, copy: string, name: stri
     }
   }
   if (total > budget.left)
-    throw new Error(`${name === "." ? "the project" : name} would copy ${files.length} files totalling ${fileSize(total)} into the experiment, over pb's ${fileSize(budget.left)} bound for one copy. Narrow \`workspace\` in .pi/pb/config.json to the repositories the question needs, or ignore what it doesn't.`);
+    throw new Error(`${name === "." ? "the project" : name} would copy ${files.length} files totalling ${fileSize(total)} into the experiment, over pb's ${fileSize(budget.limit)} bound for one copy${depth > 0 ? ` — ${name} is a submodule, and a repository and its submodules spend that bound together (${fileSize(budget.limit - budget.left)} of it spent above)` : ""}. Narrow \`workspace\` in .pi/pb/config.json to the repositories the question needs, or ignore what it doesn't.`);
   const made = new Set<string>();
   for (const f of files) {
     if (signal?.aborted) throw new Error(ABORTED);
@@ -138,10 +154,20 @@ export async function copyRepositoryFiles(root: string, copy: string, name: stri
   for (const rel of submodulePaths(root)) {
     if (signal?.aborted) throw new Error(ABORTED);
     const source = path.join(root, ...rel.split("/"));
-    // Recorded but never checked out is an empty folder in the real tree too, and one that lost its git metadata
-    // is just a folder: either way there is no repository there to follow.
-    if (!fs.existsSync(path.join(source, ".git"))) continue;
-    await copyRepositoryFiles(fs.realpathSync(source), path.join(copy, ...rel.split("/")), `${name}/${rel}`, signal, budget, depth + 1);
+    // A recorded submodule is followed only where one actually is: a folder of this repository, reached without
+    // following a link. A link in its place, or a folder that resolves outside the repository, is somebody else's
+    // tree — held to the rule every other link is — and its files would travel as though the project owned them.
+    let checkout: string;
+    try {
+      if (fs.lstatSync(source).isSymbolicLink()) continue;
+      checkout = fs.realpathSync(source);
+    } catch {
+      continue; // never checked out, or gone since git listed it
+    }
+    if (insideRepository(root, checkout) === undefined) continue;
+    // A folder that lost its git metadata is only a folder: there is no repository there to follow.
+    if (!fs.existsSync(path.join(checkout, ".git"))) continue;
+    await copyRepositoryFiles(checkout, path.join(copy, ...rel.split("/")), `${name}/${rel}`, signal, budget, depth + 1);
   }
 }
 

@@ -16,7 +16,9 @@ between the agent and "done":
    the gate itself (format, build, the locked tests, the suite, lint, analyzers, test weakening, hygiene) and
    sends every failure back at once. Those commands run in a private copy of the change, never in your working
    tree, and the change keeps that copy between runs: the second gate starts from the first one's build output,
-   so an incremental build stays incremental.
+   so an incremental build stays incremental. What stays warm between runs is what the project's tracked
+   `.gitignore` files ignore: a folder that ignores itself with a `.gitignore` of its own (a tool's cache, a
+   virtualenv) is cleared before every run — list it in the project's `.gitignore` to keep it warm.
 4. **Attack it.** A fresh, read-only reviewer that never saw the build looks for what the tests don't show.
    A test gap it claims comes with a probe: pb breaks that line in a private copy and runs the tests there,
    so a claim is dropped when a test catches it and no experiment reaches the working tree. P0/P1 bugs and

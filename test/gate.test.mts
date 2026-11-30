@@ -490,6 +490,36 @@ test("gate: a warm copy another run has claimed is never deleted; a free one is"
   }
   removeGateWorkspace(r.root, name);
   assert.equal(fs.existsSync(warm), false, "and once nobody holds it, the cache goes");
+  assert.deepEqual(fs.readdirSync(path.dirname(warm)).filter((n) => n.startsWith("trash-")), [], "the name it was moved to is deleted in the same breath");
+});
+
+test("gate: a copy pb has claimed is taken away by its path, so a half-deleted folder is never claimable", () => {
+  const r = repoWith({ "src/a.mjs": "a\n" });
+  const name = "warm-stuck";
+  const warm = gateWorkspaceRoot(r.root, name);
+  const project = path.dirname(warm);
+  const stuck = path.join(warm, "project", "stuck");
+  fs.mkdirSync(stuck, { recursive: true });
+  fs.writeFileSync(path.join(stuck, "left"), "over\n");
+  fs.chmodSync(stuck, 0o000); // a folder whose contents cannot be unlinked: this deletion cannot finish
+  try {
+    removeGateWorkspace(r.root, name);
+    assert.equal(fs.existsSync(warm), false, "the change's path is gone at once, deletion finished or not");
+    const trash = fs.readdirSync(project).filter((n) => n.startsWith("trash-"));
+    assert.equal(trash.length, 1, `what could not be deleted waits under a name that says so: ${trash.join(" , ")}`);
+    assert.doesNotThrow(() => removeStaleGateWorkspaces(r.root), "a leftover that won't go does not break the sweep");
+    fs.chmodSync(path.join(project, trash[0], "project", "stuck"), 0o700);
+    removeStaleGateWorkspaces(r.root);
+    assert.deepEqual(fs.readdirSync(project).filter((n) => n.startsWith("trash-")), [], "and a session start takes it once it can");
+  } finally {
+    for (const leftover of fs.readdirSync(project).filter((n) => n.startsWith("trash-"))) {
+      try {
+        fs.chmodSync(path.join(project, leftover, "project", "stuck"), 0o700); // so the temp folder can be removed
+      } catch {
+        // gone already
+      }
+    }
+  }
 });
 
 test("gate: a copy in a folder someone else could write is not used, and that folder is not touched", async () => {

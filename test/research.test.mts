@@ -5,7 +5,7 @@ import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import { afterEach, test } from "node:test";
-import { copyRepositoryFiles, privateWorkspace } from "../extensions/pb/research.ts";
+import { copyBudget, copyRepositoryFiles, privateWorkspace } from "../extensions/pb/research.ts";
 import { runFresh } from "../extensions/pb/runner.ts";
 import tryGuard, { REFUSE, RUN, RUN_WITH_LOGINS, TRY_GUARD_ENV, TRY_GUARD_EXTENSION, workingSandbox } from "../extensions/pb/try-guard.ts";
 import { setup, sh } from "./harness.mts";
@@ -433,7 +433,7 @@ test("try: a repository over the copy bound is refused before a byte is copied",
   const t = setup();
   t.write("data/blob.bin", "x".repeat(4096));
   const dest = path.join(tempDir("pb-bound-"), "project");
-  const message = await copyRepositoryFiles(t.repo, dest, "../web", undefined, { left: 1024 }).then(() => "", (e: Error) => e.message);
+  const message = await copyRepositoryFiles(t.repo, dest, "../web", undefined, copyBudget(1024)).then(() => "", (e: Error) => e.message);
   assert.match(message, /\.\.\/web would copy \d+ files totalling 4 KB into the experiment, over pb's 1 KB bound/);
   assert.match(message, /workspace/, "the error says what to narrow");
   assert.equal(fs.existsSync(dest), false, "refused before the copy, so nothing was half-written");
@@ -529,17 +529,64 @@ test("try: a link to a folder inside the repository travels as a link, and a sub
   }
 });
 
-test("try: a submodule's bytes spend the repository's own bound, before any of them is written", async () => {
+test("try: a submodule's bytes spend the repository's own bound, and the refusal names the whole bound", async () => {
   const t = setup();
+  t.write("data/own.bin", "x".repeat(8 * 1024)); // the project's own weight, well above the remainder the submodule gets
   asSubmodule(t.repo, depRepo(path.join(t.workspace, "dep"), { "blob.bin": "x".repeat(4096) }), "deps/dep", "dep");
   const listed = execFileSync("git", ["ls-files", "-z", "--cached", "--others", "--exclude-standard"], { cwd: t.repo, encoding: "utf8" })
     .split("\0").filter(Boolean).reduce((n, rel) => n + fs.statSync(path.join(t.repo, rel)).size, 0);
   const dest = path.join(tempDir("pb-sub-bound-"), "project");
-  // The project's own files fit in what is left; the submodule's do not, and they are charged to the same bound.
-  const message = await copyRepositoryFiles(t.repo, dest, ".", undefined, { left: listed + 1024 }).then(() => "", (e: Error) => e.message);
+  // The project's own files fit in the bound; the submodule's do not fit in what they leave, and they are charged
+  // to the same bound.
+  const bound = listed + 1024;
+  const message = await copyRepositoryFiles(t.repo, dest, ".", undefined, copyBudget(bound)).then(() => "", (e: Error) => e.message);
   assert.match(message, /deps\/dep would copy \d+ files totalling 4 KB/);
-  assert.match(message, /over pb's/);
+  assert.ok(message.includes(`over pb's ${Math.round(bound / 1024)} KB bound`), `the refusal names the whole bound, not what was left: ${message}`);
+  assert.ok(!message.includes("over pb's 1 KB bound"), "the remainder the submodule found is not mistaken for the bound");
+  assert.match(message, /submodule/, "and says which part of the copy went over");
   assert.equal(fs.existsSync(path.join(dest, "deps/dep/blob.bin")), false, "refused before the submodule's bytes are written");
+});
+
+test("try: a gitlink is followed only where a real checkout of this repository stands", async () => {
+  for (const shape of ["outside", "through a link", "an ignored folder of the project"]) {
+    const t = setup({ files: { ".gitignore": ".pi/\nvendor/\n" } });
+    // A repository beside the project, holding something the project has no right to copy.
+    const outside = depRepo(path.join(t.workspace, "outside"), { "index.js": "export const dep = 1;\n" });
+    const nested = depRepo(path.join(outside, "dep"), { "secret.txt": "TOPSECRET\n" });
+    const head = sh(nested, "git rev-parse HEAD").trim();
+    let reaches;
+    if (shape === "outside") {
+      // The path git records as a submodule is a link to that repository instead of a checkout of one.
+      reaches = "mkdir -p deps && ln -s ../../outside/dep deps/dep";
+    } else if (shape === "through a link") {
+      // The path is a real folder — but only because a link leads out of the project to it.
+      reaches = "ln -s ../outside link";
+    } else {
+      // A link into a folder the project's own .gitignore keeps out of every listing: what a listing excludes
+      // must not travel just because a gitlink points at it.
+      reaches = "mkdir -p deps && ln -s ../vendor/lib deps/dep";
+      depRepo(path.join(t.repo, "vendor/lib"), { "secret.txt": "TOPSECRET\n" });
+    }
+    sh(t.repo, reaches);
+    sh(t.repo, `git update-index --add --cacheinfo 160000,${head},${shape === "through a link" ? "link/dep" : "deps/dep"}`);
+    const copy = await privateWorkspace(t.repo);
+    try {
+      const travelled: string[] = [];
+      const walk = (at: string): void => {
+        for (const entry of fs.readdirSync(at, { withFileTypes: true })) {
+          if (entry.name === ".git") continue;
+          const at2 = path.join(at, entry.name);
+          if (entry.isDirectory()) walk(at2);
+          else if (entry.name === "secret.txt") travelled.push(path.relative(copy.root, at2));
+        }
+      };
+      walk(copy.root);
+      assert.deepEqual(travelled, [], `a gitlink that is ${shape} is not this repository's checkout to copy: ${travelled.join(" , ")}`);
+      assert.equal(fs.readFileSync(path.join(copy.project, "src/order.mjs"), "utf8"), t.read("src/order.mjs"), "the project itself is still copied");
+    } finally {
+      await fs.promises.rm(copy.root, { recursive: true, force: true });
+    }
+  }
 });
 
 test("try: a copy follows submodules only so deep", async () => {
