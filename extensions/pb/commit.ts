@@ -8,8 +8,9 @@ import { randomUUID } from "node:crypto";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { activeUnreadable, appendLog, changeState, clearActive, readActive } from "./change.ts";
 import type { GateRepo } from "./gate.ts";
-import { activeChange, changeRepos, cmd, post } from "./session.ts";
-import { changedFiles, commitTree, git, head, projectRepo, shownPath, siblingRepos, snapshot, treeId } from "./workspace.ts";
+import { removeGateWorkspace } from "./gate-workspace.ts";
+import { activeChange, changeRepos, cmd, post, workspaceSiblings } from "./session.ts";
+import { changedFiles, commitTree, git, head, projectRepo, shownPath, snapshot, treeId } from "./workspace.ts";
 
 const LIST_CAP = 30;
 
@@ -66,7 +67,7 @@ export function registerCommit(pi: ExtensionAPI) {
       const groups: (GateRepo & { files: string[] })[] = (
         change
           ? changeRepos(ctx.cwd, change.lock)
-          : [projectRepo(ctx.cwd), ...siblingRepos(ctx.cwd)].flatMap((repo) => {
+          : [projectRepo(ctx.cwd), ...workspaceSiblings(ctx.cwd)].flatMap((repo) => {
               const base = head(repo);
               return base && treeId(repo) !== commitTree(repo, base) ? [{ repo, base }] : [];
             })
@@ -111,7 +112,11 @@ export function registerCommit(pi: ExtensionAPI) {
       }
       const left = files.filter((f) => !chosen.files.includes(f));
       const everything = !left.length;
-      if (change && everything) clearActive(ctx.cwd);
+      if (change && everything) {
+        clearActive(ctx.cwd);
+        // The change is shipped: its warm gate copy has no future run to make faster.
+        removeGateWorkspace(ctx.cwd, change.name);
+      }
       post(pi, `**✅ Committed** ${shas} — ${subject}${left.length ? ` · left out, still uncommitted: ${left.join(", ")}` : ""}${change && everything ? `\n\n${change.name} is done. Next: \`/${cmd("plan")} <what>\` for the next change.` : ""}`);
     },
   });

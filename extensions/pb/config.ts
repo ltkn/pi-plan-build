@@ -4,7 +4,7 @@
  */
 import * as fs from "node:fs";
 import * as path from "node:path";
-import { PROJECT, SIBLING_NAME } from "./workspace.ts";
+import { PROJECT, SIBLING_NAME, siblingRepo } from "./workspace.ts";
 import { STATE_DIR } from "./change.ts";
 
 /** A command setting: "auto" detects it, null disables it, anything else is the command. */
@@ -37,6 +37,10 @@ export interface Config {
   tryTimeoutSec: number;
   /** the tool calls one pb_explore or pb_try run may make */
   maxResearchSteps: number;
+  /** the tool calls one review run may make, before its one final turn to report */
+  maxReviewSteps: number;
+  /** the sibling repositories (`"../<name>"`) pb measures as part of the workspace */
+  workspace: string[];
   reviewer: RoleModel;
   planner: RoleModel;
   /** pb_explore and pb_try */
@@ -57,6 +61,8 @@ export const DEFAULT_CONFIG: Config = {
   exploreTimeoutSec: 0,
   tryTimeoutSec: 3600,
   maxResearchSteps: 40,
+  maxReviewSteps: 60,
+  workspace: [],
   reviewer: {},
   planner: {},
   explorer: {},
@@ -147,12 +153,30 @@ export function readConfig(cwd: string): { config: Config; notes: string[] } {
   }
   const lock = r.lock === undefined ? "auto" : r.lock === "auto" || r.lock === "confirm" ? r.lock : (notes.push('lock must be "auto" or "confirm"'), "auto");
   const autoFix = r.autoFix === undefined ? true : typeof r.autoFix === "boolean" ? r.autoFix : (notes.push("autoFix must be true or false"), true);
-  const count = (key: "maxProbes" | "maxAttempts" | "maxResearchSteps", min: number, max = 50) => {
+  const count = (key: "maxProbes" | "maxAttempts" | "maxResearchSteps" | "maxReviewSteps", min: number, max = 50) => {
     const v = r[key];
     if (v === undefined) return DEFAULT_CONFIG[key];
     if (typeof v === "number" && Number.isInteger(v) && v >= min && v <= max) return v;
     notes.push(`${key} must be a whole number from ${min} to ${max}`);
     return DEFAULT_CONFIG[key];
+  };
+  // A sibling pb has no reason to measure is a folder of the human's: only a named one is part of the workspace.
+  const workspace = (v: unknown): string[] => {
+    if (v === undefined) return [];
+    if (!Array.isArray(v)) {
+      notes.push('workspace must be a list of "../<name>" repositories');
+      return [];
+    }
+    const out: string[] = [];
+    for (const entry of v) {
+      const repo = typeof entry === "string" ? siblingRepo(cwd, entry) : undefined;
+      if (!repo) {
+        notes.push(`workspace entry ${JSON.stringify(entry)?.slice(0, 60)} is not a git repository beside the project (../<name>)`);
+        continue;
+      }
+      if (!out.includes(repo.name)) out.push(repo.name);
+    }
+    return out;
   };
   return {
     config: {
@@ -166,6 +190,8 @@ export function readConfig(cwd: string): { config: Config; notes: string[] } {
       exploreTimeoutSec: seconds(r.exploreTimeoutSec, DEFAULT_CONFIG.exploreTimeoutSec, "exploreTimeoutSec", notes),
       tryTimeoutSec: seconds(r.tryTimeoutSec, DEFAULT_CONFIG.tryTimeoutSec, "tryTimeoutSec", notes),
       maxResearchSteps: count("maxResearchSteps", 1, 500),
+      maxReviewSteps: count("maxReviewSteps", 10, 200),
+      workspace: workspace(r.workspace),
       reviewer: roleModel(r.reviewer, "reviewer", notes),
       planner: roleModel(r.planner, "planner", notes),
       explorer: roleModel(r.explorer, "explorer", notes),

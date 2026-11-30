@@ -16,7 +16,7 @@ import { type CommandInput, argvCommand, commandText, runCommand, shellCommand }
 import type { Config } from "./config.ts";
 import { isTestPath } from "./diff-checks.ts";
 import { type GateRepo, runTests } from "./gate.ts";
-import { gateWorkspace } from "./gate-workspace.ts";
+import { gateWorkspace, persistentGateWorkspace } from "./gate-workspace.ts";
 import { stackCommands } from "./stack.ts";
 import { lockedTestCommand } from "./test-spec.ts";
 import { testsFailed } from "./test-reports.ts";
@@ -206,9 +206,11 @@ export async function runProbe(o: { cwd: string; config: Config; repos: GateRepo
     if (!bytes) return inconclusive(`pb cannot validate ${f.path} before the probe runs`);
     lockedBytes.set(f.path, bytes.toString());
   }
-  // A probe carries reviewer-written text with the trust of the builder's code. Run it where the gate runs:
-  // a project command can then rewrite anything in the copy, but never the working tree or pb's state.
-  const workspace = gateWorkspace(o.repos, snapshots, locked, lockedBytes);
+  // A probe carries reviewer-written text with the trust of the builder's code. Run it where the gate runs, in
+  // the change's own warm copy: a project command can then rewrite anything in the copy, but never the working
+  // tree or pb's state, and the probe starts from the same build output the gate left. The reset before the next
+  // use is what undoes the probe, and the copy is released as soon as this one is done — probes run one at a time.
+  const workspace = o.lock ? persistentGateWorkspace(o.cwd, o.lock.name, o.repos, snapshots, locked, lockedBytes) : gateWorkspace(o.repos, snapshots, locked, lockedBytes);
   try {
     const copy = workspace.repos.find((r) => r.repo.name === repo.name);
     if (!copy) return inconclusive(`${repo.name} is not part of the probe workspace`);

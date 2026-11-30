@@ -5,7 +5,8 @@ import * as path from "node:path";
 import { test } from "node:test";
 import { DEFAULT_CONFIG, type Config } from "../extensions/pb/config.ts";
 import { gateReport, runGate } from "../extensions/pb/gate.ts";
-import { projectRepo, siblingRepos, snapshot, treeId } from "../extensions/pb/workspace.ts";
+import { enterLease, gateWorkspaceRoot, persistentGateWorkspace, releaseLease, removeGateWorkspace, removeStaleGateWorkspaces, settleLease } from "../extensions/pb/gate-workspace.ts";
+import { type Repo, projectRepo, snapshot } from "../extensions/pb/workspace.ts";
 import { type Lock, sha256 } from "../extensions/pb/change.ts";
 import { sh } from "./harness.mts";
 import { tempDir } from "./temp.mts";
@@ -54,7 +55,10 @@ test("gate: formatting touches only the change's files, never a locked one", asy
   r.write("src/a.mjs", "a2\n");
   r.write("tests/locked.test.mjs", "locked\n");
   const log = path.join(r.root, "..", `${path.basename(r.root)}-format.log`);
-  const lock = { tests: [{ path: "tests/locked.test.mjs", sha256: "0".repeat(64) }], fixtureFiles: [], fixtures: [], others: [], commandInputs: [] } as unknown as Lock;
+  const lock: Lock = {
+    name: "x", title: "x", lockedAt: "", tests: [{ path: "tests/locked.test.mjs", sha256: "0".repeat(64) }],
+    fixtures: [], fixtureFiles: [], commandInputs: [], repos: [{ name: ".", base: r.base }], others: [], changedWhilePlanning: [], passingAtLock: [], requests: [],
+  };
   await runGate({ cwd: r.root, config: config({ format: `node -e "require('fs').appendFileSync(process.argv[1], process.argv.slice(2).join(' ') + '\\n')" ${log}` }), repos: [{ repo: r.repo, base: r.base }], lock, format: true });
   assert.equal(fs.readFileSync(log, "utf8").trim(), "src/a.mjs");
 });
@@ -67,13 +71,11 @@ test("gate: formatting is judged on the bytes it leaves, not the ones it replace
   });
   r.write("src/a.mjs", "b\n");
   const check = path.join(r.root, "tests/check.mjs");
-  const lock = {
-    tests: [{ path: "tests/check.mjs", sha256: sha256(fs.readFileSync(check)) }],
-    fixtureFiles: [], fixtures: [], commandInputs: [], others: siblingRepos(r.root).flatMap((s) => {
-      const tree = treeId(s);
-      return tree ? [{ name: s.name, tree }] : [];
-    }),
-  } as unknown as Lock;
+  // Nothing beside this project is named in `workspace`, so nothing outside the change is measured.
+  const lock: Lock = {
+    name: "x", title: "x", lockedAt: "", tests: [{ path: "tests/check.mjs", sha256: sha256(fs.readFileSync(check)) }],
+    fixtures: [], fixtureFiles: [], commandInputs: [], repos: [{ name: ".", base: r.base }], others: [], changedWhilePlanning: [], passingAtLock: [], requests: [],
+  };
   const result = await runGate({ cwd: r.root, config: config({ format: "node format.mjs", test: null }), repos: [{ repo: r.repo, base: r.base }], lock, format: true });
   assert.equal(result.checks.some((c) => c.status === "failed"), false, gateReport(result));
   assert.equal(result.checks.find((c) => c.check === "locked tests")?.status, "passed", "the locked test saw the formatted bytes");
@@ -209,4 +211,392 @@ test("gate: an installed dependency deep in the tree is there in the private cop
   const result = await runGate({ cwd: r.root, config: config({}), repos: [{ repo: r.repo, base: r.base }], lock, format: false });
   assert.equal(result.ok, true, gateReport(result));
   assert.equal(fs.existsSync(path.join(r.root, deep, "index.mjs")), true, "the real install is untouched");
+});
+
+/* ---------------- the warm copy one change keeps between runs ---------------- */
+
+/** The folder every gate of one change returns to: asserted by path, because it must be the same one next time. */
+const copyFile = (r: { root: string }, change: string, ...parts: string[]) => path.join(gateWorkspaceRoot(r.root, change), "project", ...parts);
+const readCopy = (r: { root: string }, change: string, ...parts: string[]) => fs.readFileSync(copyFile(r, change, ...parts), "utf8");
+/** The claims sitting on a warm copy, whoever wrote them. */
+const leaseNames = (at: string) => fs.readdirSync(at).filter((n) => n.startsWith("lease-"));
+
+/** A lock for a named change: the change name is what picks the warm copy, so each test needs its own. */
+const warmLock = (r: { root: string; base: string }, name: string, tests: string[]): Lock => ({
+  name,
+  title: name,
+  lockedAt: "",
+  tests: tests.map((t) => ({ path: t, sha256: sha256(fs.readFileSync(path.join(r.root, t))) })),
+  fixtures: [],
+  fixtureFiles: [],
+  commandInputs: [],
+  repos: [{ name: ".", base: r.base }],
+  others: [],
+  changedWhilePlanning: [],
+  passingAtLock: [],
+  requests: [],
+});
+
+const gateOf = (r: { root: string; repo: Repo; base: string }, name: string, tests: string[], commands: Record<string, unknown> = {}) =>
+  runGate({ cwd: r.root, config: config(commands), repos: [{ repo: r.repo, base: r.base }], lock: warmLock(r, name, tests), format: false });
+
+/** A build that counts its own runs, into a folder git ignores: exactly what a warm copy exists to keep. */
+const COUNT_BUILD = `node -e "const f='out/count';require('fs').mkdirSync('out',{recursive:true});let n=0;try{n=+require('fs').readFileSync(f,'utf8')}catch{};require('fs').writeFileSync(f,String(n+1))"`;
+
+/** A locked test that leaves a rewritten tracked file and a stray one behind, once, and passes. */
+const LEAVES_ONCE = `import fs from "node:fs";
+if (!fs.existsSync("out/left")) {
+  fs.mkdirSync("out", { recursive: true });
+  fs.writeFileSync("out/left", "");
+  fs.writeFileSync("src/order.mjs", "rewritten by the run\\n");
+  fs.mkdirSync("nested", { recursive: true });
+  fs.writeFileSync("nested/stray.mjs", "left behind\\n");
+}
+`;
+
+/** A locked test that rewrites its own bytes once: the contract itself has to come back for the next run. */
+const TAMPER_ONCE = `import fs from "node:fs";
+if (!fs.existsSync("out/tampered")) {
+  fs.mkdirSync("out", { recursive: true });
+  fs.writeFileSync("out/tampered", "");
+  fs.chmodSync("acceptance/tamper.mjs", 0o644);
+  fs.writeFileSync("acceptance/tamper.mjs", "rewritten by the run\\n");
+}
+`;
+
+test("gate: one change keeps one copy, so an ignored build output survives and the next build is incremental", async () => {
+  const r = repoWith({ ".gitignore": ".pi/\nout/\n", "acceptance/count.mjs": "console.log('ok');\n" });
+  const counts: string[] = [];
+  for (let run = 0; run < 2; run++) {
+    const gate = await gateOf(r, "warm-build", ["acceptance/count.mjs"], { build: COUNT_BUILD });
+    assert.equal(gate.ok, true, gateReport(gate));
+    counts.push(readCopy(r, "warm-build", "out", "count"));
+  }
+  assert.deepEqual(counts, ["1", "2"], "the second build started from the first one's output and ran again");
+});
+
+test("gate: the reset rewrites only what differs, so an untouched file keeps its mtime and a changed one arrives", async () => {
+  const r = repoWith({ "src/steady.mjs": "steady\n", "src/order.mjs": "one\n" });
+  let gate = await gateOf(r, "warm-mtime", []);
+  assert.equal(gate.ok, true, gateReport(gate));
+  const steadyMtime = fs.statSync(copyFile(r, "warm-mtime", "src", "steady.mjs")).mtimeMs;
+  assert.equal(readCopy(r, "warm-mtime", "src", "order.mjs"), "one\n");
+
+  r.write("src/order.mjs", "two\n");
+  gate = await gateOf(r, "warm-mtime", []);
+  assert.equal(gate.ok, true, gateReport(gate));
+  assert.equal(fs.statSync(copyFile(r, "warm-mtime", "src", "steady.mjs")).mtimeMs, steadyMtime, "an unchanged file is not rewritten, so a build's own cache stays valid");
+  assert.equal(readCopy(r, "warm-mtime", "src", "order.mjs"), "two\n", "what did change arrives");
+});
+
+test("gate: the reset deletes what the snapshot doesn't have and keeps what git ignores", async () => {
+  const r = repoWith({ ".gitignore": ".pi/\nout/\n", "src/order.mjs": "one\n", "src/gone.mjs": "temporary\n", "acceptance/leaves.mjs": LEAVES_ONCE });
+  let gate = await gateOf(r, "warm-reset", ["acceptance/leaves.mjs"], { build: COUNT_BUILD });
+  assert.equal(gate.ok, true, gateReport(gate));
+  assert.equal(readCopy(r, "warm-reset", "src", "order.mjs"), "rewritten by the run\n", "the run really did work in the copy");
+  assert.equal(fs.existsSync(copyFile(r, "warm-reset", "nested", "stray.mjs")), true);
+
+  fs.rmSync(path.join(r.root, "src", "gone.mjs"));
+  // No locked test this time: nothing runs in the copy, so whatever is found there is the reset's own work.
+  gate = await gateOf(r, "warm-reset", []);
+  assert.equal(gate.ok, true, gateReport(gate));
+  assert.equal(readCopy(r, "warm-reset", "src", "order.mjs"), "one\n", "a tracked file a run rewrote is back to the snapshot");
+  assert.equal(fs.existsSync(copyFile(r, "warm-reset", "nested", "stray.mjs")), false, "an untracked file a run left is gone, and its emptied folder with it");
+  assert.equal(fs.existsSync(copyFile(r, "warm-reset", "src", "gone.mjs")), false, "a file that is gone from the snapshot is gone from the copy");
+  assert.equal(readCopy(r, "warm-reset", "out", "count"), "1", "ignored build output is exactly what survives");
+});
+
+test("gate: a locked file a run overwrote comes back from the bytes the lock recorded", async () => {
+  const r = repoWith({ ".gitignore": ".pi/\nout/\n", "acceptance/tamper.mjs": TAMPER_ONCE });
+  const bytes = fs.readFileSync(path.join(r.root, "acceptance", "tamper.mjs"), "utf8");
+  let gate = await gateOf(r, "warm-tamper", ["acceptance/tamper.mjs"], { build: COUNT_BUILD });
+  assert.equal(gate.ok, false, "a contract file rewritten mid-gate is caught");
+  assert.match(gateReport(gate), /changed during the gate: acceptance\/tamper\.mjs/);
+  assert.equal(readCopy(r, "warm-tamper", "acceptance", "tamper.mjs"), "rewritten by the run\n");
+
+  gate = await gateOf(r, "warm-tamper", ["acceptance/tamper.mjs"], { build: COUNT_BUILD });
+  assert.equal(gate.ok, true, gateReport(gate));
+  assert.equal(readCopy(r, "warm-tamper", "acceptance", "tamper.mjs"), bytes, "the contract the next run is judged against is the one the lock holds");
+  assert.equal(fs.statSync(copyFile(r, "warm-tamper", "acceptance", "tamper.mjs")).mode & 0o222, 0, "and read-only again");
+});
+
+test("gate: the copy's git is pb's own again before the next run", async () => {
+  const r = repoWith({ "src/a.mjs": "a\n" });
+  const setHooks = `node -e "require('child_process').execFileSync('git',['config','core.hooksPath','hooks'])"`;
+  let gate = await gateOf(r, "warm-git", [], { build: setHooks });
+  assert.equal(gate.ok, true, gateReport(gate));
+  assert.match(fs.readFileSync(copyFile(r, "warm-git", ".git", "config"), "utf8"), /hooksPath = hooks/, "the command really did change the copy's git");
+
+  gate = await gateOf(r, "warm-git", []);
+  assert.equal(gate.ok, true, gateReport(gate));
+  const gitConfig = fs.readFileSync(copyFile(r, "warm-git", ".git", "config"), "utf8");
+  assert.doesNotMatch(gitConfig, /hooksPath = hooks/);
+  assert.match(gitConfig, /hooksPath = \/dev\/null/, "pb's safe config is written from scratch");
+});
+
+test("gate: a report from an earlier run cannot stand in as this one's proof", async () => {
+  const r = repoWith({ "acceptance/x.mjs": `import fs from "node:fs";
+fs.mkdirSync("report", { recursive: true });
+fs.writeFileSync("report/TEST-old.xml", "<testsuite/>");
+fs.mkdirSync("../pb-reports", { recursive: true });
+fs.writeFileSync("../pb-reports/TEST-old.xml", "<testsuite/>");
+` });
+  const warm = gateWorkspaceRoot(r.root, "warm-reports");
+  let gate = await gateOf(r, "warm-reports", ["acceptance/x.mjs"]);
+  assert.equal(gate.ok, true, gateReport(gate));
+  assert.equal(fs.existsSync(path.join(warm, "project", "report", "TEST-old.xml")), true, "the run really did write one");
+  assert.equal(fs.existsSync(path.join(warm, "pb-reports", "TEST-old.xml")), true);
+
+  gate = await gateOf(r, "warm-reports", []);
+  assert.equal(gate.ok, true, gateReport(gate));
+  assert.deepEqual(fs.readdirSync(path.join(warm, "pb-reports")), [], "pb's own report directory starts empty every run");
+  assert.equal(fs.existsSync(path.join(warm, "project", "report")), false, "and a report folder inside the copy is gone with it");
+});
+
+test("gate: a run of a change whose warm copy is held works in a fresh copy, and leaves the holder alone", async () => {
+  const r = repoWith({ "src/a.mjs": "a\n" });
+  const warm = gateWorkspaceRoot(r.root, "warm-held");
+  const holder = persistentGateWorkspace(r.root, "warm-held", [{ repo: r.repo, base: r.base }], { ".": snapshot(r.repo, "first")! }, [], new Map());
+  const rival = enterLease(warm); // another run asking for the same copy
+  const claims = leaseNames(warm); // the holder's own claim, and this one
+  try {
+    assert.equal(holder.root, warm, "the first claim works in the change's own copy");
+    assert.equal(settleLease(warm, rival), false, "a second claim on a copy that is held stands down");
+    const second = persistentGateWorkspace(r.root, "warm-held", [{ repo: r.repo, base: r.base }], { ".": snapshot(r.repo, "second")! }, [], new Map());
+    try {
+      assert.notEqual(second.root, warm, "and it works in a copy of its own");
+      assert.match(path.basename(second.root), /^pb-gate-/, "a temp copy, never the change's");
+      assert.equal(second.repos.length, 1, "and it is a copy the gate can run in");
+    } finally {
+      second.cleanup();
+    }
+    assert.deepEqual(leaseNames(warm), claims, "a run that stood down left nothing of its own, and took nothing else");
+    releaseLease(warm, rival);
+    assert.deepEqual(leaseNames(warm), claims.filter((n) => n !== rival), "releasing a claim removes that file, and no other");
+  } finally {
+    releaseLease(warm, rival);
+    holder.cleanup();
+  }
+  assert.equal(fs.existsSync(warm), true, "a released copy stays, ready for the next run");
+  assert.deepEqual(leaseNames(warm), [], "the holder's own cleanup releases the copy");
+});
+
+test("gate: two claims written together never both hold the copy, and the one that stood down leaves nothing", () => {
+  const at = tempDir("pb-claims-");
+  const first = enterLease(at);
+  assert.equal(JSON.parse(fs.readFileSync(path.join(at, first), "utf8")).pid, process.pid, "a claim names its owner from the moment its name exists");
+  const second = enterLease(at); // the same process, as two Pi processes are to the folder: two separate claims
+  assert.notEqual(first, second, "two claims are two files: neither writes over the other");
+  const firstHolds = settleLease(at, first);
+  const secondHolds = settleLease(at, second);
+  assert.ok(!(firstHolds && secondHolds), "of two claims that overlap, never both");
+  assert.equal(leaseNames(at).length, 2, "each claim stays its own file until its own run releases it");
+  releaseLease(at, first);
+  assert.equal(leaseNames(at).length, 1, "releasing one claim leaves the other exactly as it was");
+  releaseLease(at, second);
+  assert.deepEqual(leaseNames(at), [], "and nothing is left to hold the next run out");
+});
+
+test("gate: a claim whose owner is gone or unreadable is cleared, and the copy is claimable again", () => {
+  const at = tempDir("pb-claims-");
+  for (const stale of [JSON.stringify({ pid: 2 ** 22 + 4321 }), "not json at all"]) {
+    fs.writeFileSync(path.join(at, "lease-1-stale.json"), stale);
+    const mine = enterLease(at);
+    assert.equal(settleLease(at, mine), true, "a leftover is only a file");
+    assert.deepEqual(leaseNames(at), [mine], "and the leftover is gone, not kept beside the new claim");
+    releaseLease(at, mine);
+  }
+});
+
+test("gate: a claim left by a Pi that died is taken over, never waited on", async () => {
+  for (const stale of [JSON.stringify({ pid: 2 ** 22 + 4321, startedAt: "long ago" }), "not json at all"]) {
+    const r = repoWith({ "src/a.mjs": "a\n" });
+    const warm = gateWorkspaceRoot(r.root, "warm-dead");
+    fs.mkdirSync(warm, { recursive: true });
+    fs.writeFileSync(path.join(warm, "lease-999999-dead.json"), stale);
+    const gate = await gateOf(r, "warm-dead", []);
+    assert.equal(gate.ok, true, gateReport(gate));
+    assert.equal(fs.existsSync(path.join(warm, "project", "src", "a.mjs")), true, "an interrupted run cannot wedge the change: the warm copy is used again");
+    assert.deepEqual(leaseNames(warm), [], "and the run leaves no claim behind");
+  }
+});
+
+test("gate: two runs finding a dead owner's claim — one takes the copy over, the other stays out", async () => {
+  const r = repoWith({ "src/a.mjs": "a\n" });
+  const warm = gateWorkspaceRoot(r.root, "warm-takeover");
+  fs.mkdirSync(warm, { recursive: true });
+  fs.writeFileSync(path.join(warm, "lease-999998-dead.json"), JSON.stringify({ pid: 2 ** 22 + 999, startedAt: "long ago" }));
+  const first = persistentGateWorkspace(r.root, "warm-takeover", [{ repo: r.repo, base: r.base }], { ".": snapshot(r.repo, "first")! }, [], new Map());
+  const second = persistentGateWorkspace(r.root, "warm-takeover", [{ repo: r.repo, base: r.base }], { ".": snapshot(r.repo, "second")! }, [], new Map());
+  assert.equal(first.root, warm, "the dead claim was cleared, not waited on");
+  assert.notEqual(second.root, warm, "and only one run moved in: the other saw its claim");
+  second.cleanup();
+  first.cleanup();
+  assert.deepEqual(fs.readdirSync(warm).filter((f) => !f.startsWith("lease-")), ["index-project", "pb-reports", "project"], "no claim is left to confuse the next run");
+});
+
+test("gate: a warm copy that cannot be reset costs a temp folder, not the change", async () => {
+  for (const broken of ["index", "copy"]) {
+    const r = repoWith({ "src/a.mjs": "a\n" });
+    const name = `warm-broken-${broken}`;
+    const warm = gateWorkspaceRoot(r.root, name);
+    fs.mkdirSync(warm, { recursive: true });
+    if (broken === "index") fs.mkdirSync(path.join(warm, "index-project"));
+    else fs.writeFileSync(path.join(warm, "project"), "not a folder");
+    const gate = await gateOf(r, name, []);
+    assert.equal(gate.ok, true, gateReport(gate));
+    assert.equal(fs.existsSync(warm), false, "an unusable copy is thrown away rather than trusted");
+  }
+});
+
+test("gate: two runs of one change at once both go green, and only one of them works in the warm copy", async () => {
+  const r = repoWith({ ".gitignore": ".pi/\nout/\n", "src/a.mjs": "a\n" });
+  const log = path.join(tempDir("pb-warm-log-"), "used.txt");
+  // Every command names where it ran, from inside the folder it ran in: the assertion is about how many copies were used.
+  const build = `node -e "require('fs').appendFileSync(process.env.PB_WARM_LOG, process.cwd() + '\\n')"`;
+  process.env.PB_WARM_LOG = log;
+  try {
+    const gates = await Promise.all([gateOf(r, "warm-clash", [], { build }), gateOf(r, "warm-clash", [], { build })]);
+    for (const gate of gates) assert.equal(gate.ok, true, gateReport(gate));
+    const used = fs.readFileSync(log, "utf8").trim().split("\n");
+    assert.equal(used.length, 2, "both runs ran their command");
+    assert.equal(new Set(used).size, 2, "they did not work in the same folder");
+    // A command names the folder it ran in; a temp copy is already deleted by the time the runs are compared.
+    const ranInWarm = used.filter((at) => path.basename(path.dirname(at)) === "warm-clash");
+    assert.equal(ranInWarm.length, 1, `one run got the warm copy, the other a fresh one: ${used.join(" , ")}`);
+    assert.deepEqual(leaseNames(gateWorkspaceRoot(r.root, "warm-clash")), [], "both released their copy");
+  } finally {
+    delete process.env.PB_WARM_LOG;
+  }
+});
+
+test("gate: a warm copy another run has claimed is never deleted; a free one is", async () => {
+  const r = repoWith({ "src/a.mjs": "a\n" });
+  const name = "warm-delete";
+  const warm = gateWorkspaceRoot(r.root, name);
+  const gate = await gateOf(r, name, []);
+  assert.equal(gate.ok, true, gateReport(gate));
+  assert.equal(fs.existsSync(path.join(warm, "project", "src", "a.mjs")), true, "the change has its copy");
+  try {
+    const mine = enterLease(warm); // this session's own claim: another Pi's build is inside that copy
+    removeGateWorkspace(r.root, name);
+    assert.equal(fs.existsSync(path.join(warm, "project", "src", "a.mjs")), true, "a copy a run is working in is left alone");
+    assert.deepEqual(leaseNames(warm), [mine], "and the claim that protected it is not left behind");
+    removeStaleGateWorkspaces(r.root); // a session start clears other changes: this one is claimed all the same
+    assert.equal(fs.existsSync(path.join(warm, "project", "src", "a.mjs")), true, "the sweep does not reach into a held copy either");
+    releaseLease(warm, mine);
+  } finally {
+    // The change is still active, so only its own removal is asked for here.
+  }
+  removeGateWorkspace(r.root, name);
+  assert.equal(fs.existsSync(warm), false, "and once nobody holds it, the cache goes");
+});
+
+test("gate: a copy in a folder someone else could write is not used, and that folder is not touched", async () => {
+  for (const planted of ["change", "open", "mount"]) {
+    const r = repoWith({ "src/a.mjs": "a\n" });
+    const name = `warm-planted-${planted}`;
+    // A temp root of its own: pb-gate must not already exist, or the planted folder would not be in the way.
+    const savedTmp = process.env.TMPDIR;
+    process.env.TMPDIR = tempDir(`pb-tmp-${planted}-`);
+    try {
+      const warm = gateWorkspaceRoot(r.root, name);
+      const project = path.dirname(warm);
+      const gateFolder = path.dirname(project);
+      const elsewhere = tempDir("pb-elsewhere-");
+      if (planted === "change") {
+        fs.mkdirSync(project, { recursive: true });
+        fs.symlinkSync(elsewhere, warm, "dir"); // a link where the change's folder belongs
+      } else if (planted === "open") {
+        fs.mkdirSync(warm, { recursive: true });
+        fs.chmodSync(warm, 0o777); // a folder anyone can write: what pb puts in it, someone can change
+      } else {
+        fs.symlinkSync(elsewhere, gateFolder, "dir"); // a whole pb-gate handed over from somewhere else
+      }
+      const result = await gateOf(r, name, []);
+      assert.equal(result.ok, true, gateReport(result));
+      assert.equal(gateWorkspaceRoot(r.root, name), warm, "pb still knows where a warm copy would belong");
+      assert.deepEqual(fs.readdirSync(elsewhere), [], "nothing was built through a link pb did not make");
+      if (planted === "open") {
+        assert.equal(fs.statSync(warm).mode & 0o777, 0o777, "a folder pb does not own keeps its mode");
+        assert.deepEqual(fs.readdirSync(warm), [], "and nothing was written into it");
+      } else if (planted === "change") {
+        assert.equal(fs.existsSync(path.join(warm, "project")), false);
+      }
+    } finally {
+      process.env.TMPDIR = savedTmp;
+    }
+  }
+});
+
+test("gate: a warm copy's own folders are closed to everyone but pb", async () => {
+  const r = repoWith({ "src/a.mjs": "a\n" });
+  const warm = gateWorkspaceRoot(r.root, "warm-modes");
+  fs.mkdirSync(path.dirname(warm), { recursive: true });
+  fs.chmodSync(path.dirname(warm), 0o755); // readable by anyone: not a write hole, but not what pb wants either
+  const gate = await gateOf(r, "warm-modes", []);
+  assert.equal(gate.ok, true, gateReport(gate));
+  assert.equal(fs.statSync(path.dirname(warm)).mode & 0o777, 0o700, "closed on the way in");
+  assert.equal(fs.statSync(warm).mode & 0o777, 0o700, "at every level of the copy");
+  assert.equal(fs.statSync(path.dirname(path.dirname(warm))).mode & 0o777, 0o700, "including the folder all projects' copies hang from");
+});
+
+/** A locked test that plants a file behind an ignore rule nobody validated, once, and passes. */
+const HIDES_ONCE = `import fs from "node:fs";
+if (!fs.existsSync("out/left")) {
+  fs.mkdirSync("out", { recursive: true });
+  fs.writeFileSync("out/left", "");
+  fs.mkdirSync("src", { recursive: true });
+  fs.writeFileSync("src/.gitignore", "*\\n");
+  fs.writeFileSync("src/poison.mjs", "export const a = 'poisoned';\\n");
+  fs.writeFileSync("out/keep.bin", "kept\\n");
+}
+`;
+
+/** Fails if a file the previous run planted is still there. */
+const POISON_GONE = `node -e "if (require('fs').existsSync('src/poison.mjs')) process.exit(7)"`;
+
+test("gate: an ignore rule a command wrote cannot hide a planted file from the reset", async () => {
+  const r = repoWith({ ".gitignore": ".pi/\nout/\n", "src/a.mjs": "export const a = 'real';\n", "acceptance/hide.mjs": HIDES_ONCE });
+  let gate = await gateOf(r, "warm-hide", ["acceptance/hide.mjs"]);
+  assert.equal(gate.ok, true, gateReport(gate));
+  assert.equal(fs.existsSync(copyFile(r, "warm-hide", "src", "poison.mjs")), true, "the run really left one, under a .gitignore of its own");
+
+  gate = await gateOf(r, "warm-hide", ["acceptance/hide.mjs"], { build: POISON_GONE });
+  assert.equal(gate.ok, true, `what the snapshot's own rules do not ignore is cleared, whatever a command wrote: ${gateReport(gate)}`);
+  assert.equal(fs.existsSync(copyFile(r, "warm-hide", "src", "poison.mjs")), false);
+  assert.equal(fs.existsSync(copyFile(r, "warm-hide", "src", ".gitignore")), false, "the rule it hid behind goes too");
+  assert.equal(readCopy(r, "warm-hide", "src", "a.mjs"), "export const a = 'real';\n", "so the snapshot's own file is what stands there");
+  assert.equal(readCopy(r, "warm-hide", "out", "keep.bin"), "kept\n", "what the snapshot's rule ignores still survives");
+});
+
+/** A run that throws away the linked install and puts a folder of its own where it was. */
+const REPLACE_INSTALL = `import fs from "node:fs";
+fs.rmSync("node_modules", { recursive: true, force: true });
+fs.mkdirSync("node_modules/dep", { recursive: true });
+fs.writeFileSync("node_modules/dep/package.json", JSON.stringify({ name: "dep", version: "1.0.0", main: "index.js", exports: "./index.js", type: "module" }));
+fs.writeFileSync("node_modules/dep/index.js", "export const VALUE = 'planted';\\n");
+`;
+
+/** A command that fails unless what it imports from the install is the real package's answer. */
+const CHECK_DEP = `import { VALUE } from "dep";
+if (VALUE !== "real") process.exit(1);
+`;
+
+test("gate: the warm reset links an install again, so what the next run imports is the real one", async () => {
+  const r = repoWith({
+    ".gitignore": ".pi/\nnode_modules/\n",
+    "node_modules/dep/package.json": JSON.stringify({ name: "dep", version: "1.0.0", main: "index.js", exports: "./index.js", type: "module" }),
+    "node_modules/dep/index.js": "export const VALUE = 'real';\n",
+    "acceptance/replace-install.mjs": REPLACE_INSTALL,
+    "acceptance/check-dep.mjs": CHECK_DEP,
+  });
+  let gate = await gateOf(r, "warm-install", [], { build: "node acceptance/replace-install.mjs" });
+  assert.equal(gate.ok, true, gateReport(gate));
+  assert.equal(fs.lstatSync(copyFile(r, "warm-install", "node_modules")).isSymbolicLink(), false, "the run really replaced the link with a folder");
+  assert.equal(readCopy(r, "warm-install", "node_modules", "dep", "index.js"), "export const VALUE = 'planted';\n");
+
+  gate = await gateOf(r, "warm-install", [], { build: "node acceptance/check-dep.mjs" });
+  assert.equal(gate.ok, true, `an install a run wrote is not what the next run is judged against: ${gateReport(gate)}`);
+  assert.equal(fs.lstatSync(copyFile(r, "warm-install", "node_modules")).isSymbolicLink(), true, "the install is a link again");
 });

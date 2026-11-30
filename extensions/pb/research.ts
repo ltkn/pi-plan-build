@@ -8,39 +8,74 @@ import { EXPLORER_SYSTEM, TRY_SYSTEM, explorerBrief, tryBrief } from "./prompts.
 import { type Dialog, type RunResult, runFresh } from "./runner.ts";
 import { Type } from "./schema.ts";
 import { TRY_GUARD_ENV, TRY_GUARD_EXTENSION, type TryGuardSettings } from "./try-guard.ts";
-import { git, linkInstalls, projectRepo, siblingRepos } from "./workspace.ts";
+import { git, linkInstalls, projectRepo, split0, tryGit } from "./workspace.ts";
+import { workspaceSiblings } from "./session.ts";
 
 /** No streamed token, no event and no command running for this long: the model server is hung, not slow. */
 const HUNG_MS = 10 * 60 * 1000;
 const PAINT_MS = 500;
+const ABORTED = "The experiment was stopped before its scratch copy was ready.";
+/** How often a long measurement loop looks at the stop signal, so a stopped experiment doesn't measure to the end. */
+const ABORT_EVERY = 500;
+
+/** More than this is an archive, not a workspace: copying it would fill the disk before the experiment starts. */
+export const MAX_COPY_BYTES = 2 * 1024 * 1024 * 1024;
+
+/** How deep a copy follows submodules. Working trees nested deeper than this are not workspaces to experiment in. */
+const MAX_SUBMODULE_DEPTH = 3;
+
+/** The bytes a copy may still take: one total over a repository and the submodules inside it, not one each. */
+export interface CopyBudget {
+  left: number;
+}
+
+const fileSize = (bytes: number): string =>
+  bytes >= 1024 ** 3 ? `${(bytes / 1024 ** 3).toFixed(1)} GB` : bytes >= 1024 ** 2 ? `${Math.round(bytes / 1024 ** 2)} MB` : bytes >= 1024 ? `${Math.round(bytes / 1024)} KB` : `${bytes} bytes`;
 
 const answer = (text: string): AgentToolResult<undefined> => ({ content: [{ type: "text", text }], details: undefined });
 
-const inside = (root: string, target: string) => {
-  const rel = path.relative(root, target);
-  return rel === "" || (!rel.startsWith("..") && !path.isAbsolute(rel));
-};
+/**
+ * How one path git listed travels into the copy: a file's bytes, or a link to a folder inside the repository,
+ * recreated as a link so a relative one still resolves in the copy.
+ *
+ * `.git` never travels: a pointer or a verbatim config with `core.worktree` or `core.hooksPath` would let the
+ * trier's git read and write the real workspace, and each copy gets a fresh repository instead. An install never:
+ * it is linked, not copied, so an experiment stays cheap to start. A link that leaves the repository
+ * (credentials, a whole directory), a broken link, and anything that is not a file or an in-repo folder are
+ * skipped: a copy is a working tree, not a container for everything a path could point at. A FIFO, a socket or a
+ * device is not a file.
+ */
+type CopyEntry = { rel: string; kind: "file"; mode: number; size: number } | { rel: string; kind: "link"; to: string };
 
-/** A copy entry must be a regular file or directory, or a link that stays inside the repository. */
-function copyable(root: string, source: string): boolean {
+function copyEntry(root: string, rel: string): CopyEntry | undefined {
+  // A listed name is repository-relative by construction; anything else is not something pb was told to copy.
+  const parts = rel.split("/");
+  if (!rel || path.isAbsolute(rel) || parts.some((p) => p === ".." || p === "")) return undefined;
+  if (parts.some((p) => p === ".git" || p === "node_modules")) return undefined;
+  const abs = path.join(root, ...parts);
   try {
-    const entry = fs.lstatSync(source);
-    // No git metadata is copied: a `.git` pointer or a verbatim config with `core.worktree`/`core.hooksPath`
-    // would let the trier's git read and write the real workspace. Each copy gets a fresh repository instead.
-    // Installed dependencies are linked, not copied (privateWorkspace): an experiment stays cheap to start.
-    if (path.basename(source) === ".git" || path.basename(source) === "node_modules") return false;
-    if (entry.isSymbolicLink()) {
-      const target = fs.realpathSync(source);
-      if (!inside(root, target)) return false;
-      // A link to this directory (or an ancestor) makes a recursive copy loop forever.
-      if (target === root || root.startsWith(`${target}${path.sep}`)) return false;
-      const real = fs.statSync(target);
-      return real.isFile() || real.isDirectory();
-    }
-    return entry.isFile() || entry.isDirectory();
+    const listed = fs.lstatSync(abs);
+    // The bytes and bits that matter are the ones that travel: a link carries what it points at.
+    if (!listed.isSymbolicLink()) return listed.isFile() ? { rel, kind: "file", mode: listed.mode, size: listed.size } : undefined;
+    const target = fs.realpathSync(abs);
+    const where = path.relative(root, target);
+    // A link that leaves the repository, or that points at the repository itself, is not part of it: the copy is
+    // written into a tree beside it, and a copy of the repository inside itself would never end.
+    if (where === "" || where.startsWith("..") || path.isAbsolute(where)) return undefined;
+    const real = fs.statSync(target);
+    return real.isDirectory() ? { rel, kind: "link", to: where } : real.isFile() ? { rel, kind: "file", mode: real.mode, size: real.size } : undefined;
   } catch {
-    return false;
+    return undefined; // gone since git listed it, or a link that goes nowhere
   }
+}
+
+/** The paths git records as submodules (gitlinks). A file listing names one and never lists what is inside it. */
+function submodulePaths(root: string): string[] {
+  return split0(tryGit(root, ["ls-files", "-z", "--cached", "-s"]))
+    .filter((record) => record.startsWith("160000 "))
+    .map((record) => record.slice(record.indexOf("\t") + 1))
+    .filter((rel) => !!rel && !path.isAbsolute(rel) && !rel.split("/").some((p) => p === "" || p === ".."))
+    .sort();
 }
 
 /** Initialize a fresh repository in a scratch copy: only local, safe config, and one commit so git has a HEAD. */
@@ -55,24 +90,78 @@ function scratchRepo(copy: string): void {
 }
 
 /**
- * A scratch copy of the project and the repositories beside it, each with its installed dependencies linked in
- * from the real repository, so an experiment can import and run what the project runs. Running in a copy keeps
- * an experiment's writes out of the workspace, but it is not a sandbox: the guard asks before a change outside
- * the copy (the linked install included), and absolute paths still reach the real files.
+ * One repository's own files into `copy`: tracked, plus untracked and not ignored, exactly as git lists them.
+ * What `.gitignore` hides (build output, a virtualenv, data and model files) never travels, and neither does
+ * anything a raw recursive copy would follow. The listing and the sizes are read before the first byte is
+ * written, so an oversized repository is refused rather than half-copied. A recorded submodule comes as its own
+ * working files, without its git metadata, spending what the repository's byte bound still allows.
+ */
+export async function copyRepositoryFiles(root: string, copy: string, name: string, signal?: AbortSignal, budget: CopyBudget = { left: MAX_COPY_BYTES }, depth = 0): Promise<void> {
+  const listed = split0(git(root, ["ls-files", "-z", "--cached", "--others", "--exclude-standard"]));
+  const files: { rel: string; mode: number; link?: string }[] = [];
+  let total = 0;
+  for (const [i, rel] of listed.entries()) {
+    // Measuring a huge repository is itself the slow part the bound exists to avoid: the stop is felt here too.
+    if (i % ABORT_EVERY === 0 && signal?.aborted) throw new Error(ABORTED);
+    const entry = copyEntry(root, rel);
+    if (!entry) continue;
+    // A link to a folder carries no bytes of its own: the files it leads to are listed beside it.
+    if (entry.kind === "link") files.push({ rel, mode: 0, link: entry.to });
+    else {
+      total += entry.size;
+      files.push({ rel, mode: entry.mode });
+    }
+  }
+  if (total > budget.left)
+    throw new Error(`${name === "." ? "the project" : name} would copy ${files.length} files totalling ${fileSize(total)} into the experiment, over pb's ${fileSize(budget.left)} bound for one copy. Narrow \`workspace\` in .pi/pb/config.json to the repositories the question needs, or ignore what it doesn't.`);
+  const made = new Set<string>();
+  for (const f of files) {
+    if (signal?.aborted) throw new Error(ABORTED);
+    const dest = path.join(copy, ...f.rel.split("/"));
+    if (!made.has(path.dirname(dest))) {
+      await fs.promises.mkdir(path.dirname(dest), { recursive: true });
+      made.add(path.dirname(dest));
+    }
+    if (f.link !== undefined) {
+      // Relative, so a folder link inside the copy still leads inside the copy.
+      await fs.promises.symlink(path.relative(path.dirname(dest), path.join(copy, ...f.link.split("/"))), dest);
+      continue;
+    }
+    const source = path.join(root, ...f.rel.split("/"));
+    await fs.promises.copyFile(source, dest);
+    // The copy carries the source's permission bits whatever the platform's copy would have done: a script the
+    // project runs stays runnable, and a file that was unreadable by others doesn't gain readers in the copy.
+    await fs.promises.chmod(dest, f.mode & 0o777);
+  }
+  budget.left -= total;
+  if (depth >= MAX_SUBMODULE_DEPTH) return;
+  for (const rel of submodulePaths(root)) {
+    if (signal?.aborted) throw new Error(ABORTED);
+    const source = path.join(root, ...rel.split("/"));
+    // Recorded but never checked out is an empty folder in the real tree too, and one that lost its git metadata
+    // is just a folder: either way there is no repository there to follow.
+    if (!fs.existsSync(path.join(source, ".git"))) continue;
+    await copyRepositoryFiles(fs.realpathSync(source), path.join(copy, ...rel.split("/")), `${name}/${rel}`, signal, budget, depth + 1);
+  }
+}
+
+/**
+ * A scratch copy of the project and the repositories `workspace` names, each with its installed dependencies
+ * linked in from the real repository, so an experiment can import and run what the project runs. Running in a
+ * copy keeps an experiment's writes out of the workspace, but it is not a sandbox: the guard asks before a change
+ * outside the copy (the linked install included), and absolute paths still reach the real files.
  */
 export async function privateWorkspace(cwd: string, signal?: AbortSignal): Promise<{ root: string; project: string }> {
   const root = await fs.promises.mkdtemp(path.join(os.tmpdir(), "pb-try-"));
-  const repos = [projectRepo(cwd), ...siblingRepos(cwd)];
+  const repos = [projectRepo(cwd), ...workspaceSiblings(cwd)];
   try {
     for (const repo of repos) {
-      if (signal?.aborted) throw new Error("The experiment was stopped before its scratch copy was ready.");
+      if (signal?.aborted) throw new Error(ABORTED);
       const real = fs.realpathSync(repo.root);
-      // Links are dereferenced so a write through one can't reach the real workspace; a link that leaves the
-      // repository (credentials, a whole directory, a device) and anything not a file or directory is skipped.
       // Distinct destinations: a sibling may legitimately be named `app`, like the project's own folder.
       const copy = path.join(root, repo.name === "." ? "project" : `sibling-${repo.name.slice(3)}`);
-      await fs.promises.cp(repo.root, copy, { recursive: true, dereference: true, filter: (source) => copyable(real, source) });
-      if (signal?.aborted) throw new Error("The experiment was stopped before its scratch copy was ready.");
+      await copyRepositoryFiles(real, copy, repo.name, signal);
+      if (signal?.aborted) throw new Error(ABORTED);
       scratchRepo(copy);
       // Linked after the scratch commit, so the install is neither copied nor committed into the scratch repo.
       linkInstalls(real, copy);
@@ -177,7 +266,7 @@ export function registerResearch(pi: ExtensionAPI) {
     executionMode: "parallel",
     async execute(_id, params, signal, onUpdate, ctx) {
       const { config } = readConfig(ctx.cwd);
-      const settings: TryGuardSettings = { commandSec: config.commandTimeoutSec, runSec: config.tryTimeoutSec, protect: [projectRepo(ctx.cwd), ...siblingRepos(ctx.cwd)].map((r) => r.root) };
+      const settings: TryGuardSettings = { commandSec: config.commandTimeoutSec, runSec: config.tryTimeoutSec, protect: [projectRepo(ctx.cwd), ...workspaceSiblings(ctx.cwd)].map((r) => r.root) };
       const limits = `Limits: a command stops after ${settings.commandSec ? `${settings.commandSec}s` : "no limit"}${settings.runSec ? `; the run ends after ${settings.runSec}s` : ""}.`;
       // One wall clock for the copy and the run: a deadline that starts only when the model starts lets a
       // large copy stall unnoticed. The copy is abortable between repositories; the run keeps its own timer.

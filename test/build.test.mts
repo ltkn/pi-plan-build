@@ -13,7 +13,7 @@ const ORIGINAL = "export function cancel(order) {\n  return order;\n}\n";
 
 test("build: locked files, pb's state and a whole-file rewrite are refused; a sibling outside the change is refused", async () => {
   const big = Array.from({ length: 250 }, (_, i) => `// line ${i}`).join("\n");
-  const t = setup({ sibling: true, files: { "src/big.mjs": big } });
+  const t = setup({ sibling: true, config: { workspace: ["../web"] }, files: { "src/big.mjs": big } });
   const seen: Record<string, string | undefined> = {};
   await planAndLock(t, async (text, tool) => {
     if (!text.startsWith("[pb:build")) return;
@@ -297,7 +297,7 @@ const touchesSibling = async (text: string, tool: (name: string, params: Record<
 };
 
 test("gate needs you: a repository outside the change that changed pauses the build at once, without spending an attempt", async () => {
-  const t = setup({ sibling: true, ui: false });
+  const t = setup({ sibling: true, ui: false, config: { workspace: ["../web"] } });
   await planAndLock(t, touchesSibling);
   const gate = t.state("order-cancel", "gate.json");
   assert.equal(gate.last.ok, false);
@@ -307,7 +307,7 @@ test("gate needs you: a repository outside the change that changed pauses the bu
 
 test("gate needs you: the human leaves the changed repository out, and the gate goes green on their decision", async () => {
   process.env.MOCK_REVIEW = "[]";
-  const t = setup({ sibling: true });
+  const t = setup({ sibling: true, config: { workspace: ["../web"] } });
   t.answers.select.push("Leave it out of the change: accept its new state");
   await planAndLock(t, touchesSibling);
   assert.match(t.selectTitles[0], /\.\.\/web changed during the build of order-cancel, but it is not part of the change/);
@@ -317,7 +317,7 @@ test("gate needs you: the human leaves the changed repository out, and the gate 
 
 test("gate needs you: the human adds the changed repository to the change, measured from its state at the lock", async () => {
   process.env.MOCK_REVIEW = "[]";
-  const t = setup({ sibling: true });
+  const t = setup({ sibling: true, config: { workspace: ["../web"] } });
   t.answers.select.push("Add it to the change");
   await planAndLock(t, touchesSibling);
   assert.equal(t.state("order-cancel", "gate.json").last.ok, true);

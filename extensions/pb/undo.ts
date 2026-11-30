@@ -5,6 +5,7 @@
  */
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { appendLog, readGate } from "./change.ts";
+import { removeGateWorkspace } from "./gate-workspace.ts";
 import { activeChange, changeRepos, cmd, post } from "./session.ts";
 import { changedFiles, restoreTo, shownPath, snapshot } from "./workspace.ts";
 
@@ -34,6 +35,8 @@ export function registerUndo(pi: ExtensionAPI) {
       const shown = all.slice(0, LIST_CAP).map((f) => `- ${f}`).concat(all.length > LIST_CAP ? [`- … and ${all.length - LIST_CAP} more`] : []);
       if (ctx.hasUI && !(await ctx.ui.confirm(`Restore ${all.length} file${all.length === 1 ? "" : "s"} to ${label}?`, `Every one of these goes back, your own edits since then included:\n${shown.join("\n")}`))) return;
       const restored = plan.flatMap((p) => restoreTo(p.repo, p.current, p.target, p.files).map((f) => shownPath(p.repo.name, f)));
+      // Back to the base is where the change ends and another begins, so its build output is no longer pb's to keep.
+      if (toBase) removeGateWorkspace(ctx.cwd, change.name);
       appendLog(ctx.cwd, { type: "undo", change: change.name, to: green ? "green" : "base", files: restored.length });
       post(pi, `**pb · undo** — ${restored.length} file${restored.length === 1 ? "" : "s"} back to ${label}.\n\nNext: \`/${cmd("build")}\` to build again.`);
     },

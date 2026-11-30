@@ -8,7 +8,7 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 import { test } from "node:test";
 import type { Finding, Lock } from "../extensions/pb/change.ts";
-import { EXPLORER_SYSTEM, REVIEWER_SYSTEM, TRY_SYSTEM, approachPrompt, builderPrompt, compactionSummary, explorerBrief, fixPrompt, planPrompt, plannerSection, reviewBrief, tryBrief } from "../extensions/pb/prompts.ts";
+import { EXPLORER_SYSTEM, REVIEW_FINAL_TURN, REVIEWER_SYSTEM, TRY_SYSTEM, approachPrompt, builderPrompt, compactionSummary, explorerBrief, fixPrompt, planPrompt, plannerSection, reviewBrief, tryBrief } from "../extensions/pb/prompts.ts";
 
 const LOCK: Lock = {
   name: "order-cancel",
@@ -42,7 +42,9 @@ const RENDERED: Record<string, string> = {
   "explorer-brief": explorerBrief("where are orders cancelled?", 40, "order-cancel"),
   trier: TRY_SYSTEM,
   "trier-brief": tryBrief("does cancel throw on a shipped order?", "Limits: a command stops after 1800s.", 40, "order-cancel"),
-  "review-brief": reviewBrief({ title: LOCK.title, brief: BRIEF, lockedTests: LOCK.tests.map((t) => t.path), gate: "Gate: GREEN", diff: "+ cancel()" }),
+  "review-brief": reviewBrief({ title: LOCK.title, brief: BRIEF, lockedTests: LOCK.tests.map((t) => t.path), gate: "Gate: GREEN", diff: "+ cancel()", steps: 60 }),
+  // The message pb sends when the reviewer's steps run out: it is the run's last chance to report.
+  "review-final-turn": REVIEW_FINAL_TURN,
 };
 
 const dir = path.join(path.dirname(new URL(import.meta.url).pathname), "golden");

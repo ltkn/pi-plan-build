@@ -1,6 +1,8 @@
-words: 75
+words: 96
 
 # Change: Admins can cancel a pending order
+
+Budget: about 60 tool calls. Read the diff first, then only what it points to; report before the budget runs out.
 
 ## Brief
 # Admins can cancel a pending order

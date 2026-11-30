@@ -5,6 +5,8 @@ import * as path from "node:path";
 import { afterEach, test } from "node:test";
 import { forgetLiveSession, markLiveSession } from "../extensions/pb/change.ts";
 import { readConfig } from "../extensions/pb/config.ts";
+import { gateWorkspaceRoot } from "../extensions/pb/gate-workspace.ts";
+import { REVIEW_FINAL_TURN } from "../extensions/pb/prompts.ts";
 import { prepareProbe, recoveryFile, runProbe, withProbe } from "../extensions/pb/probe.ts";
 import { testsFailed } from "../extensions/pb/test-reports.ts";
 import { projectRepo, snapshot } from "../extensions/pb/workspace.ts";
@@ -12,6 +14,9 @@ import { CANCEL_IMPLEMENTATION, LOCK, ORDER_TEST, type Agent, planAndLock, setup
 
 afterEach(() => {
   delete process.env.MOCK_REVIEW;
+  delete process.env.MOCK_REVIEW_STEPS;
+  delete process.env.MOCK_REVIEW_IGNORES_STEER;
+  delete process.env.MOCK_STEER_OUT;
   delete process.env.MOCK_BRIEF_OUT;
   delete process.env.MOCK_ARGS_OUT;
 });
@@ -456,3 +461,88 @@ for (const grant of [true, false])
     assert.equal(finding.reason, grant ? "the human changed acceptance/order.mjs" : "the human kept acceptance/order.mjs as it is");
     assert.match(t.lastPost(), /PASS/, "either way the human settled it");
   });
+
+/* ---------------- a probe works in the change's own gate copy ---------------- */
+
+/** A build whose output git ignores: exactly what a warm copy exists to keep between runs. */
+const WRITE_BUILD_OUTPUT = `node -e "const fs=require('fs');fs.mkdirSync('out',{recursive:true});fs.writeFileSync('out/built','')"`;
+
+/** The contract: red until the build works, green after, and it records what each run could see. */
+const RECORDS_THE_BUILD = `import fs from "node:fs";
+import { cancel } from "../src/order.mjs";
+fs.mkdirSync("out", { recursive: true });
+fs.appendFileSync("out/seen", \`cancelledBy=\${cancel({ status: "PENDING" }).cancelledBy} built=\${fs.existsSync("out/built")}\\n\`);
+if (cancel({ status: "PENDING" }).status !== "CANCELLED") { console.error("expected CANCELLED"); process.exit(1); }
+console.log("ok");
+`;
+
+test("review: a probe starts from what the gate built, because it works in the change's own gate copy", async () => {
+  process.env.MOCK_REVIEW = JSON.stringify([GAP_CONFIRMED]);
+  const t = setup({
+    files: { ".gitignore": ".pi/\nout/\n" },
+    config: { commands: { ".": { format: null, build: WRITE_BUILD_OUTPUT, test: null, lint: null, analyzers: [] } } },
+  });
+  await planAndLock(t, build(), LOCK({ tests: [{ path: "acceptance/order.mjs", content: RECORDS_THE_BUILD }] }));
+  const copy = path.join(gateWorkspaceRoot(t.repo, "order-cancel"), "project");
+  const seen = fs.readFileSync(path.join(copy, "out", "seen"), "utf8");
+  assert.match(seen, /cancelledBy=admin built=true/, "the gate's own test run could see the build's output in the copy");
+  assert.match(seen, /cancelledBy=nobody built=true/, "and so could the probe's run: it worked in the same copy, not a fresh one");
+  assert.match(t.read("src/order.mjs"), /order\.actor \?\? "admin"/, "the probe never reached the working tree");
+  assert.match(fs.readFileSync(path.join(copy, "src", "order.mjs"), "utf8"), /order\.actor \?\? "admin"/, "and it left the copy as it found it");
+});
+
+/* ---------------- the reviewer's steps: a budget it is told about, and steered when it runs out ---------------- */
+
+/** A gap with no probe: pb cannot check it, so it stays a lead and the review ends with the report. */
+const GAP_UNPROBED = { priority: "P2", kind: "gap", file: "src/order.mjs", line: 3, title: "nothing checks who cancelled the order", fix: "assert cancelledBy in the locked test" };
+
+const budgeted = (t: { workspace: string }) => {
+  process.env.MOCK_REVIEW = JSON.stringify([GAP_UNPROBED]);
+  process.env.MOCK_REVIEW_STEPS = "12";
+  process.env.MOCK_STEER_OUT = path.join(t.workspace, "steers.json");
+};
+const steersSeen = (t: { workspace: string }) => JSON.parse(fs.readFileSync(path.join(t.workspace, "steers.json"), "utf8")) as string[];
+
+test("review: the reviewer is driven over RPC, so pb can speak to it; the explorer needs none of that", async () => {
+  process.env.MOCK_REVIEW = "[]";
+  const t = setup();
+  process.env.MOCK_ARGS_OUT = path.join(t.workspace, "reviewer-args.txt");
+  await planAndLock(t, build());
+  const args = fs.readFileSync(process.env.MOCK_ARGS_OUT, "utf8").split("\n");
+  assert.equal(args[args.indexOf("--mode") + 1], "rpc", "a budget is worthless without a way to say it is spent");
+
+  process.env.MOCK_ARGS_OUT = path.join(t.workspace, "explorer-args.txt");
+  const answer = await t.tool("pb_explore", { question: "where is cancel?" });
+  assert.match(answer.text, /Answer/);
+  assert.deepEqual(fs.readFileSync(process.env.MOCK_ARGS_OUT, "utf8").split("\n").slice(0, 3), ["--mode", "json", "-p"]);
+});
+
+test("review: a reviewer that runs out of steps is steered once, and still reports", async () => {
+  const t = setup({ config: { maxReviewSteps: 10 } });
+  budgeted(t);
+  await planAndLock(t, build());
+  assert.deepEqual(steersSeen(t), [REVIEW_FINAL_TURN], "one steering message, and it is the one pb writes");
+  const review = t.state("order-cancel", "findings.json");
+  assert.equal(review.findings.length, 1, "the report arrived after the budget was spent");
+  assert.equal(review.findings[0].title, "nothing checks who cancelled the order");
+  assert.equal(review.verdict, "PASS", "reading until the last step still ends in a verdict");
+  assert.doesNotMatch(t.lastPost(), /no verdict/);
+});
+
+test("review: a reviewer that ignores the steering turn is stopped, and pb says it never reported", async () => {
+  const t = setup({ config: { maxReviewSteps: 10 } });
+  budgeted(t);
+  process.env.MOCK_REVIEW_IGNORES_STEER = "1";
+  await planAndLock(t, build());
+  assert.deepEqual(steersSeen(t), [REVIEW_FINAL_TURN], "the grace is not a second budget: a second steer never comes");
+  assert.equal(t.state("order-cancel", "findings.json").verdict, "NO VERDICT");
+  assert.match(t.lastPost(), /The reviewer never reported \(it was stopped: out of steps\), so there is no verdict\./);
+});
+
+test("review: the brief names the budget the reviewer has", async () => {
+  process.env.MOCK_REVIEW = "[]";
+  const t = setup({ config: { maxReviewSteps: 25 } });
+  process.env.MOCK_BRIEF_OUT = path.join(t.workspace, "brief.txt");
+  await planAndLock(t, build());
+  assert.match(fs.readFileSync(process.env.MOCK_BRIEF_OUT, "utf8"), /Budget: about 25 tool calls\./);
+});

@@ -240,9 +240,11 @@ Two kinds of finding:
 
 Report once with report_findings: every finding, most severe first, an empty list when there is nothing. Then stop.`;
 
-export function reviewBrief(o: { title: string; brief: string; lockedTests: string[]; gate: string; diff: string; notCommitted?: boolean }): string {
+export function reviewBrief(o: { title: string; brief: string; lockedTests: string[]; gate: string; diff: string; notCommitted?: boolean; steps: number }): string {
   return [
     `# ${o.notCommitted ? "An uncommitted change (no plan)" : `Change: ${safeLine(o.title)}`}`,
+    "",
+    `Budget: about ${o.steps} tool calls. Read the diff first, then only what it points to; report before the budget runs out.`,
     "",
     o.notCommitted ? "## Intent" : "## Brief",
     safeBlock(o.brief).trim() || "(not given: infer it from the change, and say what you inferred)",
@@ -261,3 +263,6 @@ export function reviewBrief(o: { title: string; brief: string; lockedTests: stri
 }
 
 export const REVIEW_PROMPT = "Review the change in the attached brief, then report with report_findings.";
+
+/** Sent when the reviewer's step budget is spent: it still has to report, and pb cannot judge a silence. */
+export const REVIEW_FINAL_TURN = "Your step budget is spent. Make no more tool calls: report now with report_findings, every finding you have confirmed so far, most severe first. An empty list is a valid report. If you report nothing, pb has no verdict for this change.";

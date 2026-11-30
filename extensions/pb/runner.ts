@@ -37,6 +37,12 @@ export interface RunOptions {
   idleMs?: number;
   /** Stop the run once the model asks for more tool calls than this: work bounded by steps, whatever the model's speed. */
   maxToolCalls?: number;
+  /**
+   * When `maxToolCalls` is reached, send this message once as a steer instead of stopping, and let `grace` more
+   * tool calls after it: a run that spent its budget on analysis still gets to finish its one required output.
+   * Only the run's own final action justifies it, which is why the caller writes the message.
+   */
+  finalTurn?: { message: string; grace: number };
   signal?: AbortSignal;
   /** Each tool call the fresh model makes, as it happens: the action in words (`describeCall`) and the call itself. */
   onActivity?: (line: string, call: ToolCall) => void;
@@ -143,7 +149,8 @@ async function runFreshProcess(o: RunOptions): Promise<RunResult> {
   await fs.promises.writeFile(sysFile, o.systemPrompt, { mode: 0o600 });
   await fs.promises.writeFile(briefFile, o.brief, { mode: 0o600 });
 
-  const rpc = !!o.ask;
+  // A dialog or a steering message both need the run's input to stay open, which is what RPC is for.
+  const rpc = !!o.ask || !!o.finalTurn;
   const args = [...(rpc ? ["--mode", "rpc"] : ["--mode", "json", "-p"]), ...(o.sessionDir ? ["--session-dir", o.sessionDir] : ["--no-session"]), "--no-extensions"];
   // A restricted role must not carry the user's MCP servers: MCP is a built-in extension `--no-extensions` doesn't
   // stop, so they would be spawned (their tools kept by `--tools`) inside a process meant to see only the brief.
@@ -203,6 +210,8 @@ async function runFreshProcess(o: RunOptions): Promise<RunResult> {
       let settledEarly = false;
       /** Tools that started and haven't ended: while one runs, the run is alive. */
       const running = new Set<string>();
+      /** The one steering message, sent at most once per run. */
+      let steered = false;
       /** The run's wall clock: it stands still while a dialog waits on the human, whose thinking time isn't the run's. */
       let deadline: number | undefined;
       let dialogs = 0;
@@ -298,7 +307,13 @@ async function runFreshProcess(o: RunOptions): Promise<RunResult> {
         }
         // Every message's text is kept: answers routinely span turns (analysis, calls, conclusion).
         if (texts.length) res.text = res.text ? `${res.text}\n${texts.join("\n")}` : texts.join("\n");
-        if (o.maxToolCalls && res.toolCalls.length >= o.maxToolCalls) stop("steps");
+        if (o.maxToolCalls && res.toolCalls.length >= o.maxToolCalls) {
+          // The budget is spent: one steering turn to finish the run's required output, then a grace of its own.
+          if (o.finalTurn && !steered && rpc) {
+            steered = true;
+            send({ type: "steer", message: o.finalTurn.message });
+          } else if (!o.finalTurn || !rpc || res.toolCalls.length >= o.maxToolCalls + o.finalTurn.grace) stop("steps");
+        }
       };
 
       /** A dialog waits on the human: the run is alive, not hung, until it is answered. */

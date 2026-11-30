@@ -7,8 +7,8 @@ import { changeState, readActive, readGate, readLock, readReview } from "./chang
 import { readConfig } from "./config.ts";
 import { gateReport, runGate } from "./gate.ts";
 import { currentVerdict } from "./report.ts";
-import { activeChange, changeRepos, cmd, post } from "./session.ts";
-import { commitTree, head, projectRepo, siblingRepos, treeId } from "./workspace.ts";
+import { activeChange, changeRepos, cmd, post, workspaceSiblings } from "./session.ts";
+import { commitTree, head, projectRepo, treeId } from "./workspace.ts";
 
 export function registerStatus(pi: ExtensionAPI) {
   pi.registerCommand(cmd("check"), {
@@ -20,7 +20,7 @@ export function registerStatus(pi: ExtensionAPI) {
       const change = activeChange(ctx.cwd);
       const repos = change
         ? changeRepos(ctx.cwd, change.lock)
-        : [projectRepo(ctx.cwd), ...siblingRepos(ctx.cwd)].flatMap((repo) => {
+        : [projectRepo(ctx.cwd), ...workspaceSiblings(ctx.cwd)].flatMap((repo) => {
             const base = head(repo);
             return base && treeId(repo) !== commitTree(repo, base) ? [{ repo, base }] : [];
           });

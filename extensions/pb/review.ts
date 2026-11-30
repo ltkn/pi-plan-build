@@ -17,16 +17,18 @@ import { autoFixItems, startFixRound } from "./fix.ts";
 import { type GateRepo, type GateResult, gateReport, runGate } from "./gate.ts";
 import { capText, safeLine, scrubSecrets } from "./markdown.ts";
 import { prepareProbe, runProbe } from "./probe.ts";
-import { REVIEWER_SYSTEM, REVIEW_PROMPT, reviewBrief } from "./prompts.ts";
+import { REVIEW_FINAL_TURN, REVIEWER_SYSTEM, REVIEW_PROMPT, reviewBrief } from "./prompts.ts";
 import { finalReport, findingsReport, verdictOf } from "./report.ts";
 import { REPORT_TOOL } from "./review-tools.ts";
 import { runFresh } from "./runner.ts";
-import { activeChange, changeRepos, cmd, post, sessionOf } from "./session.ts";
-import { commitTree, diffText, head, isShownPath, projectRepo, siblingRepos, snapshot, treeId } from "./workspace.ts";
+import { activeChange, changeRepos, cmd, post, sessionOf, workspaceSiblings } from "./session.ts";
+import { commitTree, diffText, head, isShownPath, projectRepo, snapshot, treeId } from "./workspace.ts";
 
 const REVIEW_TOOLS = fileURLToPath(new URL("./review-tools.ts", import.meta.url));
 const REVIEW_DIFF_CHARS = 150_000;
 const REVIEW_IDLE_MS = 15 * 60 * 1000;
+/** Tool calls allowed after the steering turn, enough to report and nothing else. */
+const REVIEW_FINAL_GRACE = 3;
 const MAX_FINDINGS = 40;
 const RANK = { P0: 0, P1: 1, P2: 2 } as const;
 
@@ -69,7 +71,7 @@ export function parseFindings(raw: unknown): Finding[] | undefined {
 
 /** The uncommitted change of the project and the repositories beside it, each from its HEAD. */
 function uncommittedRepos(cwd: string): GateRepo[] {
-  return [projectRepo(cwd), ...siblingRepos(cwd)].flatMap((repo) => {
+  return [projectRepo(cwd), ...workspaceSiblings(cwd)].flatMap((repo) => {
     const base = head(repo);
     if (!base) return [];
     const tree = treeId(repo);
@@ -119,6 +121,7 @@ export function registerReview(pi: ExtensionAPI) {
         gate: gateReport(gate),
         diff: capText(diff, REVIEW_DIFF_CHARS),
         notCommitted: !change,
+        steps: config.maxReviewSteps,
       });
       const sessionDir = change ? path.join(changeDir(ctx.cwd, change.name), "sessions") : path.join(ctx.cwd, STATE_DIR, "reviews");
       fs.mkdirSync(sessionDir, { recursive: true });
@@ -134,6 +137,9 @@ export function registerReview(pi: ExtensionAPI) {
         model: config.reviewer.model ?? (ctx.model ? `${ctx.model.provider}/${ctx.model.id}` : undefined),
         thinking: config.reviewer.thinking ?? pi.getThinkingLevel(),
         signal: ctx.signal,
+        // A budget of steps, not of tokens: a reviewer that spends it reading still gets one turn to report.
+        maxToolCalls: config.maxReviewSteps,
+        finalTurn: { message: REVIEW_FINAL_TURN, grace: REVIEW_FINAL_GRACE },
         idleMs: REVIEW_IDLE_MS,
         sessionDir,
         onActivity: (line) => status(`review · ${line}`),

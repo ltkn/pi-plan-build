@@ -11,13 +11,13 @@ import { type Lock, sha256, now } from "./change.ts";
 import { type CommandInput, type CommandResult, argvCommand, commandText, outcomeOf, outputSummary, runCommand, shellCommand } from "./command.ts";
 import type { Config } from "./config.ts";
 import { type Hygiene, hygiene, weakening } from "./diff-checks.ts";
-import { gateWorkspace } from "./gate-workspace.ts";
+import { gateWorkspace, persistentGateWorkspace } from "./gate-workspace.ts";
 import { packageScript } from "./manifest.ts";
 import { safeBlock, safeLine } from "./markdown.ts";
 import { lockedTestCommand } from "./test-spec.ts";
 import { stackCommands } from "./stack.ts";
 import { type TestFailure, type TestReport, expectsReport, failureLines, testsFailed, withReport } from "./test-reports.ts";
-import { type Repo, absolutePath, changedFiles, parseShownPath, projectRepo, relOfShown, repoByName, repoOfShown, shownPath, siblingRepos, snapshot, treeId } from "./workspace.ts";
+import { type Repo, absolutePath, changedFiles, parseShownPath, relOfShown, repoByName, repoOfShown, shownPath, snapshot, treeId } from "./workspace.ts";
 
 export type CheckName = "lock" | "contract fixtures" | "format" | "build" | "locked tests" | "tests" | "lint" | "analyzer";
 
@@ -190,16 +190,17 @@ export async function runGate(input: GateInput): Promise<GateResult> {
     else checks.push({ repo: repoOfShown(fixture.source), check: "contract fixtures", status: "passed" });
   }
 
-  // A repository that differs from what pb recorded at lock time is not part of the change: the human must
-  // decide to add it. This is measured from the workspace, not from which tool the builder happened to use.
+  // A repository that differs from what pb recorded at the lock is not part of the change: the human must
+  // decide to add it. Only the trees the lock wrote down are measured — the folder beside the project holds the
+  // human's unrelated work, and a checkout there must never hold a build red.
   if (lock) {
-    const recorded = new Map((lock?.others ?? []).map((o) => [o.name, o.tree]));
-    const inChange = new Set((lock?.repos ?? []).map((r) => r.name));
-    for (const repo of [projectRepo(cwd), ...siblingRepos(cwd)]) {
-      if (inChange.has(repo.name)) continue;
-      const tree = treeId(repo);
+    const inChange = new Set(lock.repos.map((r) => r.name));
+    for (const other of lock.others) {
+      if (inChange.has(other.name)) continue;
+      const repo = repoByName(cwd, other.name);
+      const tree = repo ? treeId(repo) : undefined;
       if (tree === undefined) continue;
-      if (recorded.get(repo.name) !== tree) result.unattributed.push(repo.name);
+      if (tree !== other.tree) result.unattributed.push(other.name);
     }
   }
 
@@ -209,8 +210,12 @@ export async function runGate(input: GateInput): Promise<GateResult> {
     return result;
   }
 
-  // Phase 2 — run every command in an immutable copy of exactly what was validated.
-  const workspace = gateWorkspace(input.repos, result.snapshots, lockedFiles, lockedBytes);
+  // Phase 2 — run every command in an immutable copy of exactly what was validated. A locked change keeps one
+  // warm copy between runs, so a build's own output survives and the next build is incremental; a change-less
+  // check gets a disposable one.
+  const workspace = lock
+    ? persistentGateWorkspace(cwd, lock.name, input.repos, result.snapshots, lockedFiles, lockedBytes)
+    : gateWorkspace(input.repos, result.snapshots, lockedFiles, lockedBytes);
   try {
     for (const p of prepared) {
       const copy = workspace.repos[input.repos.findIndex((r) => r.repo.name === p.repo.name)];

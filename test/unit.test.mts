@@ -6,6 +6,7 @@ import * as path from "node:path";
 import { test } from "node:test";
 import { buildAuthority, changeDir, fixAuthority, forgetLiveSession, liveElsewhere, markLiveSession, readActive, readGate, readLock, readReview, sha256, writeGate, writeLock, writeReview } from "../extensions/pb/change.ts";
 import { recoverPendingProbe, recoveryFile } from "../extensions/pb/probe.ts";
+import { gateWorkspaceRoot } from "../extensions/pb/gate-workspace.ts";
 import { argvCommand, runCommand, shellCommand } from "../extensions/pb/command.ts";
 import { commitMessageFor, readCommitEditor, commitEditorText, FILES_MARKER } from "../extensions/pb/commit.ts";
 import { readConfig } from "../extensions/pb/config.ts";
@@ -442,6 +443,53 @@ test("config: an unknown key or a wrong type is named, never silently obeyed", (
   assert.equal(config.lock, "auto");
   assert.deepEqual(config.commands["."].test, "auto");
   for (const n of ['unknown key "verify"', "maxAttempts must be", 'lock must be "auto"', 'commands."../../x"', 'unknown key "commands...tests"', 'commands.".".test must be']) assert.ok(notes.some((x) => x.includes(n)), n);
+});
+
+test("config: the workspace is the sibling repositories the human named, and only those", () => {
+  const { ws, app } = workspace();
+  fs.mkdirSync(path.join(ws, "not-a-repo"));
+  fs.mkdirSync(path.join(ws, ".hidden"));
+  sh(path.join(ws, ".hidden"), "git init -q");
+  const read = (value: unknown) => {
+    fs.mkdirSync(path.join(app, ".pi/pb"), { recursive: true });
+    fs.writeFileSync(path.join(app, ".pi/pb/config.json"), JSON.stringify({ workspace: value }));
+    return readConfig(app);
+  };
+  assert.deepEqual(read(["../web"]).config.workspace, ["../web"], "a named sibling is part of the workspace");
+  assert.deepEqual(read(["../web", "../web"]).config.workspace, ["../web"], "named twice, measured once");
+  assert.deepEqual(read(undefined).config.workspace, [], "by default the folder beside the project is not pb's to measure");
+  assert.deepEqual(read(["../web", "../nope"]).config.workspace, ["../web"], "a bad entry is dropped, a good one kept");
+  for (const [bad, why] of [["/abs/web", "an absolute path"], ["../.hidden", "a dot-named folder"], ["../app", "the project itself"], ["../not-a-repo", "no git repository"], ["../web", "not a list"], [[42], "not a name"], [{}, "not a list"]]) {
+    const { config, notes } = read(bad);
+    assert.deepEqual(config.workspace, [], `an entry that is ${why} is never obeyed`);
+    assert.ok(notes.some((n) => n.startsWith("workspace")), `a note names the entry that is ${why}`);
+  }
+});
+
+test("paths: a change name becomes a path only when it is a change name, warm gate copy included", () => {
+  const tmp = os.tmpdir();
+  const app = path.join(tmp, "pb-name-check", "app");
+  assert.equal(path.basename(gateWorkspaceRoot(app, "order-cancel")), "order-cancel");
+  assert.ok(gateWorkspaceRoot(app, "order-cancel").startsWith(path.join(tmp, "pb-gate") + path.sep), "the copy lives under the temp directory, outside every repository");
+  assert.notEqual(gateWorkspaceRoot(app, "order-cancel"), gateWorkspaceRoot(path.join(tmp, "pb-name-check", "other"), "order-cancel"), "two projects never share one copy");
+  for (const bad of ["../escape", "a/b", ".", "", "ORDER", "order cancel", "x".repeat(80)])
+    assert.throws(() => gateWorkspaceRoot(app, bad), /not a change name/, `${JSON.stringify(bad)} is not a change name`);
+});
+
+test("config: maxReviewSteps is a whole number in the range the reviewer needs", () => {
+  const { app } = workspace();
+  const read = (maxReviewSteps: unknown) => {
+    fs.mkdirSync(path.join(app, ".pi/pb"), { recursive: true });
+    fs.writeFileSync(path.join(app, ".pi/pb/config.json"), JSON.stringify({ maxReviewSteps }));
+    return readConfig(app);
+  };
+  assert.equal(read(undefined).config.maxReviewSteps, 60, "the default leaves room to read the diff and report");
+  for (const ok of [10, 200]) assert.equal(read(ok).config.maxReviewSteps, ok);
+  for (const bad of [9, 201, 1.5, "60"]) {
+    const { config, notes } = read(bad);
+    assert.equal(config.maxReviewSteps, 60, `${bad} is not a review budget pb can honour`);
+    assert.ok(notes.some((n) => n.includes("maxReviewSteps must be a whole number from 10 to 200")), `a note for ${bad}`);
+  }
 });
 
 test("findings: what doesn't parse is dropped, the rest is sanitized and numbered most severe first", () => {

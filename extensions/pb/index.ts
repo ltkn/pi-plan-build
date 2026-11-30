@@ -22,8 +22,9 @@ import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { registerBuild } from "./build.ts";
 import { registerCommit } from "./commit.ts";
 import { registerFix } from "./fix.ts";
-import { forgetLiveSession, markLiveSession } from "./change.ts";
+import { forgetLiveSession, markLiveSession, readActive } from "./change.ts";
 import { recoverPendingLock, registerPlan } from "./plan.ts";
+import { removeStaleGateWorkspaces } from "./gate-workspace.ts";
 import { recoverPendingProbe } from "./probe.ts";
 import { registerResearch } from "./research.ts";
 import { registerReview } from "./review.ts";
@@ -55,6 +56,12 @@ export default function pb(pi: ExtensionAPI) {
   pi.on("session_start", (_e, ctx) => {
     const session = sessionOf(ctx);
     markLiveSession(session);
+    // A warm gate copy of a change that is no longer active was left by a run that ended or died.
+    try {
+      removeStaleGateWorkspaces(ctx.cwd, readActive(ctx.cwd)?.name);
+    } catch (e) {
+      ctx.ui.notify(`pb could not clear an old gate copy: ${String((e as Error).message).slice(0, 200)}`, "warning");
+    }
     for (const recover of [recoverPendingProbe, recoverPendingLock]) {
       try {
         const note = recover(ctx.cwd, session);

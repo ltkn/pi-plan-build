@@ -5,6 +5,10 @@
 // guard settings to MOCK_GUARD_OUT.
 // MOCK_REVIEW (the reviewer): a JSON array of findings to report through report_findings; "silent" reports nothing;
 // "crash" exits non-zero before reporting. Unset reports an empty list.
+// MOCK_REVIEW_STEPS (the reviewer): how many read calls it makes before reporting; over RPC it then waits for pb's
+// steering message (MOCK_STEER_OUT receives it) and reports only after that, as a run that is told to wrap up does.
+// MOCK_REVIEW_IGNORES_STEER makes it ignore that message and keep working, until pb's grace runs out and it is
+// stopped without reporting.
 // MOCK_BRIEF_OUT / MOCK_ARGS_OUT: files that receive the reviewer's brief and argv.
 // `--mode rpc` (a run whose dialogs reach the caller): the prompt, brief included, comes on stdin; the run ends
 // with `agent_settled` and stays alive until pb closes it, as Pi does. MOCK_TRY_ASK (the trier): a JSON dialog
@@ -54,6 +58,8 @@ const nextRecord = async (match) => {
     await new Promise((r) => (wake = r));
   }
 };
+/** Something to await that never keeps the process alive on its own. */
+const wait = (ms) => new Promise((resolve) => { const handle = setTimeout(() => resolve(undefined), ms); if (handle.unref) handle.unref(); });
 const brief = rpc ? (await nextRecord((r) => r.type === "prompt")).message : fs.readFileSync(argv.find((a) => a.startsWith("@")).slice(1), "utf8");
 if (rpc) console.log(JSON.stringify({ id: "pb-prompt", type: "response", command: "prompt", success: true, data: { disposition: process.env.MOCK_PROMPT_DISPOSITION ?? "started" } }));
 if (rpc && process.env.MOCK_PROMPT_DISPOSITION) await nextRecord(() => false);
@@ -123,6 +129,34 @@ if (system.includes("You are a TRIER")) {
   await finish();
 }
 const mode = process.env.MOCK_REVIEW;
+// A reviewer with a step budget: reads first, and pb's steering message is what makes it report.
+const steps = Number(process.env.MOCK_REVIEW_STEPS ?? 0);
+if (steps) {
+  const read = (n) => say([{ type: "toolCall", id: `read-${n}`, name: "read", arguments: { path: `src/f${n}.mjs` } }]);
+  for (let n = 0; n < steps; n++) read(n);
+  if (rpc) {
+    const steers = [];
+    // Named as each one arrives: a run pb stops mid-burst still says what it was told.
+    const tell = () => {
+      if (process.env.MOCK_STEER_OUT) fs.writeFileSync(process.env.MOCK_STEER_OUT, JSON.stringify(steers));
+    };
+    // A run told to wrap up reports; one that ignores the message keeps working until pb stops it. The wait is
+    // bounded, because a pb that never steers has nothing to give and a stand-in that hung forever would hide it.
+    let wrapped = false;
+    for (;;) {
+      const steer = await Promise.race([nextRecord((r) => r.type === "steer"), wait(5000)]);
+      if (!steer) break;
+      steers.push(steer.message);
+      tell();
+      if (!process.env.MOCK_REVIEW_IGNORES_STEER) {
+        wrapped = true;
+        break;
+      }
+      for (let n = 0; n < 20; n++) read(`busy-${steers.length}-${n}`);
+    }
+    if (!wrapped) process.exit(0);
+  }
+}
 if (mode === "crash") {
   console.error("reviewer exploded");
   process.exit(1);
@@ -133,3 +167,4 @@ if (mode !== "silent" && declared.has("report_findings")) {
   say([{ type: "toolCall", id: "call-1", name: "report_findings", arguments: { findings: mode ? JSON.parse(mode) : [] } }]);
 }
 say([{ type: "text", text: "Done." }]);
+await finish();

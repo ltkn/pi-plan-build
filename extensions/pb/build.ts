@@ -14,11 +14,11 @@ import { type GateResult, changedCommandInputs, gateReport, humanOnly, runGate }
 import { capText, safeLine } from "./markdown.ts";
 import { builderPrompt, compactionSummary } from "./prompts.ts";
 import { Type } from "./schema.ts";
-import { activeChange, changeRepos, cmd, dispatchAfterRun, hasRole, post, requireRole, sessionOf } from "./session.ts";
+import { activeChange, changeRepos, cmd, dispatchAfterRun, hasRole, post, requireRole, sessionOf, workspaceSiblings } from "./session.ts";
 import { Decisions, EXECUTION_TOOLS, commandCap, commandRisk, hasHiddenControl } from "./shell-rules.ts";
 import { stackCommands } from "./stack.ts";
 import { lockedTestCommand } from "./test-spec.ts";
-import { absolutePath, changedFiles, locate, commitOfTree, modelPath, parseShownPath, projectRepo, relOfShown, repoByName, repoOfShown, shownPath, siblingRepos, snapshot, treeId, writableIn } from "./workspace.ts";
+import { absolutePath, changedFiles, locate, commitOfTree, modelPath, parseShownPath, projectRepo, relOfShown, repoByName, repoOfShown, shownPath, snapshot, treeId, writableIn } from "./workspace.ts";
 
 /** Above this many lines, an existing file is edited, never rewritten whole: a rewrite costs minutes of decode and can drop what it didn't mean to touch. */
 const REWRITE_LINE_LIMIT = 200;
@@ -135,7 +135,7 @@ export function registerBuild(pi: ExtensionAPI) {
       // The builder's shell is its own to use inside the change; a remote write, the user's logins, privileges or
       // a change outside the change's repositories is put to the human first, and refused with nobody to ask.
       const inChange = new Set(lock.repos.map((r) => r.name));
-      const workspace = [projectRepo(ctx.cwd), ...siblingRepos(ctx.cwd)];
+      const workspace = [projectRepo(ctx.cwd), ...workspaceSiblings(ctx.cwd)];
       // What the file tools refuse, the shell asks about: pb's state in any repository, and every locked file.
       const forbidden = [
         ...workspace.filter((r) => !inChange.has(r.name)).map((r) => r.root),

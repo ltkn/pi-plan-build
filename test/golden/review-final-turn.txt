@@ -1,0 +1,3 @@
+words: 42
+
+Your step budget is spent. Make no more tool calls: report now with report_findings, every finding you have confirmed so far, most severe first. An empty list is a valid report. If you report nothing, pb has no verdict for this change.

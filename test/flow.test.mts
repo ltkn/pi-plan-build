@@ -4,6 +4,7 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 import { test } from "node:test";
 import { gateReport } from "../extensions/pb/gate.ts";
+import { enterLease, gateWorkspaceRoot } from "../extensions/pb/gate-workspace.ts";
 import { CANCEL_IMPLEMENTATION, LOCK, ORDER_TEST, type Agent, planAndLock, setup, sh } from "./harness.mts";
 
 const implementer: Agent = async (text, tool) => {
@@ -351,9 +352,53 @@ test("flow: a lock interrupted before it was saved leaves no test file behind on
   assert.match(t.notes.at(-1) ?? "", /removed 1 file a lock wrote.*left alone: .*edited\.test\.mjs/);
 });
 
-test("flow: a sibling changed behind the gate's back is named and blocks the gate", async () => {
+test("flow: a neighbour nobody named in `workspace` cannot make the gate red", async () => {
   process.env.MOCK_REVIEW = "[]";
   const t = setup({ sibling: true, ui: false });
+  await planAndLock(t, async (text, tool) => {
+    if (!text.startsWith("[pb:build")) return;
+    // Behind pb's back, and in a folder pb was never told to measure.
+    await tool("bash", { command: "node -e \"require('fs').writeFileSync('../web/src/view.mjs', 'changed')\"" });
+    await tool("edit", { path: "src/order.mjs", edits: [{ oldText: "  return order;\n", newText: "  return { ...order, status: 'CANCELLED' };\n" }] });
+    await tool("pb_done", {});
+  });
+  assert.equal(t.read("../web/src/view.mjs"), "changed", "the neighbour really did change");
+  const gate = t.state("order-cancel", "gate.json").last;
+  assert.deepEqual(gate.unattributed, [], "an unconfigured repository is never measured, so it is never named");
+  assert.equal(gate.ok, true, gateReport(gate));
+  assert.equal(t.lastPost().includes("../web"), false, "and it never reaches the human as a problem");
+});
+
+test("flow: planning names what a command changed only in the project and the siblings `workspace` names", async () => {
+  for (const configured of [false, true]) {
+    const t = setup({ sibling: true, config: configured ? { workspace: ["../web"] } : {} });
+    let seen = "";
+    t.agent.script = async (text, tool) => {
+      if (!text.startsWith("[pb:plan]")) return;
+      seen = (await tool("bash", { command: "echo changed > ../web/src/view.mjs" })).text;
+    };
+    await t.run("plan", "cancel orders");
+    assert.equal(t.read("../web/src/view.mjs"), "changed\n", "the command ran either way");
+    const named = /\[pb\] This command changed files in the workspace: \.\.\/web\/src\/view\.mjs/.test(seen);
+    assert.equal(named, configured, configured ? "a configured sibling is measured, so what changed there is named" : "an unconfigured neighbour is not measured, so nothing is named");
+  }
+});
+
+test("flow: a repository the lock names is part of the change with no `workspace` config", async () => {
+  const t = setup({ sibling: true, ui: false });
+  let error = "";
+  t.agent.script = async (text, tool) => {
+    if (!text.startsWith("[pb:plan]")) return;
+    error = (await tool("pb_lock", LOCK({ repos: ["../web"] }))).error ?? "";
+  };
+  await t.run("plan", "cancel orders");
+  assert.equal(error, "", "naming it at the lock needs no config");
+  assert.deepEqual(t.state("order-cancel", "lock.json").repos.map((r: { name: string }) => r.name), [".", "../web"]);
+});
+
+test("flow: a sibling changed behind the gate's back is named and blocks the gate", async () => {
+  process.env.MOCK_REVIEW = "[]";
+  const t = setup({ sibling: true, ui: false, config: { workspace: ["../web"] } });
   await planAndLock(t, async (text, tool) => {
     if (!text.startsWith("[pb:build")) return;
     // Behind pb's back: a script's write is not something the shell rule can see.
@@ -365,4 +410,62 @@ test("flow: a sibling changed behind the gate's back is named and blocks the gat
   assert.equal(gate.ok, false);
   assert.ok(gate.unattributed.includes("../web"), "a tool cannot make a new repository part of the change");
   assert.match(gateReport(gate), /Changed during the build/);
+});
+
+/* ---------------- the warm gate copy one change keeps, and when it goes ---------------- */
+
+test("flow: a change keeps its gate copy while it lives and loses it when it ships", async () => {
+  const t = setup();
+  await planAndLock(t, implementer);
+  const warm = gateWorkspaceRoot(t.repo, "order-cancel");
+  assert.equal(fs.existsSync(path.join(warm, "project", "src", "order.mjs")), true, "the gate worked in the change's own copy");
+  assert.deepEqual(fs.readdirSync(warm).filter((n) => n.startsWith("lease-")), [], "and released it when the run ended");
+  t.answers.confirm.push(true);
+  t.answers.editor.push((prefill) => prefill); // keep the message and every file pb offered
+  await t.run("commit");
+  assert.match(t.editorTexts[0], /src\/order\.mjs/);
+  assert.match(t.lastPost(), /Committed/);
+  assert.equal(fs.existsSync(warm), false, "a shipped change has no build output to keep");
+});
+
+test("flow: /pb:undo back to the base drops the change's gate copy", async () => {
+  const t = setup();
+  await planAndLock(t, implementer);
+  const warm = gateWorkspaceRoot(t.repo, "order-cancel");
+  assert.equal(fs.existsSync(warm), true);
+  t.answers.confirm.push(true);
+  await t.run("undo", "base");
+  assert.match(t.confirmTitles[0], /to the change's base, from before the build/);
+  assert.equal(fs.existsSync(warm), false, "back at the base, the next change starts from nothing");
+});
+
+test("flow: a new plan replaces the abandoned change's gate copy", async () => {
+  const t = setup();
+  await planAndLock(t, implementer);
+  const warm = gateWorkspaceRoot(t.repo, "order-cancel");
+  assert.equal(fs.existsSync(warm), true);
+  t.answers.confirm.push(true);
+  await t.run("plan", "a second change");
+  assert.match(t.confirmBodies[0], /order-cancel is still active/);
+  assert.equal(fs.existsSync(warm), false, "an abandoned change leaves no build cache behind");
+});
+
+test("flow: a session start clears the gate copies of changes that are over, and leaves a run in progress alone", async () => {
+  const t = setup();
+  await planAndLock(t, implementer);
+  const done = gateWorkspaceRoot(t.repo, "shipped-change");
+  const held = gateWorkspaceRoot(t.repo, "other-session");
+  fs.mkdirSync(path.join(done, "project"), { recursive: true });
+  fs.mkdirSync(path.join(held, "project"), { recursive: true });
+  // A claim from a live process is a gate running right now, in another session or another Pi.
+  enterLease(held);
+  // A copy a run threw away because it could not be reset: named so nobody was working in it, and still disk.
+  const aside = path.join(path.dirname(done), "trash-shipped-change-1f2e3d");
+  fs.mkdirSync(aside, { recursive: true });
+  fs.writeFileSync(path.join(aside, "left"), "over\n");
+  await t.sessionStart();
+  assert.equal(fs.existsSync(done), false, "a copy of a change that is over is gone");
+  assert.equal(fs.existsSync(aside), false, "and so is one a run threw away");
+  assert.equal(fs.existsSync(held), true, "a copy a live run holds is not touched");
+  assert.equal(fs.existsSync(path.join(gateWorkspaceRoot(t.repo, "order-cancel"), "project")), true, "the active change keeps its copy");
 });

@@ -12,17 +12,18 @@ import { argvCommand, runCommand, shellCommand } from "./command.ts";
 import { readConfig } from "./config.ts";
 import { isTestPath } from "./diff-checks.ts";
 import { runTests } from "./gate.ts";
+import { removeGateWorkspace } from "./gate-workspace.ts";
 import { packageScript } from "./manifest.ts";
 import { safeBlock, safeLine } from "./markdown.ts";
 import { KEBAB_NAME } from "./names.ts";
 import { PLANNER_SECTION, approachPrompt, planPrompt, plannerSection } from "./prompts.ts";
 import { Type } from "./schema.ts";
-import { cmd, dispatchAfterRun, hasRole, post, requireRole, sessionOf } from "./session.ts";
+import { cmd, dispatchAfterRun, hasRole, post, requireRole, sessionOf, workspaceSiblings } from "./session.ts";
 import { lockedTestCommand } from "./test-spec.ts";
 import { Decisions, EXECUTION_TOOLS, commandCap, commandRisk } from "./shell-rules.ts";
 import { stackCommands } from "./stack.ts";
 import { cannotLoad, testsFailed } from "./test-reports.ts";
-import { type Located, type Repo, PROJECT, absolutePath, changedFiles, locate, parseShownPath, projectRepo, repoByName, shownPath, siblingRepo, siblingRepos, snapshot, treeId, writableIn } from "./workspace.ts";
+import { type Located, type Repo, PROJECT, absolutePath, changedFiles, locate, parseShownPath, projectRepo, repoByName, shownPath, siblingRepo, snapshot, treeId, writableIn } from "./workspace.ts";
 
 const MAX_TEST_FILES = 12;
 const MAX_FIXTURES = 6;
@@ -258,12 +259,14 @@ export function registerPlan(pi: ExtensionAPI) {
         if (!ctx.hasUI) return ctx.ui.notify(`${active.name} is still active: commit it with /${cmd("commit")} first.`, "warning");
         const ok = await ctx.ui.confirm(`Start a new plan?`, `${active.name} is still active. A new plan leaves its files as they are, and pb stops tracking it.`);
         if (!ok) return;
+        // The abandoned change keeps its files and its warm gate copy has no build left to speed up.
+        removeGateWorkspace(ctx.cwd, active.name);
       }
       const { config, notes } = readConfig(ctx.cwd);
       if (notes.length) ctx.ui.notify(`pb config: ${notes.join("; ")}`, "warning");
       const project = projectRepo(ctx.cwd);
       const planningSnapshot = snapshot(project, "pb: planning begins");
-      const planningTrees = Object.fromEntries(siblingRepos(ctx.cwd).flatMap((r) => {
+      const planningTrees = Object.fromEntries(workspaceSiblings(ctx.cwd).flatMap((r) => {
         const tree = treeId(r);
         return tree ? [[r.name, tree]] : [];
       }));
@@ -293,7 +296,7 @@ export function registerPlan(pi: ExtensionAPI) {
 
   /** The workspace's trees before each planning command, to name what the command changed. */
   const treesBefore = new Map<string, Map<string, string>>();
-  const workspaceTrees = (cwd: string) => new Map([projectRepo(cwd), ...siblingRepos(cwd)].flatMap((r) => {
+  const workspaceTrees = (cwd: string) => new Map([projectRepo(cwd), ...workspaceSiblings(cwd)].flatMap((r) => {
     const tree = treeId(r);
     return tree ? [[r.name, tree] as const] : [];
   }));
@@ -310,7 +313,7 @@ export function registerPlan(pi: ExtensionAPI) {
     // The shell is for looking and measuring: a command that changes something outside the temp directory, or
     // reaches beyond this machine, is put to the human first. A heuristic, so every command is also measured after.
     const command = String(ev.input.command ?? "");
-    const risk = commandRisk(command, { cwd: ctx.cwd, writable: writableIn([os.tmpdir()], [projectRepo(ctx.cwd), ...siblingRepos(ctx.cwd)].map((r) => r.root)), installs: true, credentials: false, env: process.env });
+    const risk = commandRisk(command, { cwd: ctx.cwd, writable: writableIn([os.tmpdir()], [projectRepo(ctx.cwd), ...workspaceSiblings(ctx.cwd)].map((r) => r.root)), installs: true, credentials: false, env: process.env });
     if (risk) {
       const choice = ctx.hasUI ? await decisions.decide(sessionOf(ctx) ?? "", risk, command, () => ctx.ui.select(`While planning, Pi wants to run ${risk.reason}:\n\n${JSON.stringify(command)}`, [RUN_IT, REFUSE_IT])) : undefined;
       if (choice !== RUN_IT) return { block: true, reason: `The human did not approve ${risk.reason}. Planning looks and measures; say what you would run and why, or put it in a pb_try experiment.` };
@@ -328,7 +331,7 @@ export function registerPlan(pi: ExtensionAPI) {
     const before = treesBefore.get(ev.toolCallId);
     if (!before) return undefined;
     treesBefore.delete(ev.toolCallId);
-    const changed = [projectRepo(ctx.cwd), ...siblingRepos(ctx.cwd)].flatMap((repo) => {
+    const changed = [projectRepo(ctx.cwd), ...workspaceSiblings(ctx.cwd)].flatMap((repo) => {
       const was = before.get(repo.name);
       const now = treeId(repo);
       if (!was || !now || was === now) return [];
@@ -471,7 +474,7 @@ export function registerPlan(pi: ExtensionAPI) {
             return repo && treeId(repo) !== tree && !repos.has(repoName) ? [`${repoName} (changed)`] : [];
           }),
         ];
-        const others = siblingRepos(ctx.cwd).flatMap((r) => {
+        const others = workspaceSiblings(ctx.cwd).flatMap((r) => {
           if (repos.has(r.name)) return [];
           const tree = treeId(r);
           return tree ? [{ name: r.name, tree }] : [];

@@ -1,11 +1,13 @@
 /**
  * Which role a Pi session plays in the active change (planning, building, or none: plain Pi), the change
- * as a whole when one is active, and what pb dispatches after a session's run settles.
+ * as a whole when one is active, the repositories that make up the workspace, and what pb dispatches
+ * after a session's run settles.
  */
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { type Active, type Lock, readActive, readBrief, readLock } from "./change.ts";
+import { readConfig } from "./config.ts";
 import type { GateRepo } from "./gate.ts";
-import { repoByName } from "./workspace.ts";
+import { PROJECT, type Repo, repoByName, siblingRepos } from "./workspace.ts";
 
 export const COMMAND_PREFIX = "pb";
 export const cmd = (name: string) => `${COMMAND_PREFIX}:${name}`;
@@ -56,6 +58,18 @@ export function changeRepos(cwd: string, lock: Lock): GateRepo[] {
     if (!repo) throw new Error(`${r.name} is part of the change but is no longer a git repository beside the project.`);
     return { repo, base: r.base };
   });
+}
+
+/**
+ * The repositories beside the project that pb measures: the ones `workspace` names, plus every repository the
+ * active change already belongs to, so a change is always judged against exactly what its lock agreed to and a
+ * neighbour nobody named is never part of the workspace. One rule, used wherever a sibling scan would run.
+ */
+export function workspaceSiblings(cwd: string): Repo[] {
+  const names = [...readConfig(cwd).config.workspace];
+  const change = activeChange(cwd);
+  for (const r of [...(change?.lock.repos ?? []), ...(change?.lock.others ?? [])]) if (r.name !== PROJECT && !names.includes(r.name)) names.push(r.name);
+  return siblingRepos(cwd, names);
 }
 
 export function post(pi: ExtensionAPI, text: string): void {

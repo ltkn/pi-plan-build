@@ -1,7 +1,7 @@
 /**
- * The workspace: the project and the git repositories beside it (a backend and its frontend). A change is a
- * set of these repositories from the start, and this is the only module that runs git: snapshots, diffs,
- * restores and the path rules every repository-relative path goes through.
+ * The workspace: the project and the sibling repositories the human named in `workspace` (a backend and its
+ * frontend). A change is a set of these repositories from the start, and this is the only module that runs git:
+ * snapshots, diffs, restores and the path rules every repository-relative path goes through.
  *
  * Snapshots are commit objects of the whole working tree (untracked files included, pb's state excluded),
  * staged through a private index so HEAD, the branch and the user's index are never touched. They hang off
@@ -91,7 +91,8 @@ export function tryGit(root: string, args: string[], o?: { env?: Record<string, 
   }
 }
 
-const real = (p: string): string => {
+/** The real path of a folder that exists, or the resolved path of one that doesn't: one answer for every path pb compares. */
+export const realPath = (p: string): string => {
   try {
     return fs.realpathSync(p);
   } catch {
@@ -107,12 +108,12 @@ const realExisting = (p: string): string => {
     rest.unshift(path.basename(at));
     at = path.dirname(at);
   }
-  return path.join(real(at), ...rest);
+  return path.join(realPath(at), ...rest);
 };
 
 const isGitRepo = (root: string) => fs.existsSync(path.join(root, ".git"));
 
-export const projectRepo = (cwd: string): Repo => ({ name: PROJECT, root: real(cwd) });
+export const projectRepo = (cwd: string): Repo => ({ name: PROJECT, root: realPath(cwd) });
 
 /**
  * A sibling named `../<name>`: a git repository directly in the folder that holds the project. Never the
@@ -121,27 +122,31 @@ export const projectRepo = (cwd: string): Repo => ({ name: PROJECT, root: real(c
  */
 export function siblingRepo(cwd: string, name: string): Repo | undefined {
   if (!SIBLING_NAME.test(name)) return undefined;
-  const project = real(cwd);
+  const project = realPath(cwd);
   const workspace = path.dirname(project);
   if (workspace === path.parse(workspace).root) return undefined;
   const candidate = path.join(workspace, name.slice(3));
-  if (real(candidate) !== candidate || candidate === project || !isGitRepo(candidate)) return undefined;
+  if (realPath(candidate) !== candidate || candidate === project || !isGitRepo(candidate)) return undefined;
   return { name, root: candidate };
 }
 
 export const repoByName = (cwd: string, name: string): Repo | undefined => (name === PROJECT ? projectRepo(cwd) : siblingRepo(cwd, name));
 
-/** Every git repository beside the project. */
-export function siblingRepos(cwd: string): Repo[] {
-  const workspace = path.dirname(real(cwd));
-  if (workspace === path.parse(workspace).root) return [];
-  let entries: fs.Dirent[];
-  try {
-    entries = fs.readdirSync(workspace, { withFileTypes: true });
-  } catch {
-    return [];
+/**
+ * The sibling repositories named in `workspace`, in order and without duplicates. The folder beside the
+ * project is never listed: a repository pb measures is one the human pointed at, and an unrelated
+ * neighbour of a real working folder is nobody's change.
+ */
+export function siblingRepos(cwd: string, names: readonly string[]): Repo[] {
+  const out: Repo[] = [];
+  const seen = new Set<string>();
+  for (const name of names) {
+    if (seen.has(name)) continue;
+    seen.add(name);
+    const repo = siblingRepo(cwd, name);
+    if (repo) out.push(repo);
   }
-  return entries.flatMap((e) => (e.isDirectory() ? [siblingRepo(cwd, `../${e.name}`)] : [])).filter((r): r is Repo => !!r);
+  return out;
 }
 
 /** The workspace repository a path is in (project or sibling), with the path inside it; undefined outside them all. */
@@ -217,7 +222,8 @@ export function modelPath(cwd: string, shown: unknown): Located | undefined {
 
 /* ------------------------------------------------ snapshots ------------------------------------------------ */
 
-const split0 = (s: string | undefined) => (s ?? "").split("\0").filter(Boolean);
+/** A `-z` listing as paths: no empty name, no trailing separator. */
+export const split0 = (s: string | undefined) => (s ?? "").split("\0").filter(Boolean);
 
 const gitPath = (root: string, name: string) => path.resolve(root, git(root, ["rev-parse", "--git-path", name]).trim());
 
@@ -297,9 +303,14 @@ export const head = (repo: Repo): string | undefined => tryGit(repo.root, ["rev-
 /**
  * Link every installed `node_modules` of `sourceRoot` into `destRoot` at the same relative path: the root's, and a
  * workspace package's (`packages/a/node_modules`) too. Linked, never copied, so a copy stays cheap; bounded in depth
- * and count, never descending into an install, git metadata, a dot-directory or a link. An existing path is left alone.
+ * and count, never descending into an install, git metadata, a dot-directory or a link.
+ *
+ * `relink` is for a copy that outlives one run. Whatever else stands where an install belongs is then a leftover of
+ * an earlier run — a folder of planted dependencies, or a link pointed at somewhere else — and goes, without being
+ * followed: a folder is deleted by name, and the path to it is refused if a link stands in it.
  */
-export function linkInstalls(sourceRoot: string, destRoot: string, limits = { depth: 6, links: 200 }): void {
+export function linkInstalls(sourceRoot: string, destRoot: string, o: { depth?: number; links?: number; relink?: boolean } = {}): void {
+  const limits = { depth: o.depth ?? 6, links: o.links ?? 200 };
   let links = 0;
   const visit = (rel: string, depth: number): void => {
     let entries: fs.Dirent[];
@@ -313,13 +324,50 @@ export function linkInstalls(sourceRoot: string, destRoot: string, limits = { de
       const child = path.join(rel, entry.name);
       if (entry.name === "node_modules") {
         const dest = path.join(destRoot, child);
-        if (fs.existsSync(dest) || !fs.existsSync(path.dirname(dest))) continue;
-        fs.symlinkSync(path.join(sourceRoot, child), dest, "dir");
+        const source = path.join(sourceRoot, child);
+        // The package itself must be in the copy, and the path to it must hold no link: a link planted in the copy
+        // must not be written through, only removed.
+        if (!fs.existsSync(path.dirname(dest)) || !reachedWithoutLinks(destRoot, child)) continue;
+        let there: fs.Stats | undefined;
+        try {
+          there = fs.lstatSync(dest);
+        } catch {
+          there = undefined;
+        }
+        if (there) {
+          if (!o.relink) continue;
+          if (there.isSymbolicLink() && readlink(dest) === source) continue; // already this install's own link
+          fs.rmSync(dest, { recursive: true, force: true });
+        }
+        fs.symlinkSync(source, dest, "dir");
         links++;
       } else if (depth < limits.depth) visit(child, depth + 1);
     }
   };
   visit("", 0);
+}
+
+/** Nothing between `destRoot` and `rel` is a link, so `rel` is a path the copy itself owns. */
+function reachedWithoutLinks(destRoot: string, rel: string): boolean {
+  const parts = rel.split(path.sep);
+  for (let i = 1; i < parts.length; i++) {
+    let at: fs.Stats;
+    try {
+      at = fs.lstatSync(path.join(destRoot, ...parts.slice(0, i)));
+    } catch {
+      return false; // a level that isn't there: nothing to link over, nothing to risk
+    }
+    if (at.isSymbolicLink()) return false;
+  }
+  return true;
+}
+
+function readlink(at: string): string | undefined {
+  try {
+    return fs.readlinkSync(at);
+  } catch {
+    return undefined;
+  }
 }
 
 /** A commit holding `tree`, so a tree recorded earlier can become a base the change is measured from. */

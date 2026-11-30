@@ -5,7 +5,7 @@ import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import { afterEach, test } from "node:test";
-import { privateWorkspace } from "../extensions/pb/research.ts";
+import { copyRepositoryFiles, privateWorkspace } from "../extensions/pb/research.ts";
 import { runFresh } from "../extensions/pb/runner.ts";
 import tryGuard, { REFUSE, RUN, RUN_WITH_LOGINS, TRY_GUARD_ENV, TRY_GUARD_EXTENSION, workingSandbox } from "../extensions/pb/try-guard.ts";
 import { setup, sh } from "./harness.mts";
@@ -32,6 +32,9 @@ test("try: a sibling named app does not collide with the project's scratch folde
     fs.mkdirSync(repo);
     sh(repo, "git init -q && git config user.email t@t && git config user.name t && echo x > f && git add -A && git commit -qm init");
   }
+  // pb copies a sibling only once `workspace` names it.
+  fs.mkdirSync(path.join(ws, "project", ".pi/pb"), { recursive: true });
+  fs.writeFileSync(path.join(ws, "project", ".pi/pb/config.json"), JSON.stringify({ workspace: ["../app"] }));
   const copy = await privateWorkspace(path.join(ws, "project"));
   try {
     assert.ok(fs.existsSync(path.join(copy.root, "project", "f")));
@@ -272,7 +275,7 @@ test("try: with no UI in the session that asked, the experiment's question is ca
 });
 
 test("try: an experiment changes only a private copy of the project and its siblings", async () => {
-  const t = setup({ sibling: true });
+  const t = setup({ sibling: true, config: { workspace: ["../web"] } });
   process.env.MOCK_TRY_WRITE = JSON.stringify({ "src/order.mjs": "broken\n", "scratch.txt": "x\n", "../sibling-web/src/view.mjs": "broken\n" });
   const before = t.read("src/order.mjs");
   const r = await t.tool("pb_try", { goal: "measure src/order.mjs and scratch.txt and ../web/src/view.mjs" });
@@ -292,7 +295,7 @@ test("try: parallel experiments never write to the real workspace", async () => 
   assert.match(fast.text, /scratch copy/);
 });
 
-const scripted = (steps: object[], o: { idleMs?: number; maxToolCalls?: number; timeoutMs?: number } = {}) => {
+const scripted = (steps: object[], o: { idleMs?: number; maxToolCalls?: number; timeoutMs?: number; finalTurn?: { message: string; grace: number } } = {}) => {
   process.env.MOCK_RUN = JSON.stringify(steps);
   return runFresh({ cwd: ".", role: "test", systemPrompt: "RUNNER TEST", brief: "", prompt: "", tools: ["read"], ...o }).finally(() => delete process.env.MOCK_RUN);
 };
@@ -388,6 +391,54 @@ test("try: the copy skips links that leave the repository and entries that are n
   }
 });
 
+test("try: the scratch copy holds git's own files, so ignored build output never travels", async () => {
+  const t = setup({ sibling: true, config: { workspace: ["../web"] }, files: { ".gitignore": ".pi/\nbuild/\n.venv/\n" } });
+  t.write("build/big.bin", "x".repeat(4096));
+  t.write(".venv/lib/dep.mjs", "export const dep = 1;\n");
+  t.write("notes.txt", "untracked, not ignored\n");
+  t.write("run.sh", "#!/bin/sh\necho built\n");
+  sh(t.repo, "chmod +x run.sh");
+  fs.writeFileSync(path.join(t.workspace, "elsewhere.txt"), "outside\n");
+  fs.symlinkSync(path.join(t.workspace, "elsewhere.txt"), path.join(t.repo, "src/outside.mjs"));
+  // Names a listing must not misread: a space, a quote, a leading dash, a tab, a non-ASCII name.
+  const odd = { "trailing space .mjs": "a\n", "quote\"d.mjs": "b\n", "-rf.mjs": "c\n", "tab\tname.mjs": "d\n", "ünïcode.mjs": "e\n" };
+  for (const [name, content] of Object.entries(odd)) t.write(name, content);
+  const copy = await privateWorkspace(t.repo);
+  try {
+    assert.equal(fs.existsSync(path.join(copy.project, "build/big.bin")), false, "gitignored build output is not copied");
+    assert.equal(fs.existsSync(path.join(copy.project, ".venv")), false, "a gitignored virtualenv is not copied");
+    assert.equal(fs.readFileSync(path.join(copy.project, "notes.txt"), "utf8"), "untracked, not ignored\n", "an untracked file that is not ignored is copied");
+    assert.equal(fs.readFileSync(path.join(copy.project, "src/order.mjs"), "utf8"), t.read("src/order.mjs"), "every tracked file is copied");
+    assert.equal(fs.statSync(path.join(copy.project, "run.sh")).mode & 0o111, fs.statSync(path.join(t.repo, "run.sh")).mode & 0o111, "a runnable script stays runnable");
+    assert.equal(fs.existsSync(path.join(copy.project, "src/outside.mjs")), false, "a link that leaves the repository is skipped");
+    assert.equal(fs.readFileSync(path.join(copy.root, "sibling-web/src/view.mjs"), "utf8"), "export const view = () => 'list';\n", "the configured sibling is copied beside the project");
+    for (const [name, content] of Object.entries(odd)) assert.equal(fs.readFileSync(path.join(copy.project, name), "utf8"), content, `a name like ${JSON.stringify(name)} is copied whole, not read as an option`);
+  } finally {
+    await fs.promises.rm(copy.root, { recursive: true, force: true });
+  }
+});
+
+test("try: a sibling nobody named in `workspace` is not in the scratch copy", async () => {
+  const t = setup({ sibling: true });
+  const copy = await privateWorkspace(t.repo);
+  try {
+    assert.equal(fs.existsSync(path.join(copy.root, "sibling-web")), false, "a neighbour of the project is the human's, not the experiment's");
+    assert.equal(fs.existsSync(path.join(copy.project, "src/order.mjs")), true, "the project is copied as it was");
+  } finally {
+    await fs.promises.rm(copy.root, { recursive: true, force: true });
+  }
+});
+
+test("try: a repository over the copy bound is refused before a byte is copied", async () => {
+  const t = setup();
+  t.write("data/blob.bin", "x".repeat(4096));
+  const dest = path.join(tempDir("pb-bound-"), "project");
+  const message = await copyRepositoryFiles(t.repo, dest, "../web", undefined, { left: 1024 }).then(() => "", (e: Error) => e.message);
+  assert.match(message, /\.\.\/web would copy \d+ files totalling 4 KB into the experiment, over pb's 1 KB bound/);
+  assert.match(message, /workspace/, "the error says what to narrow");
+  assert.equal(fs.existsSync(dest), false, "refused before the copy, so nothing was half-written");
+});
+
 test("try: a killed experiment leaves the real workspace untouched", async () => {
   const t = setup({ config: { tryTimeoutSec: 1 } });
   process.env.MOCK_TRY_WRITE = JSON.stringify({ "src/order.mjs": "broken\n" });
@@ -421,4 +472,99 @@ test("limits: work is bounded by tool calls, and the explorer answers with what 
   assert.match(r.text, /used its 3 tool calls before finishing/);
   assert.match(r.text, /It read: src\/f0.ts, src\/f1.ts/);
   assert.match(r.text, /What it had so far:\ncancel is in src\/order.mjs/);
+});
+
+/** One tool call per message, with a gap so a stop lands between messages rather than inside one burst. */
+const paced = (n: number) => Array.from({ length: n }, () => [{ calls: 1 }, { silent: 40 }]).flat();
+
+test("runner: at the budget one steering message buys a grace, and the grace has a limit of its own", async () => {
+  const plain = await scripted(paced(10), { maxToolCalls: 3 });
+  assert.equal(plain.stoppedBy, "steps");
+  assert.equal(plain.toolCalls.length, 3, "without a final turn, the budget is the end of the run");
+
+  const steered = await scripted(paced(10), { maxToolCalls: 3, finalTurn: { message: "report now", grace: 3 } });
+  assert.equal(steered.stoppedBy, "steps", "the grace is a limit, not a second budget");
+  assert.equal(steered.toolCalls.length, 6, "the run was still working when it was told to wrap up");
+});
+
+/** A repository of its own beside the project, committed, ready to be taken in as a submodule. */
+function depRepo(at: string, files: Record<string, string>) {
+  fs.mkdirSync(at, { recursive: true });
+  for (const [name, content] of Object.entries(files)) {
+    fs.mkdirSync(path.dirname(path.join(at, name)), { recursive: true });
+    fs.writeFileSync(path.join(at, name), content);
+  }
+  sh(at, "git init -q && git add -A && git -c user.email=t@t -c user.name=t commit -qm dep");
+  return at;
+}
+
+const asSubmodule = (repo: string, url: string, at: string, name: string) => {
+  sh(repo, `git -c protocol.file.allow=always -c user.email=t@t -c user.name=t submodule add --name ${name} --force "${url}" ${at}`);
+  sh(repo, "git add -A && git -c user.email=t@t -c user.name=t commit -qm sub"); // a submodule someone really checked in
+};
+
+test("try: a link to a folder inside the repository travels as a link, and a submodule as its working files", async () => {
+  const t = setup();
+  t.write("packages/core/lib/utils.mjs", "export const twice = (n) => n * 2;\n");
+  t.write("scripts/run.sh", "#!/bin/sh\necho run\n");
+  sh(t.repo, "ln -s packages/core/lib lib && mkdir -p tools && ln -s ../scripts tools/bin-run && ln -s ../scripts bin-run");
+  asSubmodule(t.repo, depRepo(path.join(t.workspace, "dep"), { "index.js": "export const dep = 1;\n" }), "deps/dep", "dep");
+  // Recorded but never checked out: a submodule someone added and forgot is an empty folder, not a repository.
+  asSubmodule(t.repo, depRepo(path.join(t.workspace, "ghost"), { "index.js": "export const ghost = 1;\n" }), "deps/ghost", "ghost");
+  fs.rmSync(path.join(t.repo, "deps/ghost"), { recursive: true, force: true });
+  const copy = await privateWorkspace(t.repo);
+  try {
+    assert.equal(fs.lstatSync(path.join(copy.project, "lib")).isSymbolicLink(), true, "a folder link stays a link, not a copied tree");
+    assert.equal(fs.readlinkSync(path.join(copy.project, "lib")), "packages/core/lib", "and stays a relative one");
+    assert.equal(fs.realpathSync(path.join(copy.project, "lib/utils.mjs")), fs.realpathSync(path.join(copy.project, "packages/core/lib/utils.mjs")), "so it still leads inside the copy");
+    assert.equal(fs.realpathSync(path.join(copy.project, "tools/bin-run/run.sh")), fs.realpathSync(path.join(copy.project, "scripts/run.sh")), "a relative folder link is recreated relative");
+    assert.equal(fs.readdirSync(copy.project).includes("bin-run"), false, "a link that leaves the repository is skipped, folder or not");
+    assert.equal(fs.readFileSync(path.join(copy.project, "deps/dep/index.js"), "utf8"), "export const dep = 1;\n", "a submodule's working files are in the copy");
+    assert.equal(fs.existsSync(path.join(copy.project, "deps/dep/.git")), false, "its git metadata is not");
+    assert.doesNotMatch(fs.readFileSync(path.join(copy.project, ".git/config"), "utf8"), /submodule\./, "the copy's git names no path back to a real repository");
+    assert.equal(fs.existsSync(path.join(copy.project, "deps/ghost")), false, "a submodule that was never checked out is not made up");
+    assert.equal(fs.readFileSync(path.join(copy.project, "src/order.mjs"), "utf8"), t.read("src/order.mjs"), "and the project's own files are all there");
+  } finally {
+    await fs.promises.rm(copy.root, { recursive: true, force: true });
+  }
+});
+
+test("try: a submodule's bytes spend the repository's own bound, before any of them is written", async () => {
+  const t = setup();
+  asSubmodule(t.repo, depRepo(path.join(t.workspace, "dep"), { "blob.bin": "x".repeat(4096) }), "deps/dep", "dep");
+  const listed = execFileSync("git", ["ls-files", "-z", "--cached", "--others", "--exclude-standard"], { cwd: t.repo, encoding: "utf8" })
+    .split("\0").filter(Boolean).reduce((n, rel) => n + fs.statSync(path.join(t.repo, rel)).size, 0);
+  const dest = path.join(tempDir("pb-sub-bound-"), "project");
+  // The project's own files fit in what is left; the submodule's do not, and they are charged to the same bound.
+  const message = await copyRepositoryFiles(t.repo, dest, ".", undefined, { left: listed + 1024 }).then(() => "", (e: Error) => e.message);
+  assert.match(message, /deps\/dep would copy \d+ files totalling 4 KB/);
+  assert.match(message, /over pb's/);
+  assert.equal(fs.existsSync(path.join(dest, "deps/dep/blob.bin")), false, "refused before the submodule's bytes are written");
+});
+
+test("try: a copy follows submodules only so deep", async () => {
+  const t = setup();
+  const nested = (name: string, child?: string): string => {
+    const at = path.join(t.workspace, name);
+    fs.mkdirSync(at, { recursive: true });
+    fs.writeFileSync(path.join(at, `${name}.txt`), `${name}\n`);
+    sh(at, "git init -q && git add -A && git -c user.email=t@t -c user.name=t commit -qm init");
+    if (child) {
+      asSubmodule(at, child, "next", name);
+      sh(at, "git -c protocol.file.allow=always submodule update --init --recursive"); // checked out for real, every level
+    }
+    return at;
+  };
+  // Five repositories inside each other: three levels of submodule travel, the fourth does not.
+  const deep = nested("deep5");
+  const c = nested("deep4", deep);
+  const b = nested("deep3", c);
+  const a = nested("deep2", b);
+  const top = nested("deep1", a);
+  const copy = path.join(tempDir("pb-depth-"), "copy");
+  fs.mkdirSync(copy, { recursive: true });
+  await copyRepositoryFiles(top, copy, ".", undefined, undefined, 0);
+  assert.equal(fs.readFileSync(path.join(copy, "next/deep2.txt"), "utf8"), "deep2\n", "the first level is copied");
+  assert.equal(fs.readFileSync(path.join(copy, "next/next/next/deep4.txt"), "utf8"), "deep4\n", "and the third");
+  assert.equal(fs.existsSync(path.join(copy, "next/next/next/next")), false, "and the copy stops one level before it stops being a workspace");
 });
