@@ -13,7 +13,7 @@
 // steering message (MOCK_STEER_OUT receives it) and reports only after that, as a run that is told to wrap up does.
 // MOCK_REVIEW_IGNORES_STEER makes it ignore that message and keep working, until pb's grace runs out and it is
 // stopped without reporting.
-// MOCK_BRIEF_OUT / MOCK_ARGS_OUT: files that receive the reviewer's brief and argv.
+// MOCK_BRIEF_OUT / MOCK_ARGS_OUT / MOCK_SYSTEM_OUT: files that receive the run's brief, argv and system prompt.
 // `--mode rpc` (a run whose dialogs reach the caller): the prompt, brief included, comes on stdin; the run ends
 // with `agent_settled` and stays alive until pb closes it, as Pi does. MOCK_TRY_ASK (the trier): a JSON dialog
 // the guard opens before the trier answers; the caller's response is written to MOCK_ASK_OUT. As Pi's RPC mode
@@ -81,6 +81,7 @@ if (dirAt >= 0) fs.writeFileSync(`${argv[dirAt + 1]}/2026-01-01T00-00-00-000Z_${
 // Print mode starts with the session header; RPC mode prints none (rpc-mode.js).
 if (!rpc) console.log(JSON.stringify({ type: "session", version: 3, id }));
 const system = fs.readFileSync(argv[argv.indexOf("--append-system-prompt") + 1], "utf8");
+if (process.env.MOCK_SYSTEM_OUT) fs.writeFileSync(process.env.MOCK_SYSTEM_OUT, system);
 const usage = { input: 3000, output: 400, cacheRead: 0, cacheWrite: 0, cost: { total: 0 } };
 const say = (content) => console.log(JSON.stringify({ type: "message_end", message: { role: "assistant", stopReason: "stop", usage, content } }));
 // A scripted event stream, for the runner's own limits, whatever the role: MOCK_RUN is a JSON list of steps —

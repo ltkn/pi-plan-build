@@ -27,6 +27,19 @@ function repoWith(files: Record<string, string>) {
 
 const config = (commands: Record<string, unknown>): Config => ({ ...DEFAULT_CONFIG, commands: { ".": { format: null, build: null, test: null, lint: null, analyzers: [], ...commands } as Config["commands"][string] } });
 
+test("gate: a require line is not an assertion either: its loss is not weakening, its gain hides nothing", async () => {
+  const before = "const assert = require('node:assert');\ntest('a', () => { assert(1); assert(2); });\n";
+  const r = repoWith({ "tests/a.test.mjs": before });
+  r.write("tests/a.test.mjs", "test('a', () => { assert(1); assert(2); });\n");
+  let result = await runGate({ cwd: r.root, config: config({}), repos: [{ repo: r.repo, base: r.base }], format: false });
+  assert.deepEqual(result.weakening, [], "an unused require goes without a word");
+
+  const u = repoWith({ "tests/a.test.mjs": "const assert = require('node:assert');\ntest('a', () => { assert(1); assert(2); });\n" });
+  u.write("tests/a.test.mjs", "test('a', () => { assert(1); });\n");
+  result = await runGate({ cwd: u.root, config: config({}), repos: [{ repo: u.repo, base: u.base }], format: false });
+  assert.match(result.weakening.join("\n"), /tests\/a\.test\.mjs: 2 → 1 assertions/, "one assertion gone is seen whatever the imports do");
+});
+
 test("gate: every failure in one report — tests, lint, weakened tests and a secret — so one turn can fix them all", async () => {
   const r = repoWith({ "tests/a.test.mjs": "test('a', () => { assert(1); assert(2); });\ntest('b', () => assert(3));\n", "src/a.mjs": "export const a = 1;\n" });
   r.write("tests/a.test.mjs", "test.skip('a', () => { assert(1); });\n");

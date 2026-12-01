@@ -12,7 +12,7 @@ import { setup, sh } from "./harness.mts";
 import { tempDir } from "./temp.mts";
 
 afterEach(() => {
-  for (const k of ["MOCK_RUN", "MOCK_ARGS_OUT", "MOCK_GUARD_OUT", "MOCK_TRY_WRITE", "MOCK_EXPLORE_ANSWER", "MOCK_TRY_ASK", "MOCK_ASK_OUT", TRY_GUARD_ENV, "AWS_SECRET_ACCESS_KEY", "ANTHROPIC_API_KEY", "OPENAI_API_KEY", "GH_TOKEN"]) delete process.env[k];
+  for (const k of ["MOCK_RUN", "MOCK_ARGS_OUT", "MOCK_GUARD_OUT", "MOCK_SYSTEM_OUT", "MOCK_TRY_WRITE", "MOCK_EXPLORE_ANSWER", "MOCK_TRY_ASK", "MOCK_ASK_OUT", TRY_GUARD_ENV, "AWS_SECRET_ACCESS_KEY", "ANTHROPIC_API_KEY", "OPENAI_API_KEY", "GH_TOKEN"]) delete process.env[k];
 });
 
 test("explore: answers from a fresh context with read tools only, no shell and no guard", async () => {
@@ -614,4 +614,27 @@ test("try: a copy follows submodules only so deep", async () => {
   assert.equal(fs.readFileSync(path.join(copy, "next/deep2.txt"), "utf8"), "deep2\n", "the first level is copied");
   assert.equal(fs.readFileSync(path.join(copy, "next/next/next/deep4.txt"), "utf8"), "deep4\n", "and the third");
   assert.equal(fs.existsSync(path.join(copy, "next/next/next/next")), false, "and the copy stops one level before it stops being a workspace");
+});
+
+test("try guard: the temp directory the trier's prompt names is its own; one a command builds is asked about", async () => {
+  process.env[TRY_GUARD_ENV] = JSON.stringify({ commandSec: 0, runSec: 0, protect: [] });
+  const handlers: Record<string, (e: any, ctx: any) => any> = {};
+  tryGuard({ on: (event: string, h: (e: any, ctx: any) => any) => (handlers[event] = h) } as never);
+  const call = (command: string) => handlers.tool_call({ toolName: "bash", input: { command } }, { hasUI: false });
+  const scratch = path.join(os.tmpdir(), "pb-try-scratch");
+  const mktemp = `S="$(mktemp -d)" && cat > "$S/x.mjs" <<'EOF'\nconsole.log(1);\nEOF\nnode "$S/x.mjs"; rm -rf "$S"`;
+  const writeAt = (dir: string) => `mkdir -p ${dir} && cat > ${dir}/x.mjs <<'EOF'\nconsole.log(1);\nEOF\nnode ${dir}/x.mjs`;
+  assert.equal(await call(writeAt(scratch)), undefined, "the directory the trier's prompt names needs no question");
+  assert.equal(await call(writeAt(scratch.replace(os.tmpdir(), path.join(os.tmpdir(), "deeper", "still-temp")))), undefined, "and a folder under it is still temp");
+  assert.match((await call(mktemp))?.reason ?? "", /did not approve a change to a path pb can't read from the command's text/, "mktemp stays a question");
+  assert.match((await call(`git diff $(git merge-base HEAD main)`))?.reason ?? "", /did not approve git with arguments pb can't read from the command's text/, "and so does a git command that builds its own revision");
+});
+
+test("try: the trier's prompt names the temp directory its guard reads as temp, never a variable", async () => {
+  const t = setup();
+  process.env.MOCK_SYSTEM_OUT = path.join(t.workspace, "system.txt");
+  await t.tool("pb_try", { goal: "does cancel throw on a shipped order?" });
+  const system = fs.readFileSync(process.env.MOCK_SYSTEM_OUT, "utf8");
+  assert.ok(system.includes(`at a fixed path under ${os.tmpdir()},`), "the prompt names the directory the guard reads as temp");
+  assert.equal(system.includes("$TMPDIR"), false, "never a variable a machine may not hold");
 });

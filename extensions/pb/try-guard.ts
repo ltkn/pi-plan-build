@@ -14,7 +14,7 @@ import * as os from "node:os";
 import * as path from "node:path";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { type Risk, type Sandbox, TIMED_OUT, Decisions, commandRisk, sandboxCommand, scrubPrefix, scrubbedEnv } from "./shell-rules.ts";
-import { writableIn } from "./workspace.ts";
+import { resolveToolPath, writableIn } from "./workspace.ts";
 
 export const TRY_GUARD_ENV = "PI_PB_TRY_GUARD";
 
@@ -47,13 +47,6 @@ const WRITE_TOOLS = new Set(["write", "edit"]);
 export const RUN = "Run it";
 export const RUN_WITH_LOGINS = "Run it with my logins";
 export const REFUSE = "Refuse";
-
-/** A path argument as Pi's own tools resolve it: a leading `@` dropped, `~` expanded, relative to the cwd. */
-const toolPath = (cwd: string, p: string): string => {
-  const plain = p.startsWith("@") ? p.slice(1) : p;
-  const expanded = plain === "~" ? os.homedir() : plain.startsWith("~/") ? path.join(os.homedir(), plain.slice(2)) : plain;
-  return expanded.startsWith("file:") ? fileURLToPath(expanded) : path.resolve(cwd, expanded);
-};
 
 const CREDENTIAL_FILE = /(?:^|\/)\.(?:ssh|aws|azure|kube|gnupg|docker|netrc|npmrc|pypirc|pgpass|git-credentials|config\/(?:gh|gcloud|hub|op))(?:\/|$)/;
 
@@ -111,7 +104,7 @@ export default function tryGuard(pi: ExtensionAPI) {
   pi.on("tool_call", async (e, ctx) => {
     const ev = e as { toolName: string; input: { command?: unknown; timeout?: unknown; path?: unknown } };
     if (READ_TOOLS.has(ev.toolName) || WRITE_TOOLS.has(ev.toolName)) {
-      const target = typeof ev.input.path === "string" && ev.input.path ? toolPath(cwd, ev.input.path) : cwd;
+      const target = typeof ev.input.path === "string" && ev.input.path ? resolveToolPath(cwd, ev.input.path) : cwd;
       const risk: Risk | undefined = CREDENTIAL_FILE.test(target)
         ? { reason: `a read of ${target}, which holds credentials`, needsLogins: false }
         : WRITE_TOOLS.has(ev.toolName) && !writable(target)

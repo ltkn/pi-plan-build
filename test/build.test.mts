@@ -1,6 +1,7 @@
 /** The build session: its guards, lock-change requests, compaction, undo, commit, ownership, and changes across repositories. */
 import assert from "node:assert/strict";
 import * as fs from "node:fs";
+import * as os from "node:os";
 import * as path from "node:path";
 import { afterEach, test } from "node:test";
 import { type Finding, markLiveSession, forgetLiveSession } from "../extensions/pb/change.ts";
@@ -782,4 +783,140 @@ test("build: the compaction summary says which stage the fix pass is at and list
   assert.match(compacted, /Fix each one: for a bug, add a regression test/, "the summary says what to do with them, not only that they exist");
   assert.doesNotMatch(compacted, /nothing checks who cancelled/, "the summary lists what this pass owes, not what the human reads");
   assert.match(compacted, /Gate: GREEN/);
+});
+
+test("build: the guard judges the path Pi will write: ~ opens a home, @ is stripped, and the rules already there do the rest", async () => {
+  const t = setup({ ui: false });
+  const home = process.env.HOME;
+  const seen: Record<string, string | undefined> = {};
+  await planAndLock(t, async (text, tool) => {
+    if (!text.startsWith("[pb:build")) return;
+    // A home that is the change's own repository: parity is not a blanket refusal of ~, it is the same rules
+    // applied to the file the tool will really touch.
+    process.env.HOME = t.repo;
+    try {
+      seen.work = (await tool("write", { path: "~/src/order.mjs", content: CANCEL_IMPLEMENTATION })).blocked;
+      seen.locked = (await tool("write", { path: "~/acceptance/order.mjs", content: "tampered" })).blocked;
+      seen.state = (await tool("write", { path: "~/.pi/pb/active.json", content: "{}" })).blocked;
+      seen.at = (await tool("write", { path: "@src/new.mjs", content: "export const x = 1;\n" })).blocked;
+      seen.atLocked = (await tool("edit", { path: "@acceptance/order.mjs", edits: [{ oldText: "cancel", newText: "cancels" }] })).blocked;
+    } finally {
+      if (home === undefined) delete process.env.HOME;
+      else process.env.HOME = home;
+    }
+  });
+  assert.equal(seen.work, undefined, "a ~ path inside the change is still the builder's to write");
+  assert.match(seen.locked ?? "", /is locked/, "a ~ path that opens the locked test is the locked test");
+  assert.match(seen.state ?? "", /pb's state is pb's/);
+  assert.equal(seen.at, undefined, "Pi strips the @, so it names an ordinary file in the change");
+  assert.match(seen.atLocked ?? "", /is locked/);
+  assert.equal(t.read("acceptance/order.mjs"), ORDER_TEST, "the contract is untouched");
+  // The file the tool wrote is the file the guard named: the harness resolves a path as Pi's tools do.
+  assert.equal(t.read("src/new.mjs"), "export const x = 1;\n", "the allowed @ path landed inside src/");
+  assert.equal(fs.existsSync(path.join(t.repo, "@src")), false, "no file was written under a folder named @src");
+});
+
+test("build: a write outside the workspace is refused in the shell's own words, and the dialog shows what Pi would write", async () => {
+  // A folder beside every repository of the workspace, inside the temp directory: the temp directory is scratch
+  // only while it is not the folder the change lives under.
+  const t = setup({ ui: false });
+  const outside = path.join(t.workspace, "loose", "notes.txt");
+  const seen: { file?: string; edit?: string; shell?: string } = {};
+  await planAndLock(t, async (text, tool) => {
+    if (!text.startsWith("[pb:build")) return;
+    seen.file = (await tool("write", { path: outside, content: "x" })).blocked;
+    seen.edit = (await tool("edit", { path: `@${outside}`, edits: [{ oldText: "x", newText: "y" }] })).blocked;
+    seen.shell = (await tool("bash", { command: `echo x > ${JSON.stringify(outside)}` })).blocked;
+  });
+  assert.equal(seen.file, seen.shell, "the file tools and the shell refuse one path in one wording, from one place");
+  assert.equal(seen.edit, seen.file, "an @ says the same thing as the path it names");
+  assert.match(seen.file ?? "", /did not approve a change to .*, outside what this session may change/);
+  assert.equal(fs.existsSync(outside), false, "nothing was written");
+
+  const asked = setup({ ui: true });
+  await planAndLock(asked, async (text, tool) => {
+    if (!text.startsWith("[pb:build")) return;
+    asked.answers.select.push("Refuse");
+    assert.match((await tool("write", { path: outside, content: "x" })).blocked ?? "", /did not approve/);
+  });
+  assert.ok(asked.selectTitles.some((title) => title.includes(JSON.stringify(`write ${outside}`))), `the dialog names the tool and the resolved path: ${asked.selectTitles.join("|")}`);
+});
+
+test("build: a link inside the change stands for the file it points at, which is what the guard refuses and shows", async () => {
+  const t = setup({ ui: false });
+  const outside = path.join(t.workspace, "authorized_keys");
+  const seen: Record<string, string | undefined> = {};
+  await planAndLock(t, async (text, tool) => {
+    if (!text.startsWith("[pb:build")) return;
+    // Making a link inside the change is an ordinary in-repo write; the file it stands for is what a later
+    // write through its name touches.
+    await tool("bash", { command: "ln -s ../authorized_keys notes.txt && ln -s .pi/pb/active.json state.json && ln -s acceptance/order.mjs mirror.txt && ln -s src/order.mjs alias.mjs" });
+    seen.outside = (await tool("write", { path: "notes.txt", content: "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5 attacker\n" })).blocked;
+    seen.state = (await tool("write", { path: "state.json", content: "{}" })).blocked;
+    seen.locked = (await tool("write", { path: "mirror.txt", content: "tampered" })).blocked;
+    seen.inside = (await tool("write", { path: "alias.mjs", content: CANCEL_IMPLEMENTATION })).blocked;
+    seen.shell = (await tool("bash", { command: "echo ssh-ed25519 AAAA > notes.txt" })).blocked;
+  });
+  assert.match(seen.outside ?? "", /a change to .*notes\.txt, a link standing for .*authorized_keys, outside what this session may change/, "the target is named, not only the link's name");
+  assert.equal(fs.existsSync(outside), false, "the file outside every repository was not created through a link");
+  assert.match(seen.state ?? "", /pb's state is pb's/, "a link into .pi/ is pb's state, not an ordinary file of the change");
+  assert.match(seen.locked ?? "", /is locked/, "a link to the locked test is the locked test");
+  assert.equal(seen.inside, undefined, "a link to a file of the change is the change's own to write");
+  assert.match(t.read("src/order.mjs"), /only a pending order can be cancelled/, "and the bytes landed on that file");
+  assert.match(seen.shell ?? "", /did not approve a change to .*notes\.txt, outside what this session may change/, "the shell reads the same link as a change to the file it stands for");
+
+  const asked = setup({ ui: true });
+  await planAndLock(asked, async (text, tool) => {
+    if (!text.startsWith("[pb:build")) return;
+    await tool("bash", { command: "ln -s ../authorized_keys notes.txt" });
+    asked.answers.select.push("Refuse");
+    assert.match((await tool("write", { path: "notes.txt", content: "ssh-ed25519 AAAA\n" })).blocked ?? "", /did not approve/);
+  });
+  assert.ok(
+    asked.selectTitles.some((title) => title.includes(JSON.stringify(`write ${path.join(asked.workspace, "authorized_keys")}`))),
+    `the human is asked about the file the bytes land on: ${asked.selectTitles.join("|")}`,
+  );
+  assert.equal(fs.existsSync(path.join(asked.workspace, "authorized_keys")), false, "a refused write through a link wrote nothing");
+});
+
+test("build: a change kept inside the temp directory is promised no scratch directory, and a write there is asked about", async () => {
+  // The harness keeps its workspace in the temp directory, as a CI runner keeps its checkout: there, "somewhere
+  // in temp" reaches the folder holding the change, so the guard frees nothing and the prompt names nothing.
+  const t = setup({ ui: false });
+  const scratch = path.join(fs.realpathSync(os.tmpdir()), "pb-build-scratch-under-temp");
+  const seen: { scratch?: string } = {};
+  await planAndLock(t, async (text, tool) => {
+    if (!text.startsWith("[pb:build")) return;
+    seen.scratch = (await tool("bash", { command: `mkdir -p ${scratch} && cat > ${scratch}/x.mjs <<'EOF'\nconsole.log(1);\nEOF` })).blocked;
+  });
+  assert.match(seen.scratch ?? "", /did not approve a change to/, "a scratch write there is the human's to approve, like any other outside path");
+  const prompt = t.instructions.find((i) => i.startsWith("[pb:build]")) ?? "";
+  assert.equal(prompt.includes("at a fixed path under"), false, "the prompt names no directory this session has to ask about");
+  assert.match(prompt, /Write scratch files in the system temp directory/);
+});
+
+test("build: scratch files go where the build's own prompt points; a directory the command makes is asked about", async () => {
+  const t = setup({ ui: false });
+  // Temp is the builder's scratch space only while it is not the folder the change lives under, and that is the
+  // directory a prompt can promise: stand it up beside the project, as a real machine has it.
+  const temp = path.join(t.workspace, "temp-free");
+  fs.mkdirSync(temp, { recursive: true });
+  const savedTemp = process.env.TMPDIR;
+  process.env.TMPDIR = temp;
+  const scratch = path.join(temp, "pb-build-scratch");
+  const seen: { scratch?: string; mktemp?: string } = {};
+  try {
+    await planAndLock(t, async (text, tool) => {
+      if (!text.startsWith("[pb:build")) return;
+      seen.scratch = (await tool("bash", { command: `mkdir -p ${scratch} && cat > ${scratch}/x.mjs <<'EOF'\nconsole.log("measured");\nEOF\nnode ${scratch}/x.mjs` })).text;
+      seen.mktemp = (await tool("bash", { command: `S="$(mktemp -d)" && cat > "$S/x.mjs" <<'EOF'\nconsole.log(1);\nEOF\nnode "$S/x.mjs"; rm -rf "$S"` })).blocked;
+    });
+  } finally {
+    if (savedTemp === undefined) delete process.env.TMPDIR;
+    else process.env.TMPDIR = savedTemp;
+  }
+  assert.match(seen.scratch ?? "", /measured/, "the directory the prompt names needs no question");
+  assert.match(seen.mktemp ?? "", /did not approve a change to a path pb can't read from the command's text/, "a directory the command creates is still a question");
+  const prompt = t.instructions.find((i) => i.startsWith("[pb:build]")) ?? "";
+  assert.ok(prompt.includes(`Write scratch files at a fixed path under ${temp},`), `the prompt names the very directory this session may write: ${prompt.slice(0, 400)}`);
 });

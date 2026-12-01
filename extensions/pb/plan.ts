@@ -19,7 +19,7 @@ import { KEBAB_NAME } from "./names.ts";
 import { PLANNER_SECTION, planPrompt, plannerSection } from "./prompts.ts";
 import { Type } from "./schema.ts";
 import { cmd, dispatchAfterRun, hasRole, post, requireRole, sessionOf, workspaceSiblings } from "./session.ts";
-import { lockedTestCommand } from "./test-spec.ts";
+import { lockedTestCommand, describeLockedTest, testTitlesOf } from "./test-spec.ts";
 import { Decisions, EXECUTION_TOOLS, commandCap, commandRisk } from "./shell-rules.ts";
 import { stackCommands } from "./stack.ts";
 import { cannotLoad, testsFailed } from "./test-reports.ts";
@@ -281,7 +281,7 @@ export function registerPlan(pi: ExtensionAPI) {
   // discussion; Pi patches only a changed section, so the cached prefix survives turn to turn.
   pi.on("before_agent_start", (e, ctx) => {
     const sections = e.systemPromptOptions.sections as Record<string, string>;
-    if (hasRole(readActive(ctx.cwd), sessionOf(ctx), "planning")) sections[PLANNER_SECTION] = plannerSection(readConfig(ctx.cwd).config.extra.plan);
+    if (hasRole(readActive(ctx.cwd), sessionOf(ctx), "planning")) sections[PLANNER_SECTION] = plannerSection(readConfig(ctx.cwd).config.extra.plan, os.tmpdir());
     else delete sections[PLANNER_SECTION];
   });
 
@@ -497,7 +497,7 @@ export function registerPlan(pi: ExtensionAPI) {
         post(
           pi,
           [
-            `**pb · locked ${tests.length} test file${tests.length === 1 ? "" : "s"}** for ${name}: ${tests.map((t) => t.shown).join(", ")}.`,
+            `**pb · locked ${tests.length} test file${tests.length === 1 ? "" : "s"}** for ${name}: ${tests.map((t) => describeLockedTest(t.shown, testTitlesOf(absolutePath(t.at)))).join(", ")}.`,
             ...(passing.length ? [`Still passing after ${MAX_RED_ROUNDS} rewrites, locked anyway (the review is told): ${passing.join(", ")}.`] : []),
             ...(changedWhilePlanning.length ? [`Changed while planning, not part of the change: ${changedWhilePlanning.join(", ")}.`] : []),
             "The build starts in a fresh session.",

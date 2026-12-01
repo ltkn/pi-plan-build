@@ -6,6 +6,8 @@
  * - How long a build session's shell command may run, and the credential scrub for pb_try's shell.
  */
 
+import { safeLine } from "./markdown.ts";
+
 /** Every built-in tool that executes a command; guards must cover all of them, not bash alone. */
 export const EXECUTION_TOOLS = new Set(["bash", "powershell"]);
 
@@ -380,6 +382,13 @@ export interface Risk {
   needsLogins: boolean;
 }
 
+/**
+ * The one wording for a change to a path this session may not change: what a shell writes and what a file tool
+ * writes are put to the human alike. The path is model-written text the human will read, so it is shown as one
+ * plain line even when a filename holds a newline or a control character.
+ */
+export const outsideRisk = (target: string): Risk => ({ reason: `a change to ${safeLine(target)}, outside what this session may change`, needsLogins: false });
+
 const NAME = "[A-Za-z_][A-Za-z0-9_]*";
 const PLAIN_VARIABLE = new RegExp(`\\$(?:(${NAME})|\\{(${NAME})\\})`, "g");
 /** Builtins that give a variable a value the environment doesn't hold: its first operand(s) are names. */
@@ -456,7 +465,7 @@ export function commandRisk(command: string, o: RiskContext): Risk | undefined {
     for (const leafWords of peeled.leaves) {
       const leaf = leafOf(leafWords, false, false);
       const { exe, args } = leaf;
-      if (/[$`]/.test(leaf.rawExe)) return { reason: "a command whose name pb cannot read", needsLogins: false };
+      if (/[$`]/.test(leaf.rawExe)) return { reason: "a command whose name pb can't read from its text", needsLogins: false };
       if (exe === "cd" || exe === "pushd") {
         const target = args.find((a) => !a.startsWith("-"));
         cwd = target ? resolveFrom(cwd, target, home) : home ?? cwd;
@@ -466,7 +475,7 @@ export function commandRisk(command: string, o: RiskContext): Risk | undefined {
       if (SHELLS.has(exe) && !args.some((a) => a === "-c" || !a.startsWith("-"))) return { reason: "a script piped into a shell", needsLogins: false };
       if (REMOTE_TOOLS.has(exe)) return { reason: `${exe}, which acts with your logins`, needsLogins: true };
       // A verb or method supplied by a variable or substitution (`git $x`, `curl -X $(…)`) could be a write.
-      if ((exe === "git" || HTTP_CLIENTS.has(exe)) && (part.substitution || leafWords.some((w) => /[$`]/.test(w)))) return { reason: `${exe} with arguments pb cannot read`, needsLogins: true };
+      if ((exe === "git" || HTTP_CLIENTS.has(exe)) && (part.substitution || leafWords.some((w) => /[$`]/.test(w)))) return { reason: `${exe} with arguments pb can't read from the command's text`, needsLogins: true };
       if (INSTALLERS.has(exe) && o.installs && args.some((a) => INSTALL_VERBS.has(a))) return { reason: `${exe} changing installed packages`, needsLogins: false };
       if (o.credentials) {
         const secret = args.find((a) => CREDENTIAL_PATH.test(a));
@@ -500,9 +509,9 @@ export function commandRisk(command: string, o: RiskContext): Risk | undefined {
       const env = { ...o.env, PWD: cwd };
       const expanded = targets.map((t) => (/[$`]/.test(t) ? expandKnown(t, env, set) : t));
       const unreadable = expanded.includes(undefined) || (part.substitution && (writes !== undefined || targets.length > 0 || leafWords.at(-1) === ">"));
-      if (unreadable) return { reason: "a change to a path pb cannot read", needsLogins: false };
+      if (unreadable) return { reason: "a change to a path pb can't read from the command's text", needsLogins: false };
       const outside = targets[expanded.findIndex((t) => !o.writable(resolveFrom(cwd, t!, home)))];
-      if (outside) return { reason: `a change to ${outside}, outside what this session may change`, needsLogins: false };
+      if (outside) return outsideRisk(outside);
     }
   }
   return undefined;

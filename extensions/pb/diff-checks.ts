@@ -17,7 +17,18 @@ const SKIP = /@Disabled\b|@Ignore\b|\.skip\s*\(|\b(?:xit|xdescribe|xtest)\s*\(|p
 const ONLY = /\b(?:it|test|describe)\.only\s*\(|\bf(?:it|describe)\s*\(/g;
 const ASSERT = /\bassert\w*\s*[(.\s]|\bexpect\s*\(|\.should\b|\bverify\s*\(|\bassertThat\s*\(/g;
 
+/**
+ * A statement that only brings another module in, where a line starts with one: its words name what the file can
+ * use, they check nothing, so counting them as assertions would let an added import hide a removed assertion and
+ * an unused one's deletion look like weakening. What follows the statement on the same line stays counted.
+ */
+const IMPORT_STATEMENT =
+  /^[ \t]*(?:import\b(?!\s*\()[^;]*|export\b[^;]*\bfrom\b[^;]*|(?:const|let|var)\b[^=\n]*=\s*(?:await\s+)?(?:require|import)\s*\([^)\n]*\))\s*;?/;
+
 const count = (s: string, re: RegExp) => (s.match(re) ?? []).length;
+
+/** A line-counting rule over a source with its import statements gone. */
+const countWithoutImports = (re: RegExp) => (source: string): number => count(source.split("\n").map((line) => line.replace(IMPORT_STATEMENT, "")).join("\n"), re);
 
 /** Existing test files the change weakened: deleted, fewer test cases or assertions, new skip or focus markers. */
 export function weakening(repo: Repo, base: string, current: string, files: string[]): string[] {
@@ -31,14 +42,14 @@ export function weakening(repo: Repo, base: string, current: string, files: stri
       out.push(`${shown}: deleted`);
       continue;
     }
-    const pairs: [string, RegExp, "fewer" | "more"][] = [
-      ["test cases", TEST_CASE, "fewer"],
-      ["assertions", ASSERT, "fewer"],
-      ["skip markers", SKIP, "more"],
-      ["focus markers (only)", ONLY, "more"],
+    const pairs: [string, (source: string) => number, "fewer" | "more"][] = [
+      ["test cases", (source) => count(source, TEST_CASE), "fewer"],
+      ["assertions", countWithoutImports(ASSERT), "fewer"],
+      ["skip markers", (source) => count(source, SKIP), "more"],
+      ["focus markers (only)", (source) => count(source, ONLY), "more"],
     ];
-    for (const [what, re, bad] of pairs) {
-      const [b, a] = [count(before, re), count(after, re)];
+    for (const [what, seen, bad] of pairs) {
+      const [b, a] = [seen(before), seen(after)];
       if (bad === "fewer" ? a < b : a > b) out.push(`${shown}: ${b} → ${a} ${what}`);
     }
   }

@@ -1,9 +1,11 @@
 /** End to end: plan → lock → a fresh build session → the gate → the review → the report, with nobody stepping in. */
 import assert from "node:assert/strict";
 import * as fs from "node:fs";
+import * as os from "node:os";
 import * as path from "node:path";
 import { test } from "node:test";
 import { gateReport } from "../extensions/pb/gate.ts";
+import { PLANNER_SECTION } from "../extensions/pb/prompts.ts";
 import { enterLease, gateWorkspaceRoot } from "../extensions/pb/gate-workspace.ts";
 import { CANCEL_IMPLEMENTATION, LOCK, ORDER_TEST, type Agent, planAndLock, setup, sh } from "./harness.mts";
 
@@ -476,4 +478,22 @@ test("flow: a session start clears the gate copies of changes that are over, and
   assert.equal(fs.existsSync(aside), false, "and so is one a run threw away");
   assert.equal(fs.existsSync(held), true, "a copy a live run holds is not touched");
   assert.equal(fs.existsSync(path.join(gateWorkspaceRoot(t.repo, "order-cancel"), "project")), true, "the active change keeps its copy");
+});
+
+test("flow: planning writes scratch where its own prompt points; a directory the command makes for itself is still asked about", async () => {
+  const t = setup();
+  const scratch = path.join(os.tmpdir(), "pb-flow-scratch");
+  const seen: { scratch?: string; mktemp?: string } = {};
+  t.answers.select.push("Refuse");
+  t.agent.script = async (text, tool) => {
+    if (!text.startsWith("[pb:plan]")) return;
+    seen.scratch = (await tool("bash", { command: `mkdir -p ${scratch} && cat > ${scratch}/x.mjs <<'EOF'\nconsole.log("measured");\nEOF\nnode ${scratch}/x.mjs` })).text;
+    seen.mktemp = (await tool("bash", { command: `S="$(mktemp -d)" && cat > "$S/x.mjs" <<'EOF'\nconsole.log(1);\nEOF\nnode "$S/x.mjs"; rm -rf "$S"` })).blocked;
+  };
+  await t.run("plan", "cancel orders");
+  assert.match(seen.scratch ?? "", /measured/, "the temp directory the prompt names needs no question");
+  assert.match(seen.mktemp ?? "", /did not approve a change to a path pb can't read from the command's text/, "a directory the command creates is still a question");
+  assert.equal(t.selectTitles.length, 1, "one question in the whole plan: the scratch write was never asked about");
+  const section = t.sections.at(-1)?.[PLANNER_SECTION] ?? "";
+  assert.ok(section.includes(`Write scratch files at a fixed path under ${os.tmpdir()}`), "the planner's prompt names the very directory it may write");
 });

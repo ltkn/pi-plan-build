@@ -8,7 +8,9 @@
  */
 import { execSync } from "node:child_process";
 import * as fs from "node:fs";
+import * as os from "node:os";
 import * as path from "node:path";
+import { fileURLToPath } from "node:url";
 import { tempDir } from "./temp.mts";
 
 const here = path.dirname(new URL(import.meta.url).pathname);
@@ -22,6 +24,21 @@ export type Tool = (name: string, params: Record<string, unknown>, signal?: Abor
 export type Agent = (instruction: string, tool: Tool, session: string) => Promise<void> | void;
 
 export const sh = (cwd: string, command: string): string => execSync(command, { cwd, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] });
+
+/**
+ * A `path` argument as Pi 1.7.0's own write and edit tools resolve it (`normalizePath` then `resolve(cwd, …)`),
+ * written out here rather than read from pb: the guard and the tool must agree about the file they mean, and a
+ * resolver they share would hide the drift this exists to catch. fs follows links, as Pi's tools do.
+ */
+const toolTarget = (cwd: string, given: unknown): string => {
+  let p = String(given).replace(/[\u00A0\u2000-\u200A\u202F\u205F\u3000]/g, " ");
+  if (p.startsWith("@")) p = p.slice(1);
+  const home = os.homedir();
+  if (p === "~") return home;
+  if (p.startsWith("~/") || (process.platform === "win32" && p.startsWith("~\\"))) return path.join(home, p.slice(2));
+  if (/^file:\/\//.test(p)) return fileURLToPath(p);
+  return path.resolve(cwd, p);
+};
 
 function initRepo(dir: string, files: Record<string, string>) {
   fs.mkdirSync(dir, { recursive: true });
@@ -121,7 +138,7 @@ export function setup(o: { config?: Record<string, unknown>; sibling?: boolean; 
         return { text: "", error: (e as Error).message };
       }
     }
-    const target = path.resolve(repo, String(params.path ?? ""));
+    const target = toolTarget(repo, params.path ?? "");
     if (name === "write") {
       fs.mkdirSync(path.dirname(target), { recursive: true });
       fs.writeFileSync(target, String(params.content));

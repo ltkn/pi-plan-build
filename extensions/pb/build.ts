@@ -17,13 +17,23 @@ import { finalReport, findingsForBuilder, hasJudgedBaseline, openBlocking, revie
 import { mergeFollowUp, runReviewer } from "./review.ts";
 import { Type } from "./schema.ts";
 import { activeChange, changeRepos, cmd, hasRole, post, requireRole, sessionOf, workspaceSiblings } from "./session.ts";
-import { Decisions, EXECUTION_TOOLS, commandCap, commandRisk, hasHiddenControl } from "./shell-rules.ts";
+import { type Risk, Decisions, EXECUTION_TOOLS, commandCap, commandRisk, hasHiddenControl, outsideRisk } from "./shell-rules.ts";
 import { stackCommands } from "./stack.ts";
 import { lockedTestCommand } from "./test-spec.ts";
-import { absolutePath, changedFiles, locate, commitOfTree, modelPath, parseShownPath, projectRepo, relOfShown, repoByName, repoOfShown, shownPath, snapshot, treeId, treesUnchanged, writableIn } from "./workspace.ts";
+import { absolutePath, changedFiles, commitOfTree, liesWithin, locate, modelPath, parseShownPath, projectRepo, realLanding, relOfShown, repoByName, repoOfShown, resolveToolPath, shownPath, snapshot, treeId, treesUnchanged, writableIn } from "./workspace.ts";
 
 /** Above this many lines, an existing file is edited, never rewritten whole: a rewrite costs minutes of decode and can drop what it didn't mean to touch. */
 const REWRITE_LINE_LIMIT = 200;
+
+/**
+ * The build's scratch space, named in its prompt and freed in its guard by one answer: the temp directory, unless
+ * a repository of the workspace lives inside it. There "somewhere in temp" reaches beside and above the change, so
+ * the guard frees nothing outside the change and the prompt names no directory it would then ask about.
+ */
+function scratchDir(cwd: string): string | undefined {
+  const temp = os.tmpdir();
+  return [projectRepo(cwd), ...workspaceSiblings(cwd)].some((r) => liesWithin(temp, r.root)) ? undefined : temp;
+}
 const GREENS_KEPT = 20;
 const RUN_IT = "Run it";
 const REFUSE_IT = "Refuse";
@@ -98,6 +108,7 @@ export function registerBuild(pi: ExtensionAPI) {
       const prompt = builderPrompt({
         lock,
         brief,
+        temp: scratchDir(ctx.cwd),
         lastGate: gate.last && !gate.last.ok ? gateReport(gate.last) : undefined,
         findings: open.items,
         rest: open.rest,
@@ -136,9 +147,44 @@ export function registerBuild(pi: ExtensionAPI) {
     const lock = readLock(ctx.cwd, active.name);
     if (!lock) return undefined;
     const ev = e as { toolName: string; input: Record<string, unknown> };
+    const inChange = new Set(lock.repos.map((r) => r.name));
+    const workspace = [projectRepo(ctx.cwd), ...workspaceSiblings(ctx.cwd)];
+    // What the file tools refuse, the shell asks about: pb's state in any repository, and every locked file.
+    const forbidden = [
+      ...workspace.filter((r) => !inChange.has(r.name)).map((r) => r.root),
+      ...workspace.map((r) => path.join(r.root, ".pi")),
+      ...[...lockedPaths(lock)].flatMap((shown) => {
+        const at = parseShownPath(ctx.cwd, shown);
+        return at ? [absolutePath(at)] : [];
+      }),
+    ];
+    // The builder's scratch space, or nothing when the change lives inside the temp directory (scratchDir).
+    const scratch = scratchDir(ctx.cwd);
+    const roots = [...lock.repos.flatMap((r) => repoByName(ctx.cwd, r.name)?.root ?? []), ...(scratch ? [scratch] : [])];
+    // One predicate for the file tools and the shell both: where they disagree is where a write slips through.
+    const writable = writableIn(roots, forbidden);
+    // One answer per reason and target for this session; a dialog nobody answered is asked again, and with no UI
+    // to ask there is no answer, so the human did not approve it.
+    const decide = (risk: Risk, key: string, dialog: string) =>
+      ctx.hasUI ? decisions.decide(`${sessionOf(ctx) ?? ""}\0${lock.name}`, risk, key, () => ctx.ui.select(dialog, [RUN_IT, REFUSE_IT])) : undefined;
+    const notApproved = (risk: Risk) => ({ block: true, reason: `The human did not approve ${risk.reason}. Don't look for another way: name what you would run and why when you call pb_done.` });
+
     if (ev.toolName === "write" || ev.toolName === "edit") {
-      const at = locate(ctx.cwd, typeof ev.input.path === "string" ? ev.input.path : "");
-      if (!at) return undefined;
+      // Pi resolves the path it writes its own way: a leading `@` dropped, `~` opened, a `file://` URL read as a
+      // path. Guarding the text the model wrote would guard a path no tool ever writes.
+      const target = resolveToolPath(ctx.cwd, typeof ev.input.path === "string" ? ev.input.path : "");
+      // Where the bytes land, links followed: a link inside the change can stand for a file outside it, and a link
+      // whose target is missing still stands for that target. The human is shown the file, never the name standing for it.
+      const lands = realLanding(target);
+      const at = locate(ctx.cwd, target);
+      if (!at) {
+        // Beside every repository of the workspace: only what the shell may write anyway — the temp directory —
+        // is free, and anything else is the human's to approve, as an outside command is.
+        if (writable(lands)) return undefined;
+        const risk = outsideRisk(lands === target ? target : `${target}, a link standing for ${lands}`);
+        if ((await decide(risk, lands, `The build of ${lock.name} wants to make ${risk.reason}:\n\n${JSON.stringify(`${ev.toolName} ${lands}`)}`)) !== RUN_IT) return notApproved(risk);
+        return undefined;
+      }
       if (at.rel === ".pi" || at.rel.startsWith(".pi/")) return { block: true, reason: "pb's state is pb's: the build never edits .pi/." };
       const shown = shownPath(at.repo.name, at.rel);
       if (lockedPaths(lock).has(shown)) return { block: true, reason: `${shown} is locked: it is part of the agreed contract. If it is wrong, call pb_lock_change (the human decides) and carry on with the rest.` };
@@ -155,22 +201,9 @@ export function registerBuild(pi: ExtensionAPI) {
       const command = String(ev.input.command ?? "");
       // The builder's shell is its own to use inside the change; a remote write, the user's logins, privileges or
       // a change outside the change's repositories is put to the human first, and refused with nobody to ask.
-      const inChange = new Set(lock.repos.map((r) => r.name));
-      const workspace = [projectRepo(ctx.cwd), ...workspaceSiblings(ctx.cwd)];
-      // What the file tools refuse, the shell asks about: pb's state in any repository, and every locked file.
-      const forbidden = [
-        ...workspace.filter((r) => !inChange.has(r.name)).map((r) => r.root),
-        ...workspace.map((r) => path.join(r.root, ".pi")),
-        ...[...lockedPaths(lock)].flatMap((shown) => {
-          const at = parseShownPath(ctx.cwd, shown);
-          return at ? [absolutePath(at)] : [];
-        }),
-      ];
-      const roots = [...lock.repos.flatMap((r) => repoByName(ctx.cwd, r.name)?.root ?? []), os.tmpdir()];
-      const risk = commandRisk(command, { cwd: ctx.cwd, writable: writableIn(roots, forbidden), installs: false, credentials: false, env: process.env });
+      const risk = commandRisk(command, { cwd: ctx.cwd, writable, installs: false, credentials: false, env: process.env });
       if (risk) {
-        const choice = ctx.hasUI ? await decisions.decide(`${sessionOf(ctx) ?? ""}\0${lock.name}`, risk, command, () => ctx.ui.select(`The build of ${lock.name} wants to run ${risk.reason}:\n\n${JSON.stringify(command)}`, [RUN_IT, REFUSE_IT])) : undefined;
-        if (choice !== RUN_IT) return { block: true, reason: `The human did not approve ${risk.reason}. Don't look for another way: name what you would run and why when you call pb_done.` };
+        if ((await decide(risk, command, `The build of ${lock.name} wants to run ${risk.reason}:\n\n${JSON.stringify(command)}`)) !== RUN_IT) return notApproved(risk);
       }
       const cap = commandCap({ command, asked: ev.input.timeout as number | undefined, shellSec: config.commandTimeoutSec, gateSec: config.gateTimeoutSec, gateCommands: gateCommands(ctx.cwd, lock) });
       if (cap !== undefined) ev.input.timeout = cap;

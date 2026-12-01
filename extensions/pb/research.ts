@@ -4,7 +4,7 @@ import * as path from "node:path";
 import type { AgentToolResult, ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { STATE_DIR, readActive } from "./change.ts";
 import { readConfig } from "./config.ts";
-import { EXPLORER_SYSTEM, TRY_SYSTEM, explorerBrief, tryBrief } from "./prompts.ts";
+import { EXPLORER_SYSTEM, explorerBrief, trierSystem, tryBrief } from "./prompts.ts";
 import { type Dialog, type RunResult, runFresh } from "./runner.ts";
 import { Type } from "./schema.ts";
 import { TRY_GUARD_ENV, TRY_GUARD_EXTENSION, type TryGuardSettings } from "./try-guard.ts";
@@ -319,7 +319,7 @@ export function registerResearch(pi: ExtensionAPI) {
         r = await runFresh({
           cwd: copy.project,
           role: "trier",
-          systemPrompt: TRY_SYSTEM,
+          systemPrompt: trierSystem(os.tmpdir()),
           brief: tryBrief(params.goal, limits, config.maxResearchSteps, context(ctx.cwd)),
           prompt: "Settle the goal below.",
           tools: ["read", "grep", "find", "ls", "write", "edit", "bash"],

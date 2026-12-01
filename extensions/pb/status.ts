@@ -8,7 +8,14 @@ import { readConfig } from "./config.ts";
 import { gateReport, runGate } from "./gate.ts";
 import { currentVerdict, hasJudgedBaseline, openBlocking } from "./report.ts";
 import { activeChange, changeRepos, cmd, post, workspaceSiblings } from "./session.ts";
-import { commitTree, head, projectRepo, treeId } from "./workspace.ts";
+import { describeLockedTest, testTitlesOf } from "./test-spec.ts";
+import { absolutePath, commitTree, head, parseShownPath, projectRepo, treeId } from "./workspace.ts";
+
+/** What a locked test says it asserts, read from its bytes as they stand: display only, and a path pb can't place shows alone. */
+function lockedTitles(cwd: string, shown: string): string[] {
+  const at = parseShownPath(cwd, shown);
+  return at ? testTitlesOf(absolutePath(at)) : [];
+}
 
 export function registerStatus(pi: ExtensionAPI) {
   pi.registerCommand(cmd("check"), {
@@ -49,11 +56,13 @@ export function registerStatus(pi: ExtensionAPI) {
       const owesAReview = `\`pb_done\` runs the review on the next green gate, or \`/${cmd("review")}\` now`;
       const openFindings = `\`/${cmd("build")} [direction]\` for the ${open} open finding${open === 1 ? "" : "s"}, or \`/${cmd("commit")}\` anyway`;
       const next = state === "locked" ? `\`/${cmd("build")}\`` : !hasJudgedBaseline(review) ? owesAReview : open ? openFindings : `\`/${cmd("commit")}\``;
+      const tests = (lock?.tests ?? []).map((t) => describeLockedTest(t.path, lockedTitles(ctx.cwd, t.path)));
       post(
         pi,
         [
           `**pb · ${active.name}** — ${state}${verdict ? ` · ${verdict}` : ""}`,
           gate.last ? gateReport(gate.last).split("\n")[0] : "The gate hasn't run.",
+          ...(tests.length ? [`Acceptance: ${tests.join(", ")}.`] : []),
           ...(review ? [`Findings: ${review.findings.length} (${review.findings.filter((f) => f.status === "open").length} open).`] : []),
           `Next: ${next}.`,
         ].join("\n"),

@@ -12,7 +12,6 @@ import {
   EXPLORER_SYSTEM,
   FOLLOW_UP_SYSTEM,
   REVIEWER_SYSTEM,
-  TRY_SYSTEM,
   builderPrompt,
   compactionSummary,
   explorerBrief,
@@ -22,6 +21,7 @@ import {
   plannerSection,
   reviewBrief,
   reviewFinalTurn,
+  trierSystem,
   tryBrief,
 } from "../extensions/pb/prompts.ts";
 
@@ -46,19 +46,21 @@ const OPEN: Finding[] = [
 ];
 const FINDINGS: Finding[] = [...OPEN, { id: 2, priority: "P2", kind: "gap", file: "src/order/cancel.ts", line: 20, title: "the audit row is never checked", detail: "assert the audit row the handler writes, through the real endpoint", status: "open" }];
 const DIRECTION = "keep the API as it is";
+// A placeholder temp directory: a prompt names the machine's real one, so the snapshot pins the sentence, not the path.
+const TEMP = "/tmp/pb-golden-temp";
 
 const RENDERED: Record<string, string> = {
-  "planner-section": plannerSection(),
+  "planner-section": plannerSection(undefined, TEMP),
   plan: planPrompt("let admins cancel a pending order"),
-  builder: builderPrompt({ lock: LOCK, brief: BRIEF }),
-  "builder-fix-pass": builderPrompt({ lock: LOCK, brief: BRIEF, findings: OPEN, rest: 3, direction: DIRECTION }),
+  builder: builderPrompt({ lock: LOCK, brief: BRIEF, temp: TEMP }),
+  "builder-fix-pass": builderPrompt({ lock: LOCK, brief: BRIEF, temp: TEMP, findings: OPEN, rest: 3, direction: DIRECTION }),
   "findings-task": findingsTask({ name: "order-cancel", findings: OPEN, rest: 3 }),
   compaction: compactionSummary({ lock: LOCK, changed: ["src/order/cancel.ts"], lastGate: "Gate: RED — 1 problem", pendingRequests: [], stage: "fixing", findings: FINDINGS, rest: 3, direction: DIRECTION }),
   reviewer: REVIEWER_SYSTEM,
   "follow-up-reviewer": FOLLOW_UP_SYSTEM,
   explorer: EXPLORER_SYSTEM,
   "explorer-brief": explorerBrief("where are orders cancelled?", 40, "order-cancel"),
-  trier: TRY_SYSTEM,
+  trier: trierSystem(TEMP),
   "trier-brief": tryBrief("does cancel throw on a shipped order?", "Limits: a command stops after 1800s.", 40, "order-cancel"),
   "review-brief": reviewBrief({ title: LOCK.title, brief: BRIEF, lockedTests: LOCK.tests.map((t) => t.path), gate: "Gate: GREEN", diff: "+ cancel()", steps: 60 }),
   "follow-up-brief": followUpBrief({ title: LOCK.title, brief: BRIEF, findings: OPEN, gate: "Gate: GREEN", fixDiff: "+ guard the transition", referenceDiff: "+ the whole change", steps: 20 }),
@@ -66,6 +68,24 @@ const RENDERED: Record<string, string> = {
   "review-final-turn": reviewFinalTurn("report_findings"),
   "follow-up-final-turn": reviewFinalTurn("report_follow_up"),
 };
+
+test("scratch hint: a temp directory that isn't a plain line is not named", () => {
+  // What the session is told must be the directory the guard reads as temp, so a path that would be shown as
+  // something else than given goes unnamed: an unquoted question stays, a false promise of freedom doesn't.
+  const odd = "/tmp/two  spaces";
+  const text = trierSystem(odd);
+  assert.equal(text.includes(odd), false, "the path shown is never one the session may not write");
+  assert.match(text, /Write scratch files in the system temp directory, and give commands literal arguments/);
+});
+
+// A prompt that hands out a scratch directory must say who is asked about a path the command builds for itself:
+// a sentence that promised freedom there would promise more than the guard gives.
+for (const [name, text] of Object.entries(RENDERED)) {
+  if (!text.includes("Write scratch files")) continue;
+  test(`scratch hint: ${name} says who is asked`, () => {
+    assert.match(text, /Write scratch files at a fixed path under \S+, [^\n]*asks (me|the human) about\./);
+  });
+}
 
 const dir = path.join(path.dirname(new URL(import.meta.url).pathname), "golden");
 const words = (s: string) => s.split(/\s+/).filter(Boolean).length;

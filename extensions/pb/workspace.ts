@@ -9,7 +9,9 @@
  */
 import { execFileSync } from "node:child_process";
 import * as fs from "node:fs";
+import * as os from "node:os";
 import * as path from "node:path";
+import { fileURLToPath } from "node:url";
 
 export const PROJECT = ".";
 
@@ -100,16 +102,43 @@ export const realPath = (p: string): string => {
   }
 };
 
-/** The nearest existing ancestor's real path, joined with the rest: a file about to be created resolves through its folder. */
-const realExisting = (p: string): string => {
-  let at = path.resolve(p);
-  const rest: string[] = [];
-  while (!fs.existsSync(at) && path.dirname(at) !== at) {
-    rest.unshift(path.basename(at));
-    at = path.dirname(at);
+const MAX_LINK_HOPS = 40;
+
+/** An absolute path walked from the filesystem root, following every link on the way and leaving what isn't there as given. */
+function walkLinks(abs: string): string {
+  const root = path.parse(abs).root;
+  let at = root;
+  for (const part of path.relative(root, abs).split(path.sep).filter((p) => p !== "")) {
+    at = path.join(at, part);
+    for (let hop = 0; hop < MAX_LINK_HOPS; hop++) {
+      let where: string;
+      try {
+        if (!fs.lstatSync(at).isSymbolicLink()) break;
+        where = fs.readlinkSync(at);
+      } catch {
+        break; // nothing stands here (yet): this name is read as it was written
+      }
+      at = path.resolve(path.dirname(at), where);
+    }
   }
-  return path.join(realPath(at), ...rest);
-};
+  return at;
+}
+
+/**
+ * The file a write to this path would really reach: links followed wherever they stand, including a link whose own
+ * target is missing — a file created or overwritten through such a link lands on the link's target, not on the
+ * name that was given, which is what every guard here must judge. A path that exists outright resolves in one
+ * call; the rest is walked part by part because `realpathSync` refuses a path with a missing end, and a walk that
+ * stopped at the last existing folder would drop the link standing there.
+ */
+export function realLanding(target: string): string {
+  const abs = path.resolve(target);
+  try {
+    return fs.realpathSync(abs);
+  } catch {
+    return walkLinks(abs);
+  }
+}
 
 const isGitRepo = (root: string) => fs.existsSync(path.join(root, ".git"));
 
@@ -151,7 +180,7 @@ export function siblingRepos(cwd: string, names: readonly string[]): Repo[] {
 
 /** The workspace repository a path is in (project or sibling), with the path inside it; undefined outside them all. */
 export function locate(cwd: string, target: string): Located | undefined {
-  const abs = realExisting(path.resolve(cwd, target));
+  const abs = realLanding(path.resolve(cwd, target));
   const project = projectRepo(cwd);
   const inProject = path.relative(project.root, abs);
   if (!inProject.startsWith("..") && !path.isAbsolute(inProject)) return { repo: project, rel: inProject.split(path.sep).join("/") };
@@ -197,12 +226,30 @@ export function parseShownPath(cwd: string, shown: unknown): Located | undefined
   }
   if (!repo || !parts.length || parts.some((p) => !p || p.startsWith("."))) return undefined;
   const rel = parts.join("/");
-  const inside = path.relative(repo.root, realExisting(path.join(repo.root, rel)));
+  const inside = path.relative(repo.root, realLanding(path.join(repo.root, rel)));
   if (!inside || inside.startsWith("..") || path.isAbsolute(inside)) return undefined;
   return { repo, rel };
 }
 
 export const absolutePath = (l: Located): string => path.join(l.repo.root, ...l.rel.split("/"));
+
+/** The spaces Pi's tools turn into an ASCII space before resolving a path. */
+const UNICODE_SPACE = /[\u00A0\u2000-\u200A\u202F\u205F\u3000]/g;
+
+/**
+ * A tool's `path` argument as Pi's own tools resolve it (`resolveToCwd`): Unicode spaces become ASCII spaces
+ * first, a leading `@` is dropped, `~` and `~/…` open the home directory (`os.homedir()` reads `$HOME` where it
+ * is set, as Pi's does), a `file://` URL becomes its path, and anything else is read against the cwd. pb guards
+ * the path a tool will really write, so every guard shares this one rule. A bare `file:` is a relative path.
+ */
+export function resolveToolPath(cwd: string, target: string): string {
+  let p = target.replace(UNICODE_SPACE, " ");
+  if (p.startsWith("@")) p = p.slice(1);
+  if (p === "~") return os.homedir();
+  if (p.startsWith("~/")) return path.join(os.homedir(), p.slice(2));
+  if (p.startsWith("file://")) p = fileURLToPath(p);
+  return path.resolve(cwd, p);
+}
 
 /**
  * A path a model named must point at the object pb will actually touch: a link resolves to a different file,
@@ -499,28 +546,15 @@ export function changedLines(diff: string): Map<string, { added: { line: number;
   return files;
 }
 
-const realOrNearest = (abs: string): string => {
-  let at = abs;
-  const rest: string[] = [];
-  while (!fs.existsSync(at) && path.dirname(at) !== at) {
-    rest.unshift(path.basename(at));
-    at = path.dirname(at);
-  }
-  try {
-    return path.join(fs.realpathSync(at), ...rest);
-  } catch {
-    return abs;
-  }
-};
-
 /**
- * Whether a path lies inside one of `roots`, judged after links are followed (the nearest existing ancestor for a
- * path not created yet), so a linked install or a link out of a root is not inside it; a path inside `except` never
- * is, even when a root holds it (a workspace kept in the temp directory). `/dev/null` and the standard streams are.
+ * Whether a path lies inside one of `roots`, judged after links are followed (`realLanding`: a linked install, a
+ * link out of a root, and a link whose target is missing are all read at what they stand for), so none of them is
+ * inside a root by accident; a path inside `except` never is, even when a root holds it (a workspace kept in the
+ * temp directory). `/dev/null` and the standard streams are.
  */
 export function writableIn(roots: string[], except: string[] = []): (absolute: string) => boolean {
   const within = (dirs: string[]) => {
-    const real = dirs.map(realOrNearest);
+    const real = dirs.map(realLanding);
     return (target: string) => real.some((root) => {
       const rel = path.relative(root, target);
       return rel === "" || (!rel.startsWith("..") && !path.isAbsolute(rel));
@@ -530,7 +564,10 @@ export function writableIn(roots: string[], except: string[] = []): (absolute: s
   const inExcept = within(except);
   return (absolute) => {
     if (absolute === "/dev/null" || absolute === "/dev/stdout" || absolute === "/dev/stderr") return true;
-    const target = realOrNearest(absolute);
+    const target = realLanding(absolute);
     return inRoots(target) && !inExcept(target);
   };
 }
+
+/** Whether `target` stands inside `dir`, links followed, by the same rule `writableIn` judges a root by. */
+export const liesWithin = (dir: string, target: string): boolean => writableIn([dir])(target);
