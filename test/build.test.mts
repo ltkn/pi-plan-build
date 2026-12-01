@@ -3,9 +3,8 @@ import assert from "node:assert/strict";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { afterEach, test } from "node:test";
-import { markLiveSession, forgetLiveSession } from "../extensions/pb/change.ts";
-import { recoveryFile } from "../extensions/pb/probe.ts";
-import { CANCEL_IMPLEMENTATION, LOCK, ORDER_TEST, planAndLock, setup, sh } from "./harness.mts";
+import { type Finding, markLiveSession, forgetLiveSession } from "../extensions/pb/change.ts";
+import { CANCEL_IMPLEMENTATION, LOCK, ORDER_TEST, planAndLock, setup, sh, type ToolResult } from "./harness.mts";
 
 afterEach(() => delete process.env.MOCK_REVIEW);
 
@@ -154,7 +153,7 @@ test("build: another session owning the build is refused, even in this process; 
   write(2 ** 22 + 12345);
   const before = t.instructions.length;
   await t.run("build");
-  assert.ok(t.instructions.slice(before).some((i) => i.startsWith("[pb:build order-cancel]")));
+  assert.ok(t.instructions.slice(before).some((i) => i.startsWith("[pb:build]\nChange: order-cancel")));
 });
 
 test("undo: back to the last green gate, and to the base without losing the locked tests", async () => {
@@ -251,43 +250,6 @@ test("cross-repo: a fixture copy that drifts from its source fails the gate", as
   assert.match(report, /contract fixtures: \.\.\/web\/fixtures\/order.json differ from fixtures\/order.json/);
 });
 
-test("probe recovery: a file edited meanwhile keeps its record until it can be put back", async () => {
-  const t = setup();
-  const { sha256 } = await import("../extensions/pb/change.ts");
-  const file = path.join(t.repo, "src/order.mjs");
-  const record = recoveryFile(t.repo, file);
-  const probed = "probed\n";
-  fs.mkdirSync(path.dirname(record), { recursive: true });
-  fs.writeFileSync(record, JSON.stringify({ file, original: ORIGINAL, originalHash: sha256(ORIGINAL), probedHash: sha256(probed), pid: 2 ** 22 + 12345 }));
-  fs.writeFileSync(file, "changed by a human\n");
-  await t.sessionStart();
-  assert.equal(fs.existsSync(record), true, "the record holds the only copy of the original");
-  assert.match(t.notes.at(-1) ?? "", /kept the recovery record/);
-  fs.writeFileSync(file, probed);
-  await t.sessionStart();
-  assert.equal(fs.readFileSync(file, "utf8"), ORIGINAL, "the next start puts it back");
-  assert.equal(fs.existsSync(record), false);
-});
-
-test("probe recovery: a probe a killed Pi left applied is put back at the next session start", async () => {
-  const t = setup();
-  const file = path.join(t.repo, "src/order.mjs");
-  fs.writeFileSync(file, "probed\n");
-  const { sha256 } = await import("../extensions/pb/change.ts");
-  const record = recoveryFile(t.repo, file);
-  fs.mkdirSync(path.dirname(record), { recursive: true });
-  fs.writeFileSync(record, JSON.stringify({ file, original: ORIGINAL, probedHash: sha256("probed\n"), pid: 2 ** 22 + 12345 }));
-  await t.sessionStart();
-  assert.equal(fs.readFileSync(file, "utf8"), ORIGINAL);
-  assert.match(t.notes.at(-1) ?? "", /put back/);
-
-  fs.writeFileSync(file, "probed\n");
-  fs.writeFileSync(record, JSON.stringify({ file, original: ORIGINAL, probedHash: sha256("probed\n"), pid: process.ppid }));
-  await t.sessionStart();
-  assert.equal(fs.readFileSync(file, "utf8"), "probed\n", "a probe from a live Pi is not undone by another session");
-});
-
-
 /** A builder that implements the change and, behind pb's back, changes the sibling repository outside the change. */
 const touchesSibling = async (text: string, tool: (name: string, params: Record<string, unknown>) => Promise<{ text: string; terminate?: boolean }>) => {
   if (!text.startsWith("[pb:build")) return;
@@ -340,4 +302,288 @@ test("gate needs you: a changed test script is the human's to accept, never the 
   });
   assert.match(t.selectTitles[0], /package\.json's test script changed/);
   assert.equal(t.state("order-cancel", "gate.json").last.ok, true);
+});
+
+/* ---------------- the review inside pb_done: the fix pass, the follow-up review, and where a build ends ---------------- */
+
+/** Implements the locked test but not the rule behind it: cancelling twice still works. */
+const OPEN_PASS = `export function cancel(order) {
+  const next = { ...order, status: "CANCELLED" };
+  return next;
+}
+`;
+const FINDING = { priority: "P1", kind: "bug", file: "src/order.mjs", line: 2, title: "a cancelled order can be cancelled again", detail: "refuse it; add a test that cancels twice" };
+const NICE_TO_HAVE = { priority: "P2", kind: "gap", file: "src/order.mjs", line: 3, title: "nothing checks who cancelled the order", detail: "assert cancelledBy in a test of the real entry point" };
+const CONTRACT = { priority: "P1", kind: "bug", file: "acceptance/order.mjs", line: 2, title: "the locked test never checks that a second cancel fails", detail: "assert the refusal in the acceptance test" };
+
+/** Reviewer processes pb has started for this change: one per review, and no more. */
+const reviews = (t: { repo: string }): number => {
+  const dir = path.join(t.repo, ".pi/pb/changes/order-cancel/sessions");
+  return fs.existsSync(dir) ? fs.readdirSync(dir).length : 0;
+};
+const until = async (what: () => boolean): Promise<void> => {
+  for (let i = 0; i < 500; i++) {
+    if (what()) return;
+    await new Promise((r) => setTimeout(r, 10));
+  }
+  throw new Error("it never happened");
+};
+
+test("build: a green gate runs the review inside pb_done, and a PASS ends the builder's turn", async () => {
+  process.env.MOCK_REVIEW = "[]";
+  const t = setup();
+  const replies: ToolResult[] = [];
+  await planAndLock(t, async (text, tool) => {
+    if (!text.startsWith("[pb:build")) return;
+    await tool("write", { path: "src/order.mjs", content: CANCEL_IMPLEMENTATION });
+    replies.push(await tool("pb_done", {}));
+  });
+  assert.equal(t.state("order-cancel", "findings.json").verdict, "PASS");
+  assert.match(replies[0].text, /left nothing for you to fix/);
+  assert.equal(replies[0].terminate, true, "the tool result ends the builder's turn by itself: there is nothing left to do");
+  assert.match(t.lastPost(), /order-cancel — PASS/);
+  assert.match(t.lastPost(), /Next: `\/pb:commit`\./);
+});
+
+test("build: the review's P0 and P1 findings come back as the tool result; a P2 stays in the human's reading", async () => {
+  process.env.MOCK_REVIEW = JSON.stringify([FINDING, NICE_TO_HAVE]);
+  const t = setup();
+  const replies: ToolResult[] = [];
+  await planAndLock(t, async (text, tool) => {
+    if (!text.startsWith("[pb:build")) return;
+    await tool("write", { path: "src/order.mjs", content: OPEN_PASS });
+    replies.push(await tool("pb_done", {}));
+  });
+  assert.match(replies[0].text, /1\. \[P1 bug\] src\/order\.mjs:2 — a cancelled order can be cancelled again/);
+  assert.match(replies[0].text, /The reviewer: refuse it; add a test that cancels twice/);
+  assert.doesNotMatch(replies[0].text, /nothing checks who cancelled/, "a P2 is the human's reading, not a task for the builder");
+  assert.equal(replies[0].terminate, undefined, "the builder has work to do, so its turn goes on");
+  assert.equal(t.posts.filter((p) => /order-cancel — (PASS|CHANGES NEEDED|UNVERIFIED|NO VERDICT)/.test(p)).length, 0, "no report and no verdict before the fix pass and the follow-up review");
+  assert.equal(t.state("order-cancel", "findings.json").verdict, "CHANGES NEEDED", "open findings say where the build stands until the next review");
+});
+
+test("build: after the fix pass the next green pb_done runs the follow-up review, on the diff since the reviewed snapshot", async () => {
+  process.env.MOCK_REVIEW = JSON.stringify([FINDING]);
+  process.env.MOCK_FOLLOW_UP = JSON.stringify({ results: [{ id: 1, fixed: true, why: "a cancelled order now refuses" }], findings: [] });
+  const t = setup();
+  process.env.MOCK_BRIEF_OUT = path.join(t.workspace, "full-brief.txt");
+  const replies: ToolResult[] = [];
+  await planAndLock(t, async (text, tool) => {
+    if (!text.startsWith("[pb:build")) return;
+    await tool("write", { path: "src/order.mjs", content: OPEN_PASS });
+    replies.push(await tool("pb_done", {}));
+    process.env.MOCK_BRIEF_OUT = path.join(t.workspace, "follow-up-brief.txt");
+    await tool("edit", { path: "src/order.mjs", edits: [{ oldText: "  const next", newText: '  if (order.status !== "PENDING") throw new Error("no");\n  const next' }] });
+    replies.push(await tool("pb_done", {}));
+  });
+  const brief = fs.readFileSync(path.join(t.workspace, "follow-up-brief.txt"), "utf8");
+  const fixes = brief.slice(brief.indexOf("## The fixes"), brief.indexOf("## The whole change"));
+  assert.match(brief, /## The findings you are checking \(report one result for each id\)\n\n1\. \[P1 bug\] src\/order\.mjs:2 — a cancelled order can be cancelled again/);
+  assert.match(fixes, /if \(order\.status !== "PENDING"\) throw/, "its diff is from the snapshot the review judged to now");
+  assert.doesNotMatch(fixes, /^\+  const next = \{/m, "the whole change belongs to the reference section, not to the fix's diff");
+  assert.match(brief, /## The whole change, for reference/, "and it still sees the change as a whole");
+  assert.match(brief, /Budget: about 20 tool calls\./, "a follow-up is a smaller question than a full review");
+  const review = t.state("order-cancel", "findings.json");
+  assert.deepEqual(review.findings.map((f: Finding) => f.status), ["fixed"]);
+  assert.deepEqual(review.followUp.results, [{ id: 1, fixed: true, why: "a cancelled order now refuses" }], "the reviewer's answer, recorded as its answer");
+  assert.equal(review.verdict, "PASS");
+  assert.match(replies[1].text, /found nothing still open/);
+  assert.equal(reviews(t), 2, "a full review, then a follow-up");
+  assert.match(t.lastPost(), /Fixes checked by a follow-up review and the gate\./);
+  assert.match(t.lastPost(), /order-cancel — PASS/);
+});
+
+test("build: a finding still open after the follow-up review reads CHANGES NEEDED and pauses; a third pb_done starts no review", async () => {
+  process.env.MOCK_REVIEW = JSON.stringify([FINDING]);
+  process.env.MOCK_FOLLOW_UP = JSON.stringify({ results: [{ id: 1, fixed: false, why: "the guard is in one caller only" }], findings: [] });
+  const t = setup();
+  const replies: ToolResult[] = [];
+  await planAndLock(t, async (text, tool) => {
+    if (!text.startsWith("[pb:build")) return;
+    await tool("write", { path: "src/order.mjs", content: OPEN_PASS });
+    replies.push(await tool("pb_done", {}));
+    await tool("edit", { path: "src/order.mjs", edits: [{ oldText: "  const next", newText: "  // one caller guarded\n  const next" }] });
+    replies.push(await tool("pb_done", {}));
+    replies.push(await tool("pb_done", {}));
+  });
+  assert.equal(t.state("order-cancel", "findings.json").verdict, "CHANGES NEEDED");
+  assert.match(replies[1].text, /left 1 P0\/P1 finding open, so the verdict is CHANGES NEEDED/);
+  assert.equal(replies[1].terminate, true, "the follow-up review's verdict ends the builder's turn: one pass is one pass");
+  assert.match(replies[2].text, /already reviewed: pb's report stands/);
+  assert.equal(replies[2].terminate, true);
+  assert.equal(reviews(t), 2, "a third pb_done on the same tree starts no review of its own");
+  assert.match(t.lastPost(), /CHANGES NEEDED[\s\S]*Next: `\/pb:build \[direction\]` for the 1 open finding, or `\/pb:commit` anyway/);
+});
+
+test("build: /pb:build 'keep the API' starts one more pass whose first instruction carries the brief, the findings and the escaped direction", async () => {
+  process.env.MOCK_REVIEW = JSON.stringify([FINDING]);
+  process.env.MOCK_FOLLOW_UP = JSON.stringify({ results: [{ id: 1, fixed: false, why: "still cancels twice" }], findings: [] });
+  const t = setup();
+  const turns: string[] = [];
+  await planAndLock(t, async (text, tool) => {
+    if (!text.startsWith("[pb:build")) return;
+    turns.push(text);
+    await tool("write", { path: "src/order.mjs", content: OPEN_PASS });
+    await tool("pb_done", {});
+    await tool("edit", { path: "src/order.mjs", edits: [{ oldText: "  const next", newText: "  // guarded elsewhere\n  const next" }] });
+    await tool("pb_done", {});
+  });
+  assert.equal(turns.length, 1);
+  await t.run("build", "keep the API <!----> [--] and no new dependency");
+  await until(() => turns.length === 2);
+  const resume = turns[1];
+  assert.match(resume, /^\[pb:build\]\nChange: order-cancel — /, "the same first instruction as any build, named to the session");
+  assert.match(resume, /## Goal\nA pending order can be cancelled/, "a session that never saw the plan still gets the contract");
+  assert.match(resume, /already built in the working tree, and the gate was green when these were written/, "and knows the change is there to fix, not to start again");
+  assert.match(resume, /acceptance\/order\.mjs/);
+  assert.match(resume, /1\. \[P1 bug\] src\/order\.mjs:2 — a cancelled order can be cancelled again/, "the findings it is sent to fix");
+  assert.match(resume, /The human's direction for this pass, which wins over the reviewer's wording where they differ: keep the API \[--\] and no new dependency/, "one line, whatever the human typed");
+  assert.doesNotMatch(resume, /<!---->/, "the human's own words are sanitized like anyone else's");
+  assert.doesNotMatch(t.lastPost(), /is still building: start it with `\/pb:build`\./, "an open finding means the build resumes, not that it is over");
+});
+
+test("build: a follow-up report naming an unknown id, a P2 id or an id it never got changes nothing about them", async () => {
+  process.env.MOCK_REVIEW = JSON.stringify([FINDING, NICE_TO_HAVE]);
+  process.env.MOCK_FOLLOW_UP = JSON.stringify({
+    results: [
+      { id: 1, fixed: true, why: "the guard is back" },
+      { id: 2, fixed: true, why: "a P2 was never the builder's task" },
+      { id: 99, fixed: true, why: "no such finding" },
+    ],
+    findings: [],
+  });
+  const t = setup();
+  await planAndLock(t, async (text, tool) => {
+    if (!text.startsWith("[pb:build")) return;
+    await tool("write", { path: "src/order.mjs", content: OPEN_PASS });
+    await tool("pb_done", {});
+    await tool("edit", { path: "src/order.mjs", edits: [{ oldText: "  const next", newText: '  if (order.status !== "PENDING") throw new Error("no");\n  const next' }] });
+    await tool("pb_done", {});
+  });
+  const review = t.state("order-cancel", "findings.json");
+  assert.deepEqual(review.findings.map((f: Finding) => [f.id, f.status]), [[1, "fixed"], [2, "open"]], "only the finding it was sent can change");
+  assert.deepEqual(review.followUp.results.map((r: { id: number }) => r.id), [1], "the ids it invented are not recorded");
+  assert.equal(review.verdict, "PASS", "a P2 left open is the human's reading, not a blocked build");
+});
+
+test("build: a contract finding is listed for the human, never sent to the builder, and never blocks the verdict", async () => {
+  process.env.MOCK_REVIEW = JSON.stringify([CONTRACT]);
+  const t = setup();
+  const replies: ToolResult[] = [];
+  await planAndLock(t, async (text, tool) => {
+    if (!text.startsWith("[pb:build")) return;
+    await tool("write", { path: "src/order.mjs", content: CANCEL_IMPLEMENTATION });
+    replies.push(await tool("pb_done", {}));
+  });
+  assert.doesNotMatch(replies[0].text, /the locked test never checks/, "a question about the contract is the human's, not a task");
+  assert.match(replies[0].text, /left nothing for you to fix/);
+  assert.equal(t.state("order-cancel", "findings.json").verdict, "PASS");
+  assert.match(t.lastPost(), /PASS — 1 question about the contract for you/);
+  assert.match(t.lastPost(), /Your call — this finding questions the locked contract: 1 \(acceptance\/order\.mjs\)/);
+});
+
+test("build: a fix pass is sent ten findings at most, most severe first, and the report names the rest", async () => {
+  process.env.MOCK_REVIEW = JSON.stringify(Array.from({ length: 15 }, (_unused, i) => ({ priority: i === 0 ? "P0" : "P1", kind: "bug", file: "src/order.mjs", line: 2, title: `order breaks when ${i}`, detail: `fix the ${i}th hole` })));
+  process.env.MOCK_FOLLOW_UP = JSON.stringify({ results: Array.from({ length: 10 }, (_unused, i) => ({ id: i + 1, fixed: true, why: "guarded" })), findings: [] });
+  const t = setup();
+  const replies: ToolResult[] = [];
+  await planAndLock(t, async (text, tool) => {
+    if (!text.startsWith("[pb:build")) return;
+    await tool("write", { path: "src/order.mjs", content: OPEN_PASS });
+    replies.push(await tool("pb_done", {}));
+    await tool("edit", { path: "src/order.mjs", edits: [{ oldText: "  const next", newText: "  // ten holes guarded\n  const next" }] });
+    replies.push(await tool("pb_done", {}));
+  });
+  assert.equal(replies[0].text.match(/The reviewer:/g)?.length, 10, "ten findings, and no more");
+  assert.match(replies[0].text, /1\. \[P0 bug\][\s\S]*2\. \[P1 bug\]/, "most severe first");
+  assert.match(replies[0].text, /5 more open P0\/P1 findings are in pb's report and were not sent to you/);
+  assert.doesNotMatch(replies[0].text, /order breaks when 1[0-4]/, "the rest are not this pass's task");
+  assert.match(replies[1].text, /left 5 P0\/P1 findings open/);
+  assert.match(t.lastPost(), /5 open P0\/P1 findings were not sent to the builder/);
+});
+
+test("build: Esc mid-review keeps the green gate, writes no review, and the next pb_done reruns only the review", async () => {
+  process.env.MOCK_REVIEW = "[]";
+  process.env.MOCK_REVIEW_HOLD_MS = "1500";
+  const t = setup();
+  const replies: ToolResult[] = [];
+  let abortedWithoutReview = false;
+  await planAndLock(t, async (text, tool) => {
+    if (!text.startsWith("[pb:build")) return;
+    await tool("write", { path: "src/order.mjs", content: CANCEL_IMPLEMENTATION });
+    const stop = new AbortController();
+    const reviewing = tool("pb_done", {}, stop.signal);
+    await until(() => reviews(t) > 0);
+    stop.abort();
+    replies.push(await reviewing);
+    abortedWithoutReview = !fs.existsSync(path.join(t.repo, ".pi/pb/changes/order-cancel/findings.json"));
+  });
+  assert.match(replies[0].text, /stopped/);
+  assert.equal(abortedWithoutReview, true, "an aborted review records nothing");
+  const gate = t.state("order-cancel", "gate.json");
+  assert.equal(gate.last.ok, true, "the green gate it finished with stands");
+  await t.run("status");
+  assert.match(t.lastPost(), /pb · order-cancel\*\* — built/, "the change reads as built, not as reviewed");
+  assert.match(t.lastPost(), /`pb_done` runs the review on the next green gate/);
+  const second = await t.tool("pb_done", {});
+  assert.match(second.text, /left nothing for you to fix/);
+  assert.equal(t.state("order-cancel", "findings.json").verdict, "PASS", "the next pb_done reviews the same tree again");
+  assert.equal(t.state("order-cancel", "gate.json").greens.length, 1, "and runs the gate no second time");
+  assert.equal(reviews(t), 2);
+});
+
+test("status: a build paused by the follow-up review says so and names /pb:build as the way on", async () => {
+  process.env.MOCK_REVIEW = JSON.stringify([FINDING]);
+  process.env.MOCK_FOLLOW_UP = JSON.stringify({ results: [{ id: 1, fixed: false, why: "still cancels twice" }], findings: [] });
+  const t = setup();
+  await planAndLock(t, async (text, tool) => {
+    if (!text.startsWith("[pb:build")) return;
+    await tool("write", { path: "src/order.mjs", content: OPEN_PASS });
+    await tool("pb_done", {});
+    await tool("edit", { path: "src/order.mjs", edits: [{ oldText: "  const next", newText: "  // guarded in one place\n  const next" }] });
+    await tool("pb_done", {});
+  });
+  await t.run("status");
+  assert.match(t.lastPost(), /pb · order-cancel\*\* — reviewed · CHANGES NEEDED/);
+  assert.match(t.lastPost(), /^Gate: GREEN/m);
+  assert.match(t.lastPost(), /Findings: 1 \(1 open\)/);
+  assert.match(t.lastPost(), /Next: `\/pb:build \[direction\]` for the 1 open finding, or `\/pb:commit` anyway\./);
+});
+
+test("build: the review found the tree green, but another session took the build while it ran, so pb_done writes nothing", async () => {
+  process.env.MOCK_REVIEW = "[]";
+  process.env.MOCK_REVIEW_HOLD_MS = "1200";
+  const t = setup();
+  const other = path.join(t.workspace, "other.jsonl");
+  fs.writeFileSync(other, "{}\n");
+  markLiveSession(other);
+  const replies: ToolResult[] = [];
+  await planAndLock(t, async (text, tool) => {
+    if (!text.startsWith("[pb:build")) return;
+    await tool("write", { path: "src/order.mjs", content: CANCEL_IMPLEMENTATION });
+    const reviewing = tool("pb_done", {});
+    await until(() => reviews(t) > 0);
+    fs.writeFileSync(path.join(t.repo, ".pi/pb/active.json"), JSON.stringify({ ...t.active(), build: other, pid: process.ppid }));
+    replies.push(await reviewing);
+  });
+  assert.match(replies[0].text, /took the build of order-cancel while pb was reviewing, so pb recorded nothing/);
+  assert.equal(fs.existsSync(path.join(t.repo, ".pi/pb/changes/order-cancel/findings.json")), false, "a verdict from a session that no longer owns the build is not a verdict");
+});
+
+test("build: the compaction summary says which stage the fix pass is at and lists the open findings", async () => {
+  process.env.MOCK_REVIEW = JSON.stringify([FINDING, NICE_TO_HAVE]);
+  const t = setup();
+  await planAndLock(t, async (text, tool) => {
+    if (!text.startsWith("[pb:build")) return;
+    await tool("write", { path: "src/order.mjs", content: OPEN_PASS });
+    await tool("pb_done", {});
+  });
+  const [summary] = await t.compact();
+  const compacted = summary.compaction?.summary ?? "";
+  assert.match(compacted, /The review ran and these findings are open — this session is the fix pass:/);
+  assert.match(compacted, /1\. \[P1 bug\] src\/order\.mjs:2 — a cancelled order can be cancelled again/);
+  assert.match(compacted, /The reviewer: refuse it; add a test that cancels twice/);
+  assert.match(compacted, /Fix each one: for a bug, add a regression test/, "the summary says what to do with them, not only that they exist");
+  assert.doesNotMatch(compacted, /nothing checks who cancelled/, "the summary lists what this pass owes, not what the human reads");
+  assert.match(compacted, /Gate: GREEN/);
 });

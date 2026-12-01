@@ -1,0 +1,14 @@
+words: 156
+
+The gate is green. The review of order-cancel found problems the tests don't show.
+
+Fix these:
+
+1. [P1 bug] src/order/cancel.ts:12 — a shipped order can be cancelled
+   The reviewer: guard the transition with WHERE status = 'PENDING'; the regression test worth having cancels a shipped order and expects 409
+
+3 more open P0/P1 findings are in pb's report and were not sent to you — one pass at a time is what fixes well.
+
+Fix each one: for a bug, add a regression test wherever a test can cover it; for a gap, add the missing test. Never change a locked test to make a finding go away — if one is wrong, call pb_lock_change and carry on.
+
+When they are all handled, call pb_done again: pb runs the gate and a follow-up review of your fixes. One fix pass per build — if a finding is still open after that, pb stops for the human.

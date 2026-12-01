@@ -1,58 +1,54 @@
 /**
- * /pb:review: one adversarial pass by a fresh, read-only reviewer (a background `pi` run with read, grep, find,
- * ls and report_findings, no shell), judged against the brief, the locked tests and the gate. A test gap it
- * claims is probed before anyone acts on it. The verdict is pb's. After a build, P0/P1 bugs and confirmed gaps
- * go straight into one fix round in the build session; there is no second review.
+ * The review: a fresh, read-only pass by a background `pi` (read, grep, find, ls and its report tool, no
+ * shell), judged against the brief, the locked tests and the gate. The verdict is pb's.
  *
- * Without an active change it reviews the uncommitted change of the project and the repositories beside it,
- * against the intent given (or inferred).
+ * Both reviews a change can be owed run through `runReviewer`: the full one, which looks for what the tests
+ * don't show, and the follow-up one, which decides whether a fix pass fixed what it was told to and reports
+ * only what the fixes themselves broke. `/pb:review` runs the full pass on demand and records it — fixing is
+ * the builder's job, so it tells the human to run `/pb:build`; `pb_done` runs whichever pass the change is owed.
+ *
+ * Without an active change `/pb:review` reviews the uncommitted change of the project and the repositories
+ * beside it, against the intent given (or inferred), and records nothing.
  */
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { fileURLToPath } from "node:url";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
-import { type Finding, type ReviewState, STATE_DIR, appendLog, buildAuthority, changeDir, fixAuthority, now, readActive, readGate, writeGate, writeReview } from "./change.ts";
-import { readConfig } from "./config.ts";
-import { autoFixItems, startFixRound } from "./fix.ts";
-import { type GateRepo, type GateResult, gateReport, runGate } from "./gate.ts";
+import { type Finding, type FollowUpResult, type ReviewState, STATE_DIR, appendLog, buildAuthority, changeDir, humanAuthority, now, readActive, readGate, writeGate, writeReview } from "./change.ts";
+import { type Config, readConfig } from "./config.ts";
+import { type GateRepo, type GateResult, gateJudgesTree, gateReport, runGate } from "./gate.ts";
 import { capText, safeLine, scrubSecrets } from "./markdown.ts";
-import { prepareProbe, runProbe } from "./probe.ts";
-import { REVIEW_FINAL_TURN, REVIEWER_SYSTEM, REVIEW_PROMPT, reviewBrief } from "./prompts.ts";
+import { FOLLOW_UP_SYSTEM, REVIEW_PROMPT, REVIEWER_SYSTEM, followUpBrief, reviewBrief, reviewFinalTurn } from "./prompts.ts";
 import { finalReport, findingsReport, verdictOf } from "./report.ts";
-import { REPORT_TOOL } from "./review-tools.ts";
+import { FOLLOW_UP_TOOL, REPORT_TOOL } from "./review-tools.ts";
 import { runFresh } from "./runner.ts";
 import { activeChange, changeRepos, cmd, post, sessionOf, workspaceSiblings } from "./session.ts";
-import { commitTree, diffText, head, isShownPath, projectRepo, snapshot, treeId } from "./workspace.ts";
+import { commitTree, diffText, head, projectRepo, snapshot, treeId } from "./workspace.ts";
 
 const REVIEW_TOOLS = fileURLToPath(new URL("./review-tools.ts", import.meta.url));
 const REVIEW_DIFF_CHARS = 150_000;
+/** The whole change, shown to the follow-up reviewer for reference: context, so it gets less room than the fix diff. */
+const REFERENCE_DIFF_CHARS = 60_000;
 const REVIEW_IDLE_MS = 15 * 60 * 1000;
 /** Tool calls allowed after the steering turn, enough to report and nothing else. */
 const REVIEW_FINAL_GRACE = 3;
 const MAX_FINDINGS = 40;
+/** A follow-up review reads a diff it is told the shape of, so it needs a fraction of the full pass's budget. */
+const FOLLOW_UP_REVIEW_STEPS = 20;
 const RANK = { P0: 0, P1: 1, P2: 2 } as const;
 
 const isRecord = (v: unknown): v is Record<string, unknown> => !!v && typeof v === "object" && !Array.isArray(v);
 const str = (v: unknown, limit: number) => (typeof v === "string" && v.trim() ? scrubSecrets(safeLine(v)).slice(0, limit) : undefined);
-/** Exact probe text: newlines stay, other control characters go, and the size matches prepareProbe's limits. */
-const probeText = (v: unknown, limit: number): string | undefined =>
-  typeof v === "string" && v.length > 0 && v.length <= limit && !/[\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F]/.test(v) ? v : undefined;
-
-/** The reviewer's report_findings call, validated field by field: what doesn't parse is dropped, never guessed. */
-export function parseFindings(raw: unknown): Finding[] | undefined {
-  if (!isRecord(raw) || !Array.isArray(raw.findings)) return undefined;
+const findingsOf = (v: unknown): Finding[] | undefined => {
+  if (!Array.isArray(v)) return undefined;
   const out: Finding[] = [];
-  for (const f of raw.findings.slice(0, MAX_FINDINGS)) {
+  for (const f of v.slice(0, MAX_FINDINGS)) {
     if (!isRecord(f)) continue;
     const priority = f.priority === "P0" || f.priority === "P1" || f.priority === "P2" ? f.priority : undefined;
     const kind = f.kind === "bug" || f.kind === "gap" ? f.kind : undefined;
     const title = str(f.title, 600);
-    const fix = str(f.fix, 1200);
-    if (!priority || !kind || !title || !fix) continue;
-    const pf = isRecord(f.probe) && isShownPath(f.probe.file) ? f.probe.file : undefined;
-    const po = isRecord(f.probe) ? probeText(f.probe.old, 2000) : undefined;
-    const pn = isRecord(f.probe) ? probeText(f.probe.new, 500) : undefined;
-    const probe = pf && po && pn ? { file: pf, old: po, new: pn } : undefined;
+    const detail = str(f.detail, 1200);
+    if (!priority || !kind || !title || !detail) continue;
     out.push({
       id: 0,
       priority,
@@ -60,13 +56,166 @@ export function parseFindings(raw: unknown): Finding[] | undefined {
       ...(str(f.file, 300) ? { file: str(f.file, 300) } : {}),
       ...(typeof f.line === "number" && Number.isInteger(f.line) && f.line > 0 ? { line: f.line } : {}),
       title,
-      fix,
-      ...(kind === "bug" && str(f.test, 600) ? { test: str(f.test, 600) } : {}),
-      ...(kind === "gap" && probe ? { probe } : {}),
+      detail,
       status: "open",
     });
   }
   return out.sort((a, b) => RANK[a.priority] - RANK[b.priority]).map((f, i) => ({ ...f, id: i + 1 }));
+};
+
+/** The reviewer's report_findings call, validated field by field: what doesn't parse is dropped, never guessed. */
+export function parseFindings(raw: unknown): Finding[] | undefined {
+  return isRecord(raw) ? findingsOf(raw.findings) : undefined;
+}
+
+/**
+ * The follow-up reviewer's report: one verdict per finding id, plus new findings. A duplicate id is taken once
+ * (first answer wins), and an id it was never given is kept here and dropped at the merge, which is where the
+ * "only what it was sent" rule lives.
+ */
+export function parseFollowUp(raw: unknown): { results: FollowUpResult[]; findings: Finding[] } | undefined {
+  if (!isRecord(raw) || !Array.isArray(raw.results) || !Array.isArray(raw.findings)) return undefined;
+  const findings = findingsOf(raw.findings);
+  if (!findings) return undefined;
+  const results: FollowUpResult[] = [];
+  for (const r of raw.results.slice(0, MAX_FINDINGS)) {
+    if (!isRecord(r) || !Number.isInteger(r.id) || (r.id as number) < 1 || typeof r.fixed !== "boolean") continue;
+    const id = r.id as number;
+    if (results.some((x) => x.id === id)) continue;
+    results.push({ id, fixed: r.fixed, why: str(r.why, 400) ?? "the reviewer gave no reason" });
+  }
+  return { results, findings };
+}
+
+/**
+ * The follow-up review's report, merged into the findings. Only the ids the builder was actually sent can
+ * change: a name for anything else (another finding, a number that doesn't exist, a finding it never
+ * received) is dropped, an id it doesn't mention stays open, and what it reports new joins the list.
+ */
+export function mergeFollowUp(prior: Finding[], handed: Finding[], run: { findings: Finding[]; results: FollowUpResult[] }): { findings: Finding[]; results: FollowUpResult[] } {
+  const asked = new Set(handed.map((f) => f.id));
+  const results = run.results.filter((r) => asked.has(r.id));
+  const byId = new Map(results.map((r) => [r.id, r]));
+  const merged = prior.map((f) => {
+    const r = byId.get(f.id);
+    return r ? { ...f, status: r.fixed ? ("fixed" as const) : ("open" as const) } : f;
+  });
+  const last = merged.reduce((max, f) => Math.max(max, f.id), 0);
+  return { findings: [...merged, ...run.findings.map((f, i) => ({ ...f, id: last + i + 1 }))], results };
+}
+
+export interface ReviewerRun {
+  /** the reviewer made its report call */
+  reported: boolean;
+  findings: Finding[];
+  results: FollowUpResult[];
+  /** why there is no report, in the human's words; "" when there is one */
+  missing: string;
+  /** the caller stopped it: pb records nothing, because the human took control */
+  aborted: boolean;
+  ms: number;
+  outputTokens: number;
+}
+
+export interface ReviewInput {
+  cwd: string;
+  config: Config;
+  model?: string;
+  thinking?: string;
+  /** the change's title ("" for an uncommitted change, whose heading is its own) */
+  title: string;
+  /** what to judge against: the brief, or the intent the human typed */
+  brief: string;
+  lockedTests: string[];
+  /** the gate as the reviewer reads it */
+  gate: string;
+  repos: GateRepo[];
+  /** the tree the gate judged: the review reads those bytes, not whatever the tree becomes afterwards */
+  snapshots: Record<string, string>;
+  /** the follow-up pass: the findings it is checking, and the tree the last review judged */
+  check?: { findings: Finding[]; from: Record<string, string> };
+  notCommitted?: boolean;
+  sessionDir: string;
+  signal?: AbortSignal;
+  onActivity: (line: string) => void;
+}
+
+/** Each repository's diff to the tree under review, from its base or from where `since` says to start. */
+function reposDiff(repos: GateRepo[], snapshots: Record<string, string>, since?: Record<string, string>): string {
+  return repos
+    .map(({ repo, base }) => {
+      const current = snapshots[repo.name] ?? snapshot(repo, "pb: review");
+      if (!current) return "";
+      const from = since?.[repo.name] ?? base;
+      return `${repo.name === "." ? "" : `# repository ${repo.name}\n`}${diffText(repo, from, current)}`;
+    })
+    .join("\n");
+}
+
+const missingReport = (run: { error?: string; stoppedBy?: string }): string =>
+  `The reviewer never reported${run.error ? ` (${safeLine(run.error).slice(0, 300)})` : run.stoppedBy ? ` (it was stopped: ${run.stoppedBy === "idle" ? "no sign of life" : run.stoppedBy === "steps" ? "out of steps" : "out of time"})` : ""}, so there is no verdict.`;
+
+/**
+ * One reviewer run, in the mode the change is owed. It cannot write anything: read tools only, its budget in
+ * its brief and enforced by pb, and one steering turn when the budget is spent — a run that reports nothing
+ * would leave no verdict.
+ */
+export async function runReviewer(o: ReviewInput): Promise<ReviewerRun> {
+  const followUp = !!o.check;
+  const tool = followUp ? FOLLOW_UP_TOOL : REPORT_TOOL;
+  const steps = followUp ? FOLLOW_UP_REVIEW_STEPS : o.config.maxReviewSteps;
+  const whole = reposDiff(o.repos, o.snapshots);
+  const subject = o.check ? reposDiff(o.repos, o.snapshots, o.check.from) : whole;
+  const brief = followUp
+    ? followUpBrief({
+        title: o.title,
+        brief: o.brief,
+        findings: o.check!.findings,
+        gate: o.gate,
+        fixDiff: capText(subject, REVIEW_DIFF_CHARS),
+        referenceDiff: capText(whole, REFERENCE_DIFF_CHARS),
+        steps,
+      })
+    : reviewBrief({
+        title: o.title,
+        brief: o.brief,
+        lockedTests: o.lockedTests,
+        gate: o.gate,
+        diff: capText(subject, REVIEW_DIFF_CHARS),
+        ...(o.notCommitted ? { notCommitted: true } : {}),
+        steps,
+      });
+  const extra = o.config.extra.review ? `\n\nAlso, from your pb config:\n${o.config.extra.review}` : "";
+  fs.mkdirSync(o.sessionDir, { recursive: true });
+  const run = await runFresh({
+    cwd: o.cwd,
+    role: "reviewer",
+    systemPrompt: `${followUp ? FOLLOW_UP_SYSTEM : REVIEWER_SYSTEM}${extra}`,
+    brief,
+    prompt: REVIEW_PROMPT,
+    tools: ["read", "grep", "find", "ls", tool],
+    extensions: [REVIEW_TOOLS],
+    model: o.model,
+    thinking: o.thinking,
+    signal: o.signal,
+    // A budget of steps, not of tokens: a reviewer that spends it reading still gets one turn to report.
+    maxToolCalls: steps,
+    finalTurn: { message: reviewFinalTurn(tool), grace: REVIEW_FINAL_GRACE },
+    idleMs: REVIEW_IDLE_MS,
+    sessionDir: o.sessionDir,
+    onActivity: (line) => o.onActivity(line),
+  });
+  const call = [...run.toolCalls].reverse().find((c) => c.name === tool);
+  const parsed = call ? (followUp ? parseFollowUp(call.arguments) : { results: [] as FollowUpResult[], findings: parseFindings(call.arguments) }) : undefined;
+  return {
+    reported: !!parsed,
+    findings: parsed?.findings ?? [],
+    results: parsed?.results ?? [],
+    missing: parsed ? "" : missingReport(run),
+    aborted: run.aborted,
+    ms: run.ms,
+    outputTokens: run.tokens.output,
+  };
 }
 
 /** The uncommitted change of the project and the repositories beside it, each from its HEAD. */
@@ -81,14 +230,12 @@ function uncommittedRepos(cwd: string): GateRepo[] {
 
 export function registerReview(pi: ExtensionAPI) {
   pi.registerCommand(cmd("review"), {
-    description: "Adversarial review of the active change (or of any uncommitted change, against the intent you give): gate first, then one fresh read-only pass; claimed test gaps are probed.",
+    description: "Adversarial review of the active change (or of any uncommitted change, against the intent you give): gate first, then one fresh read-only pass recorded as the change's review.",
     handler: async (args, ctx) => {
       if (!ctx.isIdle()) return ctx.ui.notify("Pi is busy: wait for the current turn to finish.", "warning");
       const { config } = readConfig(ctx.cwd);
       const change = activeChange(ctx.cwd);
-      // Every write mints its own authority from the state at that moment: the gate and the probes can run for
-      // minutes, and a capability minted before them must not outlive the owner it was minted from.
-      const authority = () => (change ? buildAuthority(readActive(ctx.cwd), sessionOf(ctx)) : undefined);
+      const session = sessionOf(ctx);
       const status = (t?: string) => ctx.ui.setStatus("pb", t === undefined ? undefined : `pb · ${t}`);
       let repos: GateRepo[];
       let gate: GateResult;
@@ -96,11 +243,11 @@ export function registerReview(pi: ExtensionAPI) {
         repos = changeRepos(ctx.cwd, change.lock);
         const last = readGate(ctx.cwd, change.name).last;
         // The gate that just went green judged this very tree: reuse it rather than run the suite again.
-        const unchanged = !!last && repos.every(({ repo }) => last.snapshots[repo.name] && treeId(repo) === commitTree(repo, last.snapshots[repo.name]));
-        if (unchanged && last) gate = last;
+        if (last && gateJudgesTree(repos, last)) gate = last;
         else {
           gate = await runGate({ cwd: ctx.cwd, config, repos, lock: change.lock, brief: change.brief, format: false, signal: ctx.signal, onProgress: (t) => status(`gate · ${t}`) });
-          writeGate(ctx.cwd, change.name, { ...readGate(ctx.cwd, change.name), last: gate }, authority()!);
+          // Minted after the gate ran: a capability from before it must not outlive the owner it came from.
+          writeGate(ctx.cwd, change.name, { ...readGate(ctx.cwd, change.name), last: gate }, buildAuthority(readActive(ctx.cwd), session));
         }
       } else {
         repos = uncommittedRepos(ctx.cwd);
@@ -108,114 +255,49 @@ export function registerReview(pi: ExtensionAPI) {
         gate = await runGate({ cwd: ctx.cwd, config, repos, format: false, signal: ctx.signal, onProgress: (t) => status(`gate · ${t}`) });
       }
 
-      const diff = repos
-        .map(({ repo, base }) => {
-          const current = gate.snapshots[repo.name] ?? snapshot(repo, "pb: review");
-          return current ? `${repo.name === "." ? "" : `# repository ${repo.name}\n`}${diffText(repo, base, current)}` : "";
-        })
-        .join("\n");
-      const brief = reviewBrief({
+      status("review running");
+      const run = await runReviewer({
+        cwd: ctx.cwd,
+        config,
+        model: config.reviewer.model ?? (ctx.model ? `${ctx.model.provider}/${ctx.model.id}` : undefined),
+        thinking: config.reviewer.thinking ?? pi.getThinkingLevel(),
         title: change?.lock.title ?? "",
         brief: change ? change.brief : args,
         lockedTests: change ? [...change.lock.tests.map((t) => t.path), ...change.lock.passingAtLock.map((p) => `(locked while still passing: ${p})`)] : [],
         gate: gateReport(gate),
-        diff: capText(diff, REVIEW_DIFF_CHARS),
-        notCommitted: !change,
-        steps: config.maxReviewSteps,
-      });
-      const sessionDir = change ? path.join(changeDir(ctx.cwd, change.name), "sessions") : path.join(ctx.cwd, STATE_DIR, "reviews");
-      fs.mkdirSync(sessionDir, { recursive: true });
-      status("review running");
-      const run = await runFresh({
-        cwd: ctx.cwd,
-        role: "reviewer",
-        systemPrompt: `${REVIEWER_SYSTEM}${config.extra.review ? `\n\nAlso, from your pb config:\n${config.extra.review}` : ""}`,
-        brief,
-        prompt: REVIEW_PROMPT,
-        tools: ["read", "grep", "find", "ls", REPORT_TOOL],
-        extensions: [REVIEW_TOOLS],
-        model: config.reviewer.model ?? (ctx.model ? `${ctx.model.provider}/${ctx.model.id}` : undefined),
-        thinking: config.reviewer.thinking ?? pi.getThinkingLevel(),
+        repos,
+        snapshots: gate.snapshots,
+        ...(change ? {} : { notCommitted: true }),
+        sessionDir: change ? path.join(changeDir(ctx.cwd, change.name), "sessions") : path.join(ctx.cwd, STATE_DIR, "reviews"),
         signal: ctx.signal,
-        // A budget of steps, not of tokens: a reviewer that spends it reading still gets one turn to report.
-        maxToolCalls: config.maxReviewSteps,
-        finalTurn: { message: REVIEW_FINAL_TURN, grace: REVIEW_FINAL_GRACE },
-        idleMs: REVIEW_IDLE_MS,
-        sessionDir,
         onActivity: (line) => status(`review · ${line}`),
       });
-      const call = [...run.toolCalls].reverse().find((c) => c.name === REPORT_TOOL);
-      const parsed = call ? parseFindings(call.arguments) : undefined;
-      const findings = parsed ?? [];
-
-      let probes = 0;
-      let stopProbing = false;
-      for (const f of findings) {
-        if (f.kind === "bug") continue;
-        if (!f.probe) {
-          f.status = "lead";
-          f.probeDetail = "the reviewer gave no probe";
-          continue;
-        }
-        if (stopProbing || probes >= config.maxProbes) {
-          f.status = "unprobed";
-          continue;
-        }
-        const lockedPaths = new Set([...(change?.lock.tests ?? []), ...(change?.lock.fixtureFiles ?? [])].map((t) => t.path));
-        const prepared = prepareProbe(ctx.cwd, repos, f.probe, lockedPaths);
-        if ("invalid" in prepared) {
-          f.status = "lead";
-          f.probeOutcome = "invalid";
-          f.probeDetail = `the probe doesn't apply: ${prepared.invalid}`;
-          // An inapplicable probe is not a contract: keeping it would poison findings.json so readReview
-          // rejects the whole document, disabling the fix-round guard on read-back.
-          delete f.probe;
-          continue;
-        }
-        probes++;
-        status(`probing finding ${f.id}`);
-        const r = await runProbe({ cwd: ctx.cwd, config, repos, probe: prepared, lock: change?.lock, signal: ctx.signal, owner: sessionOf(ctx) });
-        f.probeOutcome = r.outcome;
-        f.probeDetail = r.detail;
-        f.status = r.outcome === "confirmed" ? "open" : r.outcome === "disproved" ? "disproved" : "lead";
-        if (r.editedMeanwhile) {
-          f.status = "lead";
-          f.probeOutcome = "inconclusive";
-          f.probeDetail = `${f.probeDetail ?? "the probe ran"} — the file changed meanwhile, so pb left it alone`;
-          stopProbing = true;
-          post(pi, `**pb** · ${prepared.file} changed while a probe was applied, so pb left it as it is, stopped probing and left the finding unconfirmed.`);
-        }
-      }
       status();
-
-      const verdict = verdictOf({ reported: !!parsed, gateOk: gate.ok, findings, lock: change?.lock });
-      appendLog(ctx.cwd, {
-        type: "review",
-        change: change?.name,
-        verdict,
-        findings: findings.length,
-        probes,
-        confirmed: findings.filter((f) => f.probeOutcome === "confirmed").length,
-        disproved: findings.filter((f) => f.status === "disproved").length,
-        ms: run.ms,
-        outputTokens: run.tokens.output,
-      });
-      const missing = parsed ? "" : `The reviewer never reported${run.error ? ` (${safeLine(run.error).slice(0, 300)})` : run.stoppedBy ? ` (it was stopped: ${run.stoppedBy === "idle" ? "no sign of life" : run.stoppedBy === "steps" ? "out of steps" : "out of time"})` : ""}, so there is no verdict.`;
+      appendLog(ctx.cwd, { type: "review", change: change?.name, mode: "full", reported: run.reported, findings: run.findings.length, ms: run.ms, outputTokens: run.outputTokens });
+      if (run.aborted) return ctx.ui.notify("The review was stopped before it reported: pb recorded nothing.", "warning");
 
       if (!change) {
-        post(pi, [`**pb · review of the uncommitted change — ${verdict}**`, ...(missing ? ["", missing] : []), "", gateReport(gate), ...(findings.length ? ["", ...findingsReport(findings)] : []), "", `Next: fix what matters with Pi, then \`/${cmd("review")}\` again, or \`/${cmd("commit")}\`.`].join("\n"));
+        const verdict = verdictOf({ reported: run.reported, gateOk: gate.ok, findings: run.findings, lock: undefined });
+        post(pi, [`**pb · review of the uncommitted change — ${verdict}**`, ...(run.missing ? ["", run.missing] : []), "", gateReport(gate), ...(run.findings.length ? ["", ...findingsReport(run.findings)] : []), "", `Next: fix what matters with Pi, then \`/${cmd("review")}\` again, or \`/${cmd("commit")}\`.`].join("\n"));
         return;
       }
-      const state: ReviewState = { at: now(), verdict, gateOk: gate.ok, findings };
-      writeReview(ctx.cwd, change.name, state, authority()!);
-      const items = autoFixItems(findings, change.lock);
-      const session = sessionOf(ctx);
-      if (config.autoFix && gate.ok && items.length && session && change.active.build === session) {
-        post(pi, [`**pb · review of ${change.name} — ${verdict}**: ${findings.length} finding${findings.length === 1 ? "" : "s"}. Fixing ${items.join(", ")} now, each with a proof.`, "", ...findingsReport(findings)].join("\n"));
-        pi.sendUserMessage(startFixRound(ctx.cwd, change.name, state, items, fixAuthority(change.active, session)));
-        return;
+
+      const state: ReviewState = {
+        at: now(),
+        verdict: verdictOf({ reported: run.reported, gateOk: gate.ok, findings: run.findings, lock: change.lock }),
+        gateOk: gate.ok,
+        reviewedSnapshots: gate.snapshots,
+        findings: run.findings,
+      };
+      try {
+        // A review the human asked for is recorded with the human's own authority, minted after the run: the
+        // build's owner may have changed while the reviewer worked, and a full review is not the build's to write.
+        writeReview(ctx.cwd, change.name, state, humanAuthority(session));
+      } catch (e) {
+        return ctx.ui.notify(`pb could not record the review: ${String((e as Error).message).slice(0, 200)}`, "error");
       }
-      post(pi, [finalReport(ctx.cwd, change.name), ...(missing ? ["", missing] : [])].join("\n"));
+      const open = run.findings.filter((f) => f.status === "open" && f.priority !== "P2").length;
+      post(pi, [finalReport(ctx.cwd, change.name), ...(run.missing ? ["", run.missing] : []), "", open ? `Nothing is fixed by this command: \`/${cmd("build")}\` sends the ${open} open finding${open === 1 ? "" : "s"} to the builder, with your own direction after it.` : "Nothing is open, so there is nothing for the builder to fix."].join("\n"));
     },
   });
 }

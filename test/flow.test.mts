@@ -20,7 +20,7 @@ test("flow: an agreed plan locks red tests, builds in a fresh session, goes gree
   const lock = t.state("order-cancel", "lock.json");
   assert.deepEqual(lock.tests.map((x: { path: string }) => x.path), ["acceptance/order.mjs"]);
   assert.equal(t.read("acceptance/order.mjs"), ORDER_TEST, "pb wrote the locked test");
-  assert.ok(t.instructions.some((i) => i.startsWith("[pb:build order-cancel]")), "the build started by itself");
+  assert.ok(t.instructions.some((i) => i.startsWith("[pb:build]\nChange: order-cancel")), "the build started by itself, named to the session that owns it");
   assert.notEqual(t.active().build, t.active().planning, "in a session of its own");
   assert.equal(t.state("order-cancel", "gate.json").last.ok, true);
   const review = t.state("order-cancel", "findings.json");
@@ -234,6 +234,14 @@ test("flow: the planner's role is a system-prompt section while planning, gone i
   assert.ok(t.sections[0].pb_planner?.includes("senior engineer"));
   assert.ok(t.sections[0].pb_planner?.includes("Through the real entry point"), "the lock rules travel with the role");
   assert.equal(t.sections[1].pb_planner, undefined);
+});
+
+test("flow: an idea the planner hears in the conversation: /pb:approach is no longer a command", async () => {
+  const t = setup();
+  await t.run("plan", "cancel orders");
+  await assert.rejects(() => t.run("approach", "one idea"), /no such command/, "pb never registered it, so the name a habit might type does nothing");
+  assert.ok(t.sections[0].pb_planner?.includes("When I ask how you would approach the change"), "the shape of the approach lives in the planner's own role");
+  assert.ok(t.sections[0].pb_planner?.includes("Understanding — the change in 2-3 sentences"), "with the sections the old command promised");
 });
 
 test("commit: an offered path that is git pathspec magic commits only that file", async () => {

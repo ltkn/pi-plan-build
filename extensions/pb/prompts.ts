@@ -1,11 +1,10 @@
 /**
  * Every prompt pb sends, built here only, so the golden snapshots (test/prompts.golden.test.mts) see them
- * all. The planner's prompts carry v1's planning conversation; the builder's, fixer's and reviewer's are
- * short because the locked tests carry the contract.
+ * all. The planner's prompts carry v1's planning conversation; the builder's and the reviewer's are short
+ * because the locked tests carry the contract.
  */
 import type { Finding, Lock } from "./change.ts";
-import { safeBlock, safeLine } from "./markdown.ts";
-import { TEST_RUNNERS } from "./test-spec.ts";
+import { capText, safeBlock, safeLine } from "./markdown.ts";
 import { relOfShown, repoOfShown } from "./workspace.ts";
 
 const extraBlock = (extra?: string) => (extra?.trim() ? `\n\nAlso, from your pb config:\n${extra.trim()}` : "");
@@ -41,6 +40,8 @@ Before a plan is settled, walk what applies and skip what doesn't; a small chang
 Each that applies is answered, or asked of me. Planning is finished when they are and no Open questions remain. A question outside engineering (legal, compliance, licensing) is flagged for the right person, not answered.
 
 After your first reply, answer what I asked instead of repeating a report, and end each reply with a short ledger: Decided (each with its reason) and Open (each with your recommendation). When I overrule you without new evidence, take my decision: put it under Decided with your objection and its risk, and don't argue it again unless something new turns up. The pb_lock call needs no ledger: the brief is the ledger.
+
+When I ask how you would approach the change, ground it first in the code (the files and roles involved, the existing code to imitate by path, the constraints found), then answer with exactly: Understanding — the change in 2-3 sentences; Approach — the seams as they must end up (signatures, API with errors, data and migrations, events, which side owns each), everything behind them left to the build; Non-goals — each as "Not doing X, because …", plus what stays untouched; Acceptance tests — the behaviours the lock would prove, through the real entry point, abuse cases included; Alternatives — each defined fully before it is rejected (what it is, pros/cons, then why not); Risks — only what applies from the walk; Assumptions — each marked as such, to confirm; Open questions — undecided, each with its options and your recommendation. No code, and keep it in proportion to the change; when several ideas are on the table, expand each briefly and recommend one with why.
 
 When I agree with the plan ("approved", "go ahead", "build it"), that agreement is the approval: lock it with pb_lock, following the lock rules below. Never write the project's files yourself while planning: pb refuses it, and pb_lock writes the acceptance tests.`;
 
@@ -94,31 +95,6 @@ Small change, small reply. Keep it in proportion to the change. When we agree, l
 /** The planner's system-prompt section: its role, the lock rules, and the human's own planning instructions. */
 export const plannerSection = (extra?: string): string => `${PLANNER_ROLE}\n\n${LOCK_RULES}${extraBlock(extra)}`;
 
-/** Mid-discussion readout of how the implementation would be approached. */
-export function approachPrompt(focus: string): string {
-  const which = focus.trim()
-    ? `Expand this idea: ${safeLine(focus)}. If the discussion holds several ideas, expand this one fully and cover the others briefly, with why this one is preferred (or what would change that).`
-    : `Infer the idea from our discussion (usually there is just one). If several are on the table, expand each briefly, compare them, and recommend one with why.`;
-  return `[pb:approach]${focus.trim() ? ` ${safeLine(focus)}` : ""}
-
-${which}
-
-Ground it first: the files and roles involved, the existing code to imitate (by path, not pasted), and the constraints found. ${MAP_FIRST} Broad questions go to pb_explore, anything needing running code to pb_try. Don't change the project's files.
-
-Reply with exactly:
-
-- Understanding — the change in 2–3 sentences.
-- Approach — the seams as they must end up (signatures, API with errors, data and migrations, events, which side owns each); everything behind them is left to the build.
-- Non-goals — each as "Not doing X, because …", plus what stays untouched.
-- Acceptance tests — the behaviours the lock would prove, through the real entry point, abuse cases included.
-- Alternatives — each defined fully before it is rejected: what it is, pros/cons, then why not.
-- Risks — only what applies from the walk.
-- Assumptions — each marked as such, to confirm.
-- Open questions — undecided, each with its options and your recommendation.
-
-No code; keep it in proportion to the change.`;
-}
-
 /* =================================== research =================================== */
 
 export const EXPLORER_SYSTEM = `You are an EXPLORER in a fresh context: you answer a question about the code so the conversation that asked doesn't have to read it all. ${MAP_FIRST} You have read, grep, find and ls, and no shell: use grep for regex, find and ls for names, read for known paths, in parallel where it helps. Anything that needs running code belongs in pb_try, called by the session that asked. The question is all you know of the conversation: when it is ambiguous, answer its most likely reading and say which. Stop as soon as it is answered. Be concise: conclusion first. Quote only what the question asked for; otherwise cite paths (file:line), not pastes. Your answer is all that goes back.`;
@@ -141,6 +117,22 @@ export function tryBrief(goal: string, limits: string, steps: number, context?: 
 
 /* ==================================== build ==================================== */
 
+/** One finding as the builder reads it. Every word of it is model-written, so it is sanitized and capped here. */
+const FINDING_TEXT = 600;
+
+const findingBlock = (f: Finding): string =>
+  [
+    `${f.id}. [${f.priority} ${f.kind}]${f.file ? ` ${safeLine(capText(f.file, 300))}${f.line ? `:${f.line}` : ""}` : ""} — ${safeLine(capText(f.title, FINDING_TEXT))}`,
+    `   The reviewer: ${safeLine(capText(f.detail, FINDING_TEXT))}`,
+  ].join("\n");
+
+const findingsList = (findings: Finding[], rest: number, forWhat: string): string =>
+  [`${forWhat}:`, "", ...findings.map(findingBlock), ...(rest > 0 ? ["", `${rest} more open P0/P1 finding${rest === 1 ? "" : "s"} ${rest === 1 ? "is" : "are"} in pb's report and were not sent to you — one pass at a time is what fixes well.`] : [])].join("\n");
+
+/** How the builder is told to work on findings: the same words in its prompt, in pb_done's result and in a summary. */
+const FIX_INSTRUCTION =
+  "Fix each one: for a bug, add a regression test wherever a test can cover it; for a gap, add the missing test. Never change a locked test to make a finding go away — if one is wrong, call pb_lock_change and carry on.";
+
 const lockedList = (lock: Lock) => {
   const lines = [
     "Locked acceptance tests (read-only; each must pass when pb runs it as `node <file>` from its repository's root):",
@@ -153,25 +145,71 @@ const lockedList = (lock: Lock) => {
   return lines.join("\n");
 };
 
-export function builderPrompt(o: { lock: Lock; brief: string; lastGate?: string; extra?: string }): string {
-  return `[pb:build ${o.lock.name}] Build this change. The plan is settled: the brief says what and why, and the locked acceptance tests define done.
-
-${safeBlock(o.brief).trim()}
-
-${lockedList(o.lock)}
-
-How to work:
-- Read the Pointers, then the tests; reuse what the codebase already has, and follow the engineering standards in AGENTS.md. A broad question about the codebase goes to pb_explore, an experiment whose output this session doesn't need (library behaviour, a benchmark) to pb_try; each starts from nothing, so give it what you know. This session stays lean.
-- Your shell runs freely inside the change's repositories. pb asks the human before a command that writes to a locked file, pb's state (\`.pi/\`), another repository or a system beyond this machine; when refused, don't look for another way: name it at pb_done.
-- Make the locked tests pass, and keep the project's own build, tests and lint green. Add your own tests where the change needs more than the acceptance tests prove.
-- Edit an existing file with \`edit\`: pb refuses a \`write\` that rewrites an existing file of more than 200 lines.
-- A locked test you believe is wrong: call pb_lock_change with the test, its new content and why, then carry on with the rest. The human decides when you call pb_done. Never work around a locked test.
-- Don't ask questions: take the sensible reading, and name what you assumed when you call pb_done.
-- When you believe it's done, call pb_done. pb formats, builds, runs the tests, lint, analyzers and its own checks, and sends every failure back at once, so don't run the full suite yourself first.${o.lastGate ? `\n\nThe last gate, from before this session:\n${o.lastGate}` : ""}${extraBlock(o.extra)}`;
+export function builderPrompt(o: { lock: Lock; brief: string; lastGate?: string; findings?: Finding[]; rest?: number; direction?: string; extra?: string }): string {
+  // The change is named on its own line, not in the tag: the instruction that starts a build reads the same
+  // whether it is the first pass or one the human sent back.
+  const pass = (o.findings ?? []).length
+    ? [
+        findingsList(o.findings!, o.rest ?? 0, "The review of the last pass left these open"),
+        "",
+        "The change is already built in the working tree, and the gate was green when these were written: fix them on top of it, don't start the change over.",
+        "",
+        FIX_INSTRUCTION,
+        "",
+        "Add your own tests where the change needs more than the acceptance tests prove, then call pb_done: pb runs the gate and a follow-up review that checks these findings.",
+        ...(o.direction ? ["", `The human's direction for this pass, which wins over the reviewer's wording where they differ: ${safeLine(o.direction)}`] : []),
+      ].join("\n")
+    : "";
+  return [
+    `[pb:build]\nChange: ${safeLine(`${o.lock.name} — ${o.lock.title}`)}`,
+    "",
+    "Build this change. The plan is settled: the brief says what and why, and the locked acceptance tests define done.",
+    "",
+    safeBlock(o.brief).trim(),
+    "",
+    lockedList(o.lock),
+    ...(pass ? ["", pass] : []),
+    "",
+    "How to work:",
+    "- Read the Pointers, then the tests; reuse what the codebase already has, and follow the engineering standards in AGENTS.md. A broad question about the codebase goes to pb_explore, an experiment whose output this session doesn't need (library behaviour, a benchmark) to pb_try; each starts from nothing, so give it what you know. This session stays lean.",
+    "- Your shell runs freely inside the change's repositories. pb asks the human before a command that writes to a locked file, pb's state (`.pi/`), another repository or a system beyond this machine; when refused, don't look for another way: name it at pb_done.",
+    "- Make the locked tests pass, and keep the project's own build, tests and lint green. Add your own tests where the change needs more than the acceptance tests prove.",
+    "- Edit an existing file with `edit`: pb refuses a `write` that rewrites an existing file of more than 200 lines.",
+    "- A locked test you believe is wrong: call pb_lock_change with the test, its new content and why, then carry on with the rest. The human decides when you call pb_done. Never work around a locked test.",
+    "- Don't ask questions: take the sensible reading, and name what you assumed when you call pb_done.",
+    "- When you believe it's done, call pb_done. pb formats, builds, runs the tests, lint, analyzers and its own checks, and sends every failure back at once, so don't run the full suite yourself first.",
+    ...(o.lastGate ? ["", `The last gate, from before this session:\n${o.lastGate}`] : []),
+    ...(o.extra?.trim() ? [extraBlock(o.extra)] : []),
+  ].join("\n");
 }
 
+/** What pb_done answers with when the review left work for the builder: the hand-off, in the tool result. */
+export function findingsTask(o: { name: string; findings: Finding[]; rest: number }): string {
+  return [`The gate is green. The review of ${o.name} found problems the tests don't show.`, "", findingsList(o.findings, o.rest, "Fix these"), "", FIX_INSTRUCTION, "", "When they are all handled, call pb_done again: pb runs the gate and a follow-up review of your fixes. One fix pass per build — if a finding is still open after that, pb stops for the human."].join("\n");
+}
+
+/** Where the build stands, for a session that has just lost its own history. */
+export type BuildStage = "building" | "fixing" | "checked";
+
+const stageLine = (stage: BuildStage, findings: Finding[], rest: number): string =>
+  stage === "building"
+    ? "Not reviewed yet: when you call pb_done pb runs the gate, and a fresh adversarial review after a green one."
+    : stage === "checked"
+      ? "The fixes were checked by a follow-up review and the gate. If the report has been posted, the change is done: don't start new work."
+      : findingsList(findings, rest, "The review ran and these findings are open — this session is the fix pass");
+
 /** What a compacted build session keeps: written by pb from the change's state, no model call. */
-export function compactionSummary(o: { lock: Lock; changed: string[]; lastGate?: string; pendingRequests: string[]; fixItems?: Finding[] }): string {
+export function compactionSummary(o: {
+  lock: Lock;
+  changed: string[];
+  lastGate?: string;
+  pendingRequests: string[];
+  stage: BuildStage;
+  findings?: Finding[];
+  rest?: number;
+  direction?: string;
+}): string {
+  const findings = o.findings ?? [];
   return [
     `[pb] This build session was compacted. Where the build of ${o.lock.name} (${o.lock.title}) stands:`,
     "",
@@ -180,41 +218,13 @@ export function compactionSummary(o: { lock: Lock; changed: string[]; lastGate?:
     "",
     o.changed.length ? `Changed so far:\n${o.changed.map((f) => `- ${f}`).join("\n")}` : "Nothing changed yet.",
     ...(o.lastGate ? ["", `The last gate:\n${o.lastGate}`] : []),
+    "",
+    o.stage === "fixing" && findings.length ? `${stageLine(o.stage, findings, o.rest ?? 0)}\n\n${FIX_INSTRUCTION}` : stageLine(o.stage, findings, o.rest ?? 0),
+    ...(o.direction ? ["", `The human's direction for this pass: ${safeLine(o.direction)}`] : []),
     ...(o.pendingRequests.length ? ["", `Lock-change requests waiting for the human: ${o.pendingRequests.join(", ")}.`] : []),
-    ...(o.fixItems?.length ? ["", "The fix round in progress:", ...o.fixItems.map(findingLine)] : []),
     "",
     "Carry on, and call pb_done when it's done.",
   ].join("\n");
-}
-
-/* ===================================== fix ===================================== */
-
-const findingLine = (f: Finding): string =>
-  [
-    `${f.id}. [${f.priority} ${f.kind}]${f.file ? ` ${f.file}${f.line ? `:${f.line}` : ""}` : ""} — ${safeLine(f.title)}`,
-    `   Fix: ${safeLine(f.fix)}`,
-    ...(f.kind === "bug" && f.test ? [`   Test: ${safeLine(f.test)}`] : []),
-    ...(f.kind === "gap" && f.probe ? [`   Probe: in ${f.probe.file}, \`${safeLine(f.probe.old)}\` → \`${safeLine(f.probe.new)}\``] : []),
-  ].join("\n");
-
-export function fixPrompt(o: { name: string; items: Finding[]; contract?: number[]; direction?: string }): string {
-  return `[pb:fix ${o.name}] Fix these review findings, one at a time, in order.
-
-A proof names its test as \`{ runner, files, repo? }\`, and pb builds the command from fixed templates. \`runner\` is one of ${TEST_RUNNERS.map((r) => `\`${r}\``).join(", ")}: use the project's own runner and its usual test location, so the test stays in its suite; \`node\` takes exactly one file.
-
-For a bug:
-1. Write a regression test that fails now because of the bug.
-2. Call pb_red with the finding's number and the proof pointing at that test: pb must see it fail. Set \`repo\` when the test lives in a different repository from the finding (\`"."\` or \`../<name>\`).
-3. Fix the code.
-For a test gap (the code may be right, but nothing tests it):
-1. Write the missing test.
-2. Call pb_probe_check with the finding's number and the proof pointing at that test (\`repo\` defaults to the probe's repository): pb breaks the code with the reviewer's probe, and your test must fail, then pass once pb restores the code.
-A finding no test can cover: leave it open, say why in your final message, and carry on; pb keeps it open.${o.contract?.length ? `
-For a finding about the locked contract (${o.contract.join(", ")}): no proof applies. Call pb_lock_change with the locked file's new content and why; the human decides when you call pb_done, and their decision settles the finding.` : ""}
-When every finding is handled, call pb_done: pb reruns each proof (it must pass now) and the whole gate.
-
-Findings:
-${o.items.map(findingLine).join("\n")}${o.direction?.trim() ? `\n\nThe human's direction: ${safeLine(o.direction)}` : ""}`;
 }
 
 /* ==================================== review ==================================== */
@@ -235,11 +245,12 @@ Read the code yourself with read, grep, find and ls; you have no shell. Cite fil
 Priorities: P0 is data loss, a security hole, or a change that cannot work; P1 a real bug or a broken contract users will hit; P2 a weakness worth fixing. Nothing below P2: no style, no nits.
 
 Two kinds of finding:
-- bug: the code is wrong. Give the fix, and the failing test that would prove it.
-- gap: the code may be right, but no test would notice it breaking. Give a probe: the smallest exact-text change to a source file that breaks the behaviour (its \`old\` text occurs exactly once in the file, on a line this change added or modified; never in a test file). pb applies it and runs the tests: if they all still pass the gap is confirmed, if one fails your finding is dropped.
+- bug: the code is wrong. In \`detail\`, say what breaks and the single change you would make; name the regression test worth having.
+- gap: the code may be right, but no test would notice it breaking. In \`detail\`, name the behaviour nothing checks and what the missing test would drive through the real entry point.
 
 Report once with report_findings: every finding, most severe first, an empty list when there is nothing. Then stop.`;
 
+/** The full review's brief: the change as the reviewer sees it, with the proof pb already has (the gate). */
 export function reviewBrief(o: { title: string; brief: string; lockedTests: string[]; gate: string; diff: string; notCommitted?: boolean; steps: number }): string {
   return [
     `# ${o.notCommitted ? "An uncommitted change (no plan)" : `Change: ${safeLine(o.title)}`}`,
@@ -262,7 +273,55 @@ export function reviewBrief(o: { title: string; brief: string; lockedTests: stri
   ].join("\n");
 }
 
-export const REVIEW_PROMPT = "Review the change in the attached brief, then report with report_findings.";
+export const FOLLOW_UP_SYSTEM = `You are an ADVERSARIAL REVIEWER in a fresh context, checking one fix pass: you never saw the change built and you never saw these fixes written. Findings were reported against it, handed to the builder, and now you decide whether each is actually fixed — and whether the fixes broke anything.
 
-/** Sent when the reviewer's step budget is spent: it still has to report, and pb cannot judge a silence. */
-export const REVIEW_FINAL_TURN = "Your step budget is spent. Make no more tool calls: report now with report_findings, every finding you have confirmed so far, most severe first. An empty list is a valid report. If you report nothing, pb has no verdict for this change.";
+Judge the fix diff, not the whole change: read the lines it touched, then whatever calls them. A finding is fixed only when the defect it describes can no longer happen. A comment saying it is fixed, a renamed variable, or a test that asserts the new behaviour without ever pushing on the defect, is not a fix.
+
+Report as new problems only what the fixes themselves introduced, at P0 or P1: a caller left behind when a rule moved, a guard that relocated instead of going, a check the fix made reachable and a duplicate of the rule it now misses. Nothing else: no P2, no style, no nit, no finding from before, and nothing you were not given.
+
+Read the code yourself with read, grep, find and ls; you have no shell. Cite file:line.
+
+Report once with report_follow_up: one result per finding you were given — its id, whether it is fixed, and one line why — and \`findings\` holding only new P0/P1 problems the fixes introduced, empty when there are none. Then stop.`;
+
+/** What the follow-up reviewer reads: the findings it is checking, the fix diff, and the change for reference. */
+export function followUpBrief(o: {
+  title: string;
+  brief: string;
+  findings: Finding[];
+  gate: string;
+  fixDiff: string;
+  referenceDiff: string;
+  steps: number;
+}): string {
+  return [
+    `# ${safeLine(o.title)}: checking a fix pass`,
+    "",
+    `Budget: about ${o.steps} tool calls. The fix diff is the subject; the whole change is below it for reference. Read the fix first, then only what it touches.`,
+    "",
+    "## Brief",
+    safeBlock(o.brief).trim() || "(not given)",
+    "",
+    "## The findings you are checking (report one result for each id)",
+    "",
+    o.findings.length ? o.findings.map(findingBlock).join("\n") : "(none: report only what the fixes broke)",
+    "",
+    "## The gate, after the fixes",
+    o.gate,
+    "",
+    "## The fixes (its diff since the last review)",
+    "```diff",
+    o.fixDiff,
+    "```",
+    "",
+    "## The whole change, for reference",
+    "```diff",
+    o.referenceDiff,
+    "```",
+  ].join("\n");
+}
+
+export const REVIEW_PROMPT = "Review the change in the attached brief, then report with the report tool it names.";
+
+/** Sent when a reviewer's step budget is spent: it still has to report, and pb cannot judge a silence. */
+export const reviewFinalTurn = (tool: string): string =>
+  `Your step budget is spent. Make no more tool calls: report now with ${tool}, every finding you have confirmed so far, most severe first. An empty list is a valid report. If you report nothing, pb has no verdict for this change.`;

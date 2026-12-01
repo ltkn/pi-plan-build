@@ -1,4 +1,4 @@
-words: 142
+words: 240
 
 [pb] This build session was compacted. Where the build of order-cancel (Admins can cancel a pending order) stands:
 
@@ -16,12 +16,17 @@ Changed so far:
 The last gate:
 Gate: RED — 1 problem
 
-The fix round in progress:
+The review ran and these findings are open — this session is the fix pass:
+
 1. [P1 bug] src/order/cancel.ts:12 — a shipped order can be cancelled
-   Fix: guard the transition with WHERE status = 'PENDING'
-   Test: cancel a shipped order: expect 409
+   The reviewer: guard the transition with WHERE status = 'PENDING'; the regression test worth having cancels a shipped order and expects 409
 2. [P2 gap] src/order/cancel.ts:20 — the audit row is never checked
-   Fix: assert the audit row
-   Probe: in src/order/cancel.ts, `audit(order)` → `void 0`
+   The reviewer: assert the audit row the handler writes, through the real endpoint
+
+3 more open P0/P1 findings are in pb's report and were not sent to you — one pass at a time is what fixes well.
+
+Fix each one: for a bug, add a regression test wherever a test can cover it; for a gap, add the missing test. Never change a locked test to make a finding go away — if one is wrong, call pb_lock_change and carry on.
+
+The human's direction for this pass: keep the API as it is
 
 Carry on, and call pb_done when it's done.

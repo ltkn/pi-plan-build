@@ -8,7 +8,22 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 import { test } from "node:test";
 import type { Finding, Lock } from "../extensions/pb/change.ts";
-import { EXPLORER_SYSTEM, REVIEW_FINAL_TURN, REVIEWER_SYSTEM, TRY_SYSTEM, approachPrompt, builderPrompt, compactionSummary, explorerBrief, fixPrompt, planPrompt, plannerSection, reviewBrief, tryBrief } from "../extensions/pb/prompts.ts";
+import {
+  EXPLORER_SYSTEM,
+  FOLLOW_UP_SYSTEM,
+  REVIEWER_SYSTEM,
+  TRY_SYSTEM,
+  builderPrompt,
+  compactionSummary,
+  explorerBrief,
+  findingsTask,
+  followUpBrief,
+  planPrompt,
+  plannerSection,
+  reviewBrief,
+  reviewFinalTurn,
+  tryBrief,
+} from "../extensions/pb/prompts.ts";
 
 const LOCK: Lock = {
   name: "order-cancel",
@@ -25,26 +40,31 @@ const LOCK: Lock = {
   requests: [],
 };
 const BRIEF = "# Admins can cancel a pending order\n\n## Goal\nA pending order can be cancelled by an admin; any other order refuses with 409.\n\n## Decisions\n- 409 for a non-pending order: the client shows its message.";
-const FINDINGS: Finding[] = [
-  { id: 1, priority: "P1", kind: "bug", file: "src/order/cancel.ts", line: 12, title: "a shipped order can be cancelled", fix: "guard the transition with WHERE status = 'PENDING'", test: "cancel a shipped order: expect 409", status: "open" },
-  { id: 2, priority: "P2", kind: "gap", file: "src/order/cancel.ts", line: 20, title: "the audit row is never checked", fix: "assert the audit row", probe: { file: "src/order/cancel.ts", old: "audit(order)", new: "void 0" }, status: "open" },
+// What a review leaves: the P0/P1 list the builder is sent, and a P2 only the human reads.
+const OPEN: Finding[] = [
+  { id: 1, priority: "P1", kind: "bug", file: "src/order/cancel.ts", line: 12, title: "a shipped order can be cancelled", detail: "guard the transition with WHERE status = 'PENDING'; the regression test worth having cancels a shipped order and expects 409", status: "open" },
 ];
+const FINDINGS: Finding[] = [...OPEN, { id: 2, priority: "P2", kind: "gap", file: "src/order/cancel.ts", line: 20, title: "the audit row is never checked", detail: "assert the audit row the handler writes, through the real endpoint", status: "open" }];
+const DIRECTION = "keep the API as it is";
 
 const RENDERED: Record<string, string> = {
   "planner-section": plannerSection(),
   plan: planPrompt("let admins cancel a pending order"),
-  approach: approachPrompt(""),
   builder: builderPrompt({ lock: LOCK, brief: BRIEF }),
-  fix: fixPrompt({ name: "order-cancel", items: FINDINGS, direction: "keep the API as it is" }),
-  compaction: compactionSummary({ lock: LOCK, changed: ["src/order/cancel.ts"], lastGate: "Gate: RED — 1 problem", pendingRequests: [], fixItems: FINDINGS }),
+  "builder-fix-pass": builderPrompt({ lock: LOCK, brief: BRIEF, findings: OPEN, rest: 3, direction: DIRECTION }),
+  "findings-task": findingsTask({ name: "order-cancel", findings: OPEN, rest: 3 }),
+  compaction: compactionSummary({ lock: LOCK, changed: ["src/order/cancel.ts"], lastGate: "Gate: RED — 1 problem", pendingRequests: [], stage: "fixing", findings: FINDINGS, rest: 3, direction: DIRECTION }),
   reviewer: REVIEWER_SYSTEM,
+  "follow-up-reviewer": FOLLOW_UP_SYSTEM,
   explorer: EXPLORER_SYSTEM,
   "explorer-brief": explorerBrief("where are orders cancelled?", 40, "order-cancel"),
   trier: TRY_SYSTEM,
   "trier-brief": tryBrief("does cancel throw on a shipped order?", "Limits: a command stops after 1800s.", 40, "order-cancel"),
   "review-brief": reviewBrief({ title: LOCK.title, brief: BRIEF, lockedTests: LOCK.tests.map((t) => t.path), gate: "Gate: GREEN", diff: "+ cancel()", steps: 60 }),
-  // The message pb sends when the reviewer's steps run out: it is the run's last chance to report.
-  "review-final-turn": REVIEW_FINAL_TURN,
+  "follow-up-brief": followUpBrief({ title: LOCK.title, brief: BRIEF, findings: OPEN, gate: "Gate: GREEN", fixDiff: "+ guard the transition", referenceDiff: "+ the whole change", steps: 20 }),
+  // The message pb sends when a reviewer's steps run out: it is that run's last chance to report.
+  "review-final-turn": reviewFinalTurn("report_findings"),
+  "follow-up-final-turn": reviewFinalTurn("report_follow_up"),
 };
 
 const dir = path.join(path.dirname(new URL(import.meta.url).pathname), "golden");

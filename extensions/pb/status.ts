@@ -6,7 +6,7 @@ import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { changeState, readActive, readGate, readLock, readReview } from "./change.ts";
 import { readConfig } from "./config.ts";
 import { gateReport, runGate } from "./gate.ts";
-import { currentVerdict } from "./report.ts";
+import { currentVerdict, openBlocking } from "./report.ts";
 import { activeChange, changeRepos, cmd, post, workspaceSiblings } from "./session.ts";
 import { commitTree, head, projectRepo, treeId } from "./workspace.ts";
 
@@ -41,15 +41,24 @@ export function registerStatus(pi: ExtensionAPI) {
       if (!state) return ctx.ui.notify(`${active.name}: its lock is missing or broken.`, "error");
       const gate = readGate(ctx.cwd, active.name);
       const review = readReview(ctx.cwd, active.name);
-      const verdict = review ? currentVerdict(review, !!gate.last?.ok, readLock(ctx.cwd, active.name)) : undefined;
+      const lock = readLock(ctx.cwd, active.name);
+      const verdict = review ? currentVerdict(review, !!gate.last?.ok, lock) : undefined;
+      // What waits for the builder is what a pass is sent to fix: open P0/P1 that aren't a contract question.
+      const open = review?.gateOk ? openBlocking(review.findings, lock).length : 0;
       const next =
-        state === "locked" ? `/${cmd("build")}` : state === "built" ? `/${cmd("review")}` : state === "fixing" ? "the fix round is running" : verdict === "PASS" ? `/${cmd("commit")}` : `/${cmd("fix")} or /${cmd("commit")}`;
+        state === "locked"
+          ? `\`/${cmd("build")}\``
+          : state === "built"
+            ? `\`pb_done\` runs the review on the next green gate, or \`/${cmd("review")}\` now`
+            : open
+              ? `\`/${cmd("build")} [direction]\` for the ${open} open finding${open === 1 ? "" : "s"}, or \`/${cmd("commit")}\` anyway`
+              : `\`/${cmd("commit")}\``;
       post(
         pi,
         [
           `**pb · ${active.name}** — ${state}${verdict ? ` · ${verdict}` : ""}`,
           gate.last ? gateReport(gate.last).split("\n")[0] : "The gate hasn't run.",
-          ...(review ? [`Findings: ${review.findings.length} (${review.findings.filter((f) => f.status === "open" || f.status === "left").length} open).`] : []),
+          ...(review ? [`Findings: ${review.findings.length} (${review.findings.filter((f) => f.status === "open").length} open).`] : []),
           `Next: ${next}.`,
         ].join("\n"),
       );

@@ -1,0 +1,32 @@
+words: 158
+
+# Admins can cancel a pending order: checking a fix pass
+
+Budget: about 20 tool calls. The fix diff is the subject; the whole change is below it for reference. Read the fix first, then only what it touches.
+
+## Brief
+# Admins can cancel a pending order
+
+## Goal
+A pending order can be cancelled by an admin; any other order refuses with 409.
+
+## Decisions
+- 409 for a non-pending order: the client shows its message.
+
+## The findings you are checking (report one result for each id)
+
+1. [P1 bug] src/order/cancel.ts:12 — a shipped order can be cancelled
+   The reviewer: guard the transition with WHERE status = 'PENDING'; the regression test worth having cancels a shipped order and expects 409
+
+## The gate, after the fixes
+Gate: GREEN
+
+## The fixes (its diff since the last review)
+```diff
++ guard the transition
+```
+
+## The whole change, for reference
+```diff
++ the whole change
+```

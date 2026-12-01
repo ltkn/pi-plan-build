@@ -27,8 +27,6 @@ export interface RoleModel {
 export interface Config {
   commands: Record<string, RepoCommands>;
   lock: "auto" | "confirm";
-  autoFix: boolean;
-  maxProbes: number;
   maxAttempts: number;
   commandTimeoutSec: number;
   gateTimeoutSec: number;
@@ -53,8 +51,6 @@ export const DEFAULT_REPO_COMMANDS: RepoCommands = { format: "auto", build: "aut
 export const DEFAULT_CONFIG: Config = {
   commands: {},
   lock: "auto",
-  autoFix: true,
-  maxProbes: 5,
   maxAttempts: 3,
   commandTimeoutSec: 1800,
   gateTimeoutSec: 1800,
@@ -70,6 +66,16 @@ export const DEFAULT_CONFIG: Config = {
 };
 
 const KNOWN = new Set(Object.keys(DEFAULT_CONFIG));
+
+/**
+ * Keys a released pb used that the review loop replaced. They are named to the human rather than ignored, and
+ * never given a value: a config that still sets one is not an error, it is a note about a rule that no longer
+ * exists to obey.
+ */
+const RETIRED: Record<string, string> = {
+  autoFix: "no longer used: the builder of the change fixes the review's P0/P1 findings itself, in the build that made them",
+  maxProbes: "no longer used: pb no longer probes a suspected test gap — a gap is a finding the builder writes the missing test for, and the follow-up review checks it",
+};
 
 const isRecord = (v: unknown): v is Record<string, unknown> => !!v && typeof v === "object" && !Array.isArray(v);
 
@@ -116,7 +122,10 @@ export function readConfig(cwd: string): { config: Config; notes: string[] } {
   }
   if (!isRecord(raw)) raw = {};
   const r = raw as Record<string, unknown>;
-  for (const key of Object.keys(r)) if (!KNOWN.has(key)) notes.push(`unknown key "${key}"`);
+  for (const key of Object.keys(r)) {
+    if (RETIRED[key]) notes.push(`retired key "${key}": ${RETIRED[key]}`);
+    else if (!KNOWN.has(key)) notes.push(`unknown key "${key}"`);
+  }
   const commands: Record<string, RepoCommands> = {};
   if (isRecord(r.commands)) {
     for (const [repo, value] of Object.entries(r.commands)) {
@@ -152,8 +161,7 @@ export function readConfig(cwd: string): { config: Config; notes: string[] } {
     }
   }
   const lock = r.lock === undefined ? "auto" : r.lock === "auto" || r.lock === "confirm" ? r.lock : (notes.push('lock must be "auto" or "confirm"'), "auto");
-  const autoFix = r.autoFix === undefined ? true : typeof r.autoFix === "boolean" ? r.autoFix : (notes.push("autoFix must be true or false"), true);
-  const count = (key: "maxProbes" | "maxAttempts" | "maxResearchSteps" | "maxReviewSteps", min: number, max = 50) => {
+  const count = (key: "maxAttempts" | "maxResearchSteps" | "maxReviewSteps", min: number, max = 50) => {
     const v = r[key];
     if (v === undefined) return DEFAULT_CONFIG[key];
     if (typeof v === "number" && Number.isInteger(v) && v >= min && v <= max) return v;
@@ -182,8 +190,6 @@ export function readConfig(cwd: string): { config: Config; notes: string[] } {
     config: {
       commands,
       lock,
-      autoFix,
-      maxProbes: count("maxProbes", 0),
       maxAttempts: count("maxAttempts", 1),
       commandTimeoutSec: seconds(r.commandTimeoutSec, DEFAULT_CONFIG.commandTimeoutSec, "commandTimeoutSec", notes),
       gateTimeoutSec: seconds(r.gateTimeoutSec, DEFAULT_CONFIG.gateTimeoutSec, "gateTimeoutSec", notes),

@@ -1,6 +1,9 @@
-words: 342
+words: 350
 
-[pb:build order-cancel] Build this change. The plan is settled: the brief says what and why, and the locked acceptance tests define done.
+[pb:build]
+Change: order-cancel — Admins can cancel a pending order
+
+Build this change. The plan is settled: the brief says what and why, and the locked acceptance tests define done.
 
 # Admins can cancel a pending order
 

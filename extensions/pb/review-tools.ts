@@ -1,34 +1,40 @@
 /**
- * Loaded only into pb's fresh reviewer process (`pi -e`): the tool it reports through, so pb reads findings
+ * Loaded only into pb's fresh reviewer process (`pi -e`): the tools it reports through, so pb reads findings
  * from a tool call instead of parsing prose. The call is what pb reads; the tool only acknowledges it.
+ *
+ * Two tools, because the two reviews answer two different questions, and one run may only answer its own: a
+ * full review reports findings, a follow-up review reports one verdict per finding it was given plus anything
+ * new the fixes broke. A single tool with a mode flag would have to make every field optional, so pb would be
+ * guessing which question a call answered; the tool a run was given is also what its argv records.
  */
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { StringEnum, Type } from "./schema.ts";
 
 export const REPORT_TOOL = "report_findings";
+export const FOLLOW_UP_TOOL = "report_follow_up";
+
+const findingSchema = Type.Object({
+  priority: StringEnum(["P0", "P1", "P2"]),
+  kind: StringEnum(["bug", "gap"], { description: "bug: the code is wrong · gap: the code may be right, but no test would notice it breaking" }),
+  file: Type.Optional(Type.String({ description: "path from the project root; a sibling repository's as ../<repo>/<path>" })),
+  line: Type.Optional(Type.Number()),
+  title: Type.String({ description: "the problem in one sentence, with its concrete consequence" }),
+  detail: Type.String({ description: "what breaks and the single change you would make, concrete enough to apply without asking; for a bug, name the regression test worth having" }),
+});
 
 export const findingsSchema = Type.Object({
-  findings: Type.Array(
+  findings: Type.Array(findingSchema),
+});
+
+export const followUpSchema = Type.Object({
+  results: Type.Array(
     Type.Object({
-      priority: StringEnum(["P0", "P1", "P2"]),
-      kind: StringEnum(["bug", "gap"], { description: "bug: the code is wrong · gap: the code may be right, but no test would notice it breaking" }),
-      file: Type.Optional(Type.String({ description: "path from the project root; a sibling repository's as ../<repo>/<path>" })),
-      line: Type.Optional(Type.Number()),
-      title: Type.String({ description: "the problem in one sentence, with its concrete consequence" }),
-      fix: Type.String({ description: "the single change you would make, concrete enough to apply without asking" }),
-      test: Type.Optional(Type.String({ description: "for a bug: the failing test that would prove it" })),
-      probe: Type.Optional(
-        Type.Object(
-          {
-            file: Type.String({ description: "the source file to break, as in `file` (never a test file)" }),
-            old: Type.String({ description: "exact text that occurs once in the file, on a line this change added or modified" }),
-            new: Type.String({ description: "the replacement that breaks the behaviour in question" }),
-          },
-          { description: "for a gap: the smallest exact-text change that breaks the untested behaviour" },
-        ),
-      ),
+      id: Type.Number({ description: "the number of a finding you were given" }),
+      fixed: Type.Boolean({ description: "true only when the defect you described can no longer happen" }),
+      why: Type.String({ description: "one line: what makes it fixed, or what is still wrong" }),
     }),
   ),
+  findings: Type.Array(findingSchema, { description: "only NEW P0/P1 problems the fixes themselves introduced; empty when there are none" }),
 });
 
 export default function reviewTools(pi: ExtensionAPI) {
@@ -39,6 +45,16 @@ export default function reviewTools(pi: ExtensionAPI) {
     parameters: findingsSchema,
     async execute(_id, params) {
       return { content: [{ type: "text", text: `Recorded ${params.findings.length} finding(s).` }], details: undefined };
+    },
+  });
+
+  pi.registerTool({
+    name: FOLLOW_UP_TOOL,
+    label: "Check the fixes",
+    description: "Report the follow-up review: one result per finding you were given, plus any new P0/P1 the fixes introduced.",
+    parameters: followUpSchema,
+    async execute(_id, params) {
+      return { content: [{ type: "text", text: `Checked ${params.results.length} finding(s), ${params.findings.length} new.` }], details: undefined };
     },
   });
 }

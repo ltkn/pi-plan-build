@@ -19,11 +19,15 @@ between the agent and "done":
    so an incremental build stays incremental. What stays warm between runs is what the project's tracked
    `.gitignore` files ignore: a folder that ignores itself with a `.gitignore` of its own (a tool's cache, a
    virtualenv) is cleared before every run — list it in the project's `.gitignore` to keep it warm.
-4. **Attack it.** A fresh, read-only reviewer that never saw the build looks for what the tests don't show.
-   A test gap it claims comes with a probe: pb breaks that line in a private copy and runs the tests there,
-   so a claim is dropped when a test catches it and no experiment reaches the working tree. P0/P1 bugs and
-   confirmed gaps are fixed once, each with a proof pb saw fail.
-5. **Commit.** You see the files and the message; pb commits only after you confirm.
+4. **Attack it.** When the gate is green, a fresh, read-only reviewer that never saw the build looks for what
+   the tests don't show: an abuse case, a race, a weak test, a behaviour no test would notice breaking. Its
+   P0/P1 findings come back to the builder as its next task — ten at most, most severe first — and the builder
+   adds a regression test with each fix, then calls it done again.
+5. **Check the fixes.** The next green gate earns a *follow-up review*: a second fresh reviewer reads the fix
+   diff and says, finding by finding, whether it is actually fixed, and reports anything the fixes broke. A
+   fix counts on that answer, never on the builder's word. Anything still open means `CHANGES NEEDED` and the
+   build pauses for you: `/pb:build your direction` sends one more pass.
+6. **Commit.** You see the files and the message; pb commits only after you confirm.
 
 You plan and you commit. Nothing in between waits for you, except a command that would write beyond this
 machine, use your logins or change files it shouldn't (pb asks first), a request to change a locked test, or a
@@ -42,7 +46,8 @@ Add `.pi/` to your `.gitignore`. pb keeps its run state there. v1 stays installa
 
 ```
 /pb:plan let admins cancel a pending order   plan together; "go ahead" locks it and the build starts by itself
-/pb:status                                   where it stands
+/pb:status                                   where it stands, and what's next
+/pb:build keep the public API                after CHANGES NEEDED: one more pass at what's open, your words included
 /pb:commit                                   when the report says so
 ```
 
@@ -54,11 +59,9 @@ attacks it.
 | Command | What it does |
 |---|---|
 | `/pb:plan <what>` | plan a change; the workspace stays untouched until the plan is locked |
-| `/pb:approach [idea]` | while planning, hear how Pi would approach it |
-| `/pb:build [--here]` | build the locked change in a fresh session (`--here`: in this one); resumes a paused build |
+| `/pb:build [direction]` | build the locked change in a fresh session (`--here`: in this one); with findings open it sends the builder one more pass, and your words after the flags direct that pass |
 | `/pb:check` | run the gate now, on the change or on any uncommitted change |
 | `/pb:review [intent]` | the adversarial review, of the change or of any uncommitted change |
-| `/pb:fix [ids] [direction]` | fix findings by number, each proven; text after the numbers directs the fixes |
 | `/pb:undo [base]` | the change's files back to the last green gate (`base`: to before the build) |
 | `/pb:commit` | commit the change, per repository, after you confirm in an editor |
 | `/pb:status` | where the change stands, and what's next |
@@ -94,18 +97,17 @@ though each side's own tests pass.
 | `commands` | `{}` | per repository (`"."`, `"../web"`): `format`, `build`, `test`, `lint` (`"auto"` detects, `null` disables, else the command) and `analyzers` (`"auto"` or a list) |
 | `workspace` | `[]` | the sibling repositories (`"../web"`) pb measures as part of the workspace; an entry that isn't a repository beside the project is named and dropped |
 | `lock` | `"auto"` | `"confirm"` shows the tests for approval before the build |
-| `autoFix` | `true` | fix P0/P1 bugs and confirmed gaps once, after the review |
-| `maxProbes` | 5 | probes per review (0: test gaps stay unconfirmed leads) |
 | `maxAttempts` | 3 | red gates in a row before the build pauses |
 | `commandTimeoutSec` · `gateTimeoutSec` | 1800 · 1800 | one shell command, one gate command (0 = no limit) |
 | `maxResearchSteps` | 40 | the tool calls one `pb_explore` or `pb_try` run may make; at the limit it answers with what it has |
-| `maxReviewSteps` | 60 | the tool calls one review may make; when they run out pb tells the reviewer to report, then stops it |
+| `maxReviewSteps` | 60 | the tool calls one review may make; when they run out pb tells the reviewer to report, then stops it. A follow-up review gets its own smaller budget for a smaller question |
 | `exploreTimeoutSec` · `tryTimeoutSec` | 0 · 3600 | a wall clock on one `pb_explore` / `pb_try` run, covering the scratch copy (0 = none) |
 | `reviewer` · `planner` · `explorer` | `{}` | `{ "model": "provider/id", "thinking": "high" }` per role (`explorer`: `pb_explore` and `pb_try`) |
 | `extra` | `{}` | your own instructions per role: `plan`, `build`, `review` |
 
 pb never installs a tool. An analyzer the project doesn't have (ShellCheck, Semgrep with the project's own
-rules, bandit) reads as "not configured", never as a pass.
+rules, bandit) reads as "not configured", never as a pass. A key pb stopped using (`autoFix`, `maxProbes`) is
+named as retired, not treated as an error.
 
 ## Development
 
@@ -116,7 +118,8 @@ pi -e ./             # run Pi with this working copy loaded
 ```
 
 `PI_PB_PI_COMMAND` overrides the `pi` executable for fresh runs (the tests use `test/mock-pi.mjs`).
-[`docs/v2-plan.md`](docs/v2-plan.md) is the design and why; [`CHANGELOG.md`](CHANGELOG.md) what changed.
+[`docs/v2-plan.md`](docs/v2-plan.md) is the design and why, [`docs/v3-plan.md`](docs/v3-plan.md) the review
+loop's final shape, and [`CHANGELOG.md`](CHANGELOG.md) what changed.
 
 ## License
 

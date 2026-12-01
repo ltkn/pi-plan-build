@@ -5,6 +5,9 @@
 // guard settings to MOCK_GUARD_OUT.
 // MOCK_REVIEW (the reviewer): a JSON array of findings to report through report_findings; "silent" reports nothing;
 // "crash" exits non-zero before reporting. Unset reports an empty list.
+// MOCK_FOLLOW_UP (the follow-up reviewer): a JSON object { results: [{ id, fixed, why }], findings: [...] } to
+// report through report_follow_up. Unset reports no results and no new findings.
+// MOCK_REVIEW_HOLD_MS: a reviewer that stays busy this long before reporting, so a test can act mid-review.
 // MOCK_REVIEW_STEPS (the reviewer): how many read calls it makes before reporting; over RPC it then waits for pb's
 // steering message (MOCK_STEER_OUT receives it) and reports only after that, as a run that is told to wrap up does.
 // MOCK_REVIEW_IGNORES_STEER makes it ignore that message and keep working, until pb's grace runs out and it is
@@ -163,7 +166,11 @@ if (mode === "crash") {
 }
 const toolsAt = argv.indexOf("--tools");
 const declared = toolsAt >= 0 ? new Set(argv[toolsAt + 1].split(",")) : new Set();
-if (mode !== "silent" && declared.has("report_findings")) {
+// A reviewer still working is how a test gets to press Esc or take the build over while pb waits for it.
+if (process.env.MOCK_REVIEW_HOLD_MS) await wait(Number(process.env.MOCK_REVIEW_HOLD_MS));
+if (mode !== "silent" && declared.has("report_follow_up")) {
+  say([{ type: "toolCall", id: "call-1", name: "report_follow_up", arguments: process.env.MOCK_FOLLOW_UP ? JSON.parse(process.env.MOCK_FOLLOW_UP) : { results: [], findings: [] } }]);
+} else if (mode !== "silent" && declared.has("report_findings")) {
   say([{ type: "toolCall", id: "call-1", name: "report_findings", arguments: { findings: mode ? JSON.parse(mode) : [] } }]);
 }
 say([{ type: "text", text: "Done." }]);

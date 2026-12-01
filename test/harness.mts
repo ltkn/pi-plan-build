@@ -17,7 +17,8 @@ process.env.PI_CODING_AGENT_DIR = tempDir("pb-agent-dir-");
 const { default: pb } = await import("../extensions/pb/index.ts");
 
 export type ToolResult = { text: string; terminate?: boolean; error?: string; blocked?: string };
-export type Tool = (name: string, params: Record<string, unknown>) => Promise<ToolResult>;
+/** A tool call as the agent makes it; the third argument is the caller's own stop signal (a test's Esc). */
+export type Tool = (name: string, params: Record<string, unknown>, signal?: AbortSignal) => Promise<ToolResult>;
 export type Agent = (instruction: string, tool: Tool, session: string) => Promise<void> | void;
 
 export const sh = (cwd: string, command: string): string => execSync(command, { cwd, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] });
@@ -104,7 +105,7 @@ export function setup(o: { config?: Record<string, unknown>; sibling?: boolean; 
     return out;
   };
 
-  const callTool = (r: Runtime): Tool => async (name, params) => {
+  const callTool = (r: Runtime): Tool => async (name, params, signal) => {
     for (const h of r.handlers.tool_call ?? []) {
       const res = (await h({ type: "tool_call", toolCallId: "call", toolName: name, input: params }, r.ctx)) as { block?: boolean; reason?: string } | undefined;
       if (res?.block) {
@@ -114,7 +115,7 @@ export function setup(o: { config?: Record<string, unknown>; sibling?: boolean; 
     }
     if (r.tools[name]) {
       try {
-        const out = await r.tools[name].execute("call", params, undefined, undefined, r.ctx);
+        const out = await r.tools[name].execute("call", params, signal, undefined, r.ctx);
         return { text: out.content.map((c: { text: string }) => c.text).join(""), terminate: out.terminate };
       } catch (e) {
         return { text: "", error: (e as Error).message };
@@ -240,7 +241,9 @@ export function setup(o: { config?: Record<string, unknown>; sibling?: boolean; 
 
   const run = async (name: string, args = "") => {
     await settle();
-    await rt.cmds[`pb:${name}`].handler(args, rt.ctx);
+    const command = rt.cmds[`pb:${name}`];
+    if (!command) throw new Error(`no such command: pb:${name}`);
+    await command.handler(args, rt.ctx);
     await settle();
   };
   const read = (f: string) => fs.readFileSync(path.join(repo, f), "utf8");
@@ -272,7 +275,7 @@ export function setup(o: { config?: Record<string, unknown>; sibling?: boolean; 
     state,
     active,
     session: () => rt.file,
-    tool: (name: string, params: Record<string, unknown>) => callTool(rt)(name, params),
+    tool: (name: string, params: Record<string, unknown>, signal?: AbortSignal) => callTool(rt)(name, params, signal),
     compact: async () => (await fire("session_before_compact", { preparation: { firstKeptEntryId: "e1", tokensBefore: 1000 }, branchEntries: [], reason: "threshold", willRetry: false })) as { compaction?: { summary: string } }[],
     sessionStart: () => fire("session_start", { reason: "startup" }),
     setUI: (v: boolean) => (withUI = v),

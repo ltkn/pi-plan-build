@@ -1,5 +1,5 @@
 /**
- * Planning: /pb:plan and /pb:approach, the planner's role on every planning turn, the guard that keeps
+ * Planning: /pb:plan, the planner's role on every planning turn, the guard that keeps
  * planning from changing the workspace, and pb_lock, which turns the agreed plan into a brief and locked,
  * red acceptance tests, then dispatches the build. Agreeing the plan in the conversation is the approval.
  */
@@ -16,7 +16,7 @@ import { removeGateWorkspace } from "./gate-workspace.ts";
 import { packageScript } from "./manifest.ts";
 import { safeBlock, safeLine } from "./markdown.ts";
 import { KEBAB_NAME } from "./names.ts";
-import { PLANNER_SECTION, approachPrompt, planPrompt, plannerSection } from "./prompts.ts";
+import { PLANNER_SECTION, planPrompt, plannerSection } from "./prompts.ts";
 import { Type } from "./schema.ts";
 import { cmd, dispatchAfterRun, hasRole, post, requireRole, sessionOf, workspaceSiblings } from "./session.ts";
 import { lockedTestCommand } from "./test-spec.ts";
@@ -277,15 +277,6 @@ export function registerPlan(pi: ExtensionAPI) {
     },
   });
 
-  pi.registerCommand(cmd("approach"), {
-    description: "While planning: hear how Pi would approach the change (optional: one idea to expand).",
-    handler: async (args, ctx) => {
-      if (!hasRole(readActive(ctx.cwd), sessionOf(ctx), "planning")) return ctx.ui.notify(`/${cmd("approach")} works in a planning session: start one with /${cmd("plan")} <what>.`, "warning");
-      if (!ctx.isIdle()) return ctx.ui.notify("Pi is busy: wait for the current turn to finish.", "warning");
-      pi.sendUserMessage(approachPrompt(args));
-    },
-  });
-
   // The planner's role is a system-prompt section on every planning turn, so it holds through a long
   // discussion; Pi patches only a changed section, so the cached prefix survives turn to turn.
   pi.on("before_agent_start", (e, ctx) => {
@@ -512,7 +503,7 @@ export function registerPlan(pi: ExtensionAPI) {
             "The build starts in a fresh session.",
           ].join("\n"),
         );
-        if (session) dispatchAfterRun(session, `/${cmd("build")} ${name}`);
+        if (session) dispatchAfterRun(session, `/${cmd("build")}`);
         return { content: [{ type: "text", text: "Locked. pb starts the build in a fresh session: stop here." }], details: undefined, terminate: true };
       } catch (e) {
         written.rollback();

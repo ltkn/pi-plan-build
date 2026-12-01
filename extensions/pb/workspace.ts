@@ -297,6 +297,18 @@ const checked = (id: string) => {
 /** The tree a commit records: two snapshots of the same working tree share it. */
 export const commitTree = (repo: Repo, commit: string): string | undefined => tryGit(repo.root, ["rev-parse", "--verify", "-q", `${checked(commit)}^{tree}`])?.trim() || undefined;
 
+/**
+ * Whether every repository still holds exactly the tree these snapshots recorded. This is how pb knows a suite
+ * it already ran still speaks for the bytes in front of it: the gate's snapshots and a review's are compared
+ * the same way, and any difference at all — a file, a mode, an untracked stray — counts as a new tree.
+ */
+export function treesUnchanged(repos: Repo[], snapshots: Record<string, string> | undefined): boolean {
+  return !!snapshots && repos.every((repo) => {
+    const at = snapshots[repo.name];
+    return !!at && COMMIT_ID.test(at) && treeId(repo) === commitTree(repo, at);
+  });
+}
+
 export const head = (repo: Repo): string | undefined => tryGit(repo.root, ["rev-parse", "--verify", "-q", "HEAD"])?.trim() || undefined;
 
 /** The files that differ between two commits. */

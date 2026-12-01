@@ -1,0 +1,45 @@
+words: 540
+
+[pb:build]
+Change: order-cancel — Admins can cancel a pending order
+
+Build this change. The plan is settled: the brief says what and why, and the locked acceptance tests define done.
+
+# Admins can cancel a pending order
+
+## Goal
+A pending order can be cancelled by an admin; any other order refuses with 409.
+
+## Decisions
+- 409 for a non-pending order: the client shows its message.
+
+Locked acceptance tests (read-only; each must pass when pb runs it as `node <file>` from its repository's root):
+- `node acceptance/cancel-order.mjs`
+- `node acceptance/cancel-order.mjs` in ../web
+
+Contract fixtures (locked; both sides use the same file):
+- fixtures/order.json = ../web/fixtures/order.json
+
+The review of the last pass left these open:
+
+1. [P1 bug] src/order/cancel.ts:12 — a shipped order can be cancelled
+   The reviewer: guard the transition with WHERE status = 'PENDING'; the regression test worth having cancels a shipped order and expects 409
+
+3 more open P0/P1 findings are in pb's report and were not sent to you — one pass at a time is what fixes well.
+
+The change is already built in the working tree, and the gate was green when these were written: fix them on top of it, don't start the change over.
+
+Fix each one: for a bug, add a regression test wherever a test can cover it; for a gap, add the missing test. Never change a locked test to make a finding go away — if one is wrong, call pb_lock_change and carry on.
+
+Add your own tests where the change needs more than the acceptance tests prove, then call pb_done: pb runs the gate and a follow-up review that checks these findings.
+
+The human's direction for this pass, which wins over the reviewer's wording where they differ: keep the API as it is
+
+How to work:
+- Read the Pointers, then the tests; reuse what the codebase already has, and follow the engineering standards in AGENTS.md. A broad question about the codebase goes to pb_explore, an experiment whose output this session doesn't need (library behaviour, a benchmark) to pb_try; each starts from nothing, so give it what you know. This session stays lean.
+- Your shell runs freely inside the change's repositories. pb asks the human before a command that writes to a locked file, pb's state (`.pi/`), another repository or a system beyond this machine; when refused, don't look for another way: name it at pb_done.
+- Make the locked tests pass, and keep the project's own build, tests and lint green. Add your own tests where the change needs more than the acceptance tests prove.
+- Edit an existing file with `edit`: pb refuses a `write` that rewrites an existing file of more than 200 lines.
+- A locked test you believe is wrong: call pb_lock_change with the test, its new content and why, then carry on with the rest. The human decides when you call pb_done. Never work around a locked test.
+- Don't ask questions: take the sensible reading, and name what you assumed when you call pb_done.
+- When you believe it's done, call pb_done. pb formats, builds, runs the tests, lint, analyzers and its own checks, and sends every failure back at once, so don't run the full suite yourself first.

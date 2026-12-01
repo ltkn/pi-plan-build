@@ -17,7 +17,7 @@ import { safeBlock, safeLine } from "./markdown.ts";
 import { lockedTestCommand } from "./test-spec.ts";
 import { stackCommands } from "./stack.ts";
 import { type TestFailure, type TestReport, expectsReport, failureLines, testsFailed, withReport } from "./test-reports.ts";
-import { type Repo, absolutePath, changedFiles, parseShownPath, relOfShown, repoByName, repoOfShown, shownPath, snapshot, treeId } from "./workspace.ts";
+import { type Repo, absolutePath, changedFiles, parseShownPath, relOfShown, repoByName, repoOfShown, shownPath, snapshot, treesUnchanged, treeId } from "./workspace.ts";
 
 export type CheckName = "lock" | "contract fixtures" | "format" | "build" | "locked tests" | "tests" | "lint" | "analyzer";
 
@@ -123,6 +123,13 @@ export function humanOnly(r: GateResult): string[] {
     ...r.checks.filter((c) => c.status === "failed" && (c.check === "lock" || c.check === "contract fixtures")).map((c) => `${repoLabel(c.repo)}${c.check}: ${c.detail ?? "failed"}`),
   ];
 }
+
+/**
+ * Whether a recorded gate is the gate for the trees in front of pb now: it passed, and every repository of the
+ * change still holds the snapshot it judged. pb runs a suite once per tree, so an interrupted review costs the
+ * review again and nothing else, and replaying `pb_done` cannot spend a build twice.
+ */
+export const gateJudgesTree = (repos: { repo: Repo }[], gate: GateResult | undefined): boolean => !!gate?.ok && treesUnchanged(repos.map(({ repo }) => repo), gate.snapshots);
 
 const failedDetail = (r: CommandResult, failures?: TestFailure[]) =>
   failures?.length ? [`${failures.length} failing:`, ...failureLines(failures)].join("\n") : `${outcomeOf(r)}\n${outputSummary(r.output)}`;

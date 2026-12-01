@@ -1,5 +1,5 @@
 /**
- * Runs a project command for pb's own checks: the gate, the lock's red run, probes and fix proofs. Its exit
+ * Runs a project command for pb's own checks: the gate and the lock's red run. Its exit
  * status is ground truth; the model's word never replaces it.
  */
 import { spawn } from "node:child_process";

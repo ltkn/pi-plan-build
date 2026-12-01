@@ -57,7 +57,7 @@ export function registerCommit(pi: ExtensionAPI) {
     handler: async (_args, ctx) => {
       if (!ctx.isIdle()) return ctx.ui.notify("Pi is busy: wait for the current turn to finish.", "warning");
       const active = readActive(ctx.cwd);
-      if (active?.name && ["locked", "fixing"].includes(changeState(ctx.cwd, active.name) ?? ""))
+      if (active?.name && changeState(ctx.cwd, active.name) === "locked")
         return ctx.ui.notify(`${active.name} is still building: commit when the gate is green and the review is done.`, "warning");
       // A named change whose state cannot be read is not "no change": the wide fallback below is for plain Pi,
       // never for a change pb is tracking. Falling open here would offer every uncommitted file as the change.

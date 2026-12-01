@@ -3,7 +3,7 @@
  *   brief.md       the brief the plan agreed
  *   lock.json      the locked tests, contract fixtures, repositories and their bases
  *   gate.json      the last gate result, consecutive red attempts, and the green snapshots undo returns to
- *   findings.json  the last review: its findings, each probe's outcome, and what became of each
+ *   findings.json  the last review: its findings (open or fixed) and what the follow-up review said of each
  * plus `.pi/pb/active.json` (the active change and its sessions) and `.pi/pb/log.jsonl` (one line per event).
  *
  * There is no phase machine: where a change stands is derived from which files exist. Everything read back is
@@ -14,7 +14,7 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 import { KEBAB_NAME } from "./names.ts";
 import { hasHiddenControl } from "./shell-rules.ts";
-import { type TestSpec, decodeTestSpec, lockedTestCommand } from "./test-spec.ts";
+import { lockedTestCommand } from "./test-spec.ts";
 import { COMMIT_ID, PROJECT, isRepoName, isShownPath, relOfShown, repoOfShown } from "./workspace.ts";
 import type { CheckName, CheckOutcome, GateResult } from "./gate.ts";
 import type { TestFailure } from "./test-reports.ts";
@@ -74,19 +74,19 @@ export interface GateState {
   greens: { at: string; snapshots: Record<string, string> }[];
   /** what the builder said it assumed where the brief was silent */
   assumed?: string[];
+  /** the human's own words for the current fix pass, from `/pb:build [direction]` */
+  direction?: string;
 }
 
 export type FindingKind = "bug" | "gap";
 export type Priority = "P0" | "P1" | "P2";
 
-export interface Probe {
-  file: string;
-  old: string;
-  new: string;
-}
+export type FindingStatus = "open" | "fixed";
 
-export type FindingStatus = "open" | "fixed" | "untested" | "disproved" | "lead" | "unprobed" | "left";
-
+/**
+ * One review finding. `detail` is what the reviewer said: the defect, the change it wants, and for a bug the
+ * regression test worth having. `file` is display text — nothing builds a path from a finding.
+ */
 export interface Finding {
   id: number;
   priority: Priority;
@@ -94,24 +94,20 @@ export interface Finding {
   file?: string;
   line?: number;
   title: string;
-  fix: string;
-  test?: string;
-  probe?: Probe;
-  probeOutcome?: "confirmed" | "disproved" | "inconclusive" | "invalid";
-  probeDetail?: string;
+  detail: string;
   status: FindingStatus;
-  /** the spec of the test command pb saw fail for this finding (a regression test, or one catching the probe) */
-  proof?: TestSpec;
-  /** the exact files that proof ran against; a proof is worthless if they change afterwards */
-  proofFiles?: LockedFile[];
-  /** the repository pb ran the proof in; findings can name a file in a different repository */
-  proofRepo?: string;
-  reason?: string;
+}
+
+/** What the follow-up reviewer said about one finding it was given: pb's merge into `status` comes from this. */
+export interface FollowUpResult {
+  id: number;
+  fixed: boolean;
+  why: string;
 }
 
 /**
  * The locked file a finding is about, when it questions the agreed contract itself (a locked acceptance test or
- * contract fixture). Only the human changes those: such a finding is theirs to settle, never the auto-fix round's.
+ * contract fixture). Only the human changes those: such a finding is theirs to settle, never a task for the builder.
  */
 export const lockedFileOf = (f: Finding, lock: Lock): string | undefined => {
   const file = f.file?.replace(/^\.\//, "");
@@ -124,8 +120,17 @@ export interface ReviewState {
   at: string;
   verdict: Verdict;
   gateOk: boolean;
+  /** the snapshot of every repository this review judged: a follow-up review diffs from here to now */
+  reviewedSnapshots: Record<string, string>;
   findings: Finding[];
-  fixRound?: { status: "running" | "done"; attempts: number; items: number[]; direction?: string };
+  /**
+   * The finding ids a builder was actually sent to fix, written each time a pass is sent its list: the full
+   * review's hand-off and a resumed `/pb:build`. It is what the follow-up review is allowed to judge, what a
+   * compacted session is told it owes, and what the report counts as "not sent".
+   */
+  sent?: number[];
+  /** the follow-up review's own report, kept as the evidence behind each finding's status */
+  followUp?: { at: string; results: FollowUpResult[] };
 }
 
 export interface Active {
@@ -320,6 +325,7 @@ export function readGate(cwd: string, name: string): GateState {
     last: raw.last === undefined ? undefined : decodeGateResult(raw.last),
     greens: greens ?? [],
     assumed: arrayOf(raw.assumed, (s) => (isString(s) ? s : undefined)) ?? [],
+    ...(isString(raw.direction) ? { direction: raw.direction } : {}),
   };
 }
 
@@ -331,32 +337,27 @@ export function readGate(cwd: string, name: string): GateState {
 export interface Authority {
   readonly role: "build" | "planning" | "human";
   readonly session: string;
-  /** only the fix round's own continuation may overwrite findings while a round is running */
-  readonly fixRound?: boolean;
 }
 
-const makeAuthority = (role: Authority["role"], session: string | undefined, fixRound: boolean): Authority => {
+const makeAuthority = (role: Authority["role"], session: string | undefined): Authority => {
   if (!session) throw new Error("pb needs a saved session to write the change's state.");
-  return { role, session, ...(fixRound ? { fixRound: true } : {}) };
+  return { role, session };
 };
 
-export function buildAuthority(active: Active | undefined, session: string | undefined, fixRound = false): Authority {
+export function buildAuthority(active: Active | undefined, session: string | undefined): Authority {
   if (!session) throw new Error("pb needs a saved session to write the change's state.");
   if (!active || active.build !== session) throw new Error("This session does not own the build of the active change.");
-  return makeAuthority("build", session, fixRound);
+  return makeAuthority("build", session);
 }
-
-/** The fix round rewrites findings it owns; minted only by the round's own continuation. */
-export const fixAuthority = (active: Active | undefined, session: string | undefined): Authority => buildAuthority(active, session, true);
 
 export function planningAuthority(active: Active | undefined, session: string | undefined): Authority {
   if (!session) throw new Error("pb needs a saved session to write the change's state.");
   if (!active || active.planning !== session) throw new Error("This session does not own the planning of the active change.");
-  return makeAuthority("planning", session, false);
+  return makeAuthority("planning", session);
 }
 
 /** Minted only inside a command the human typed (never in a model-called tool). */
-export const humanAuthority = (session: string | undefined, fixRound = false): Authority => makeAuthority("human", session, fixRound);
+export const humanAuthority = (session: string | undefined): Authority => makeAuthority("human", session);
 
 const checkAuthority = (authority: Authority, roles: Authority["role"][], name: string) => {
   if (!roles.includes(authority.role)) throw new Error(`This session may not write ${name}.`);
@@ -369,29 +370,17 @@ export function writeGate(cwd: string, name: string, state: GateState, authority
 
 const isPriority = (v: unknown): v is Priority => v === "P0" || v === "P1" || v === "P2";
 const isKind = (v: unknown): v is FindingKind => v === "bug" || v === "gap";
-const isFindingStatus = (v: unknown): v is FindingStatus => ["open", "fixed", "untested", "disproved", "lead", "unprobed", "left"].includes(v as string);
-const isProbeOutcome = (v: unknown): v is NonNullable<Finding["probeOutcome"]> => v === "confirmed" || v === "disproved" || v === "inconclusive" || v === "invalid";
 const isVerdict = (v: unknown): v is Verdict => v === "PASS" || v === "CHANGES NEEDED" || v === "UNVERIFIED" || v === "NO VERDICT";
-
-const decodeProbe = (x: unknown): Probe | undefined =>
-  isRecord(x) && isShownPath(x.file) && isString(x.old) && isString(x.new) ? { file: x.file, old: x.old, new: x.new } : undefined;
+const isFindingId = (v: unknown): v is number => typeof v === "number" && Number.isInteger(v) && v >= 1;
 
 const decodeFinding = (x: unknown): Finding | undefined => {
-  if (!isRecord(x) || typeof x.id !== "number" || !Number.isInteger(x.id) || x.id < 1) return undefined;
-  if (!isPriority(x.priority) || !isKind(x.kind) || !isFindingStatus(x.status)) return undefined;
-  if (!isNonEmpty(x.title, 600) || !isNonEmpty(x.fix, 1200)) return undefined;
-  if (x.file !== undefined && !(isString(x.file) && x.file.length <= 300)) return undefined;
+  if (!isRecord(x) || !isFindingId(x.id)) return undefined;
+  if (!isPriority(x.priority) || !isKind(x.kind)) return undefined;
+  if (x.status !== "open" && x.status !== "fixed") return undefined;
+  if (!isNonEmpty(x.title, 600) || !isNonEmpty(x.detail, 1200)) return undefined;
+  // A finding's file is what the reviewer named, shown as it reads; no path is ever built from it.
+  if (x.file !== undefined && !(isString(x.file) && x.file.length <= 300 && !hasHiddenControl(x.file))) return undefined;
   if (x.line !== undefined && !(typeof x.line === "number" && Number.isInteger(x.line) && x.line > 0)) return undefined;
-  if (x.test !== undefined && !isString(x.test)) return undefined;
-  if (x.probe !== undefined && !decodeProbe(x.probe)) return undefined;
-  if (x.probeOutcome !== undefined && !isProbeOutcome(x.probeOutcome)) return undefined;
-  if (x.probeDetail !== undefined && !isString(x.probeDetail)) return undefined;
-  const proof = x.proof === undefined ? undefined : decodeTestSpec(x.proof);
-  if (x.proof !== undefined && !proof) return undefined;
-  const proofFiles = arrayOf(x.proofFiles, decodeLockedFile);
-  if (x.proofFiles !== undefined && !proofFiles) return undefined;
-  if (x.proofRepo !== undefined && !isRepoName(x.proofRepo)) return undefined;
-  if (x.reason !== undefined && !isString(x.reason)) return undefined;
   return {
     id: x.id,
     priority: x.priority,
@@ -399,54 +388,52 @@ const decodeFinding = (x: unknown): Finding | undefined => {
     ...(isString(x.file) ? { file: x.file } : {}),
     ...(typeof x.line === "number" ? { line: x.line } : {}),
     title: x.title,
-    fix: x.fix,
-    ...(isString(x.test) ? { test: x.test } : {}),
-    ...(isRecord(x.probe) ? { probe: decodeProbe(x.probe)! } : {}),
-    ...(isProbeOutcome(x.probeOutcome) ? { probeOutcome: x.probeOutcome } : {}),
-    ...(isString(x.probeDetail) ? { probeDetail: x.probeDetail } : {}),
+    detail: x.detail,
     status: x.status,
-    ...(proof ? { proof } : {}),
-    ...(proofFiles?.length ? { proofFiles } : {}),
-    ...(isRepoName(x.proofRepo) ? { proofRepo: x.proofRepo } : {}),
-    ...(isString(x.reason) ? { reason: x.reason } : {}),
   };
 };
 
-const decodeFixRound = (x: unknown): NonNullable<ReviewState["fixRound"]> | undefined => {
-  if (!isRecord(x) || (x.status !== "running" && x.status !== "done")) return undefined;
-  if (typeof x.attempts !== "number" || !Number.isInteger(x.attempts) || x.attempts < 0) return undefined;
-  if (!Array.isArray(x.items) || !x.items.every((i) => typeof i === "number" && Number.isInteger(i) && i > 0)) return undefined;
-  if (x.direction !== undefined && !isString(x.direction)) return undefined;
-  return { status: x.status, attempts: x.attempts, items: x.items, ...(isString(x.direction) ? { direction: x.direction } : {}) };
+const decodeFollowUpResult = (x: unknown): FollowUpResult | undefined =>
+  isRecord(x) && isFindingId(x.id) && typeof x.fixed === "boolean" && isNonEmpty(x.why, 400) && !hasHiddenControl(x.why)
+    ? { id: x.id, fixed: x.fixed, why: x.why }
+    : undefined;
+
+const decodeFollowUp = (x: unknown): NonNullable<ReviewState["followUp"]> | undefined => {
+  if (!isRecord(x) || !isString(x.at)) return undefined;
+  const results = arrayOf(x.results, decodeFollowUpResult);
+  return results === undefined ? undefined : { at: x.at, results };
 };
 
-/** Decode a review from any source: the one validation rule shared by read-back and writes. */
-export function decodeReview(raw: unknown, cwd: string): ReviewState | undefined {
+/**
+ * Decode a review from any source: the one validation rule shared by read-back and writes. A document written
+ * by an earlier pb (a finding's `fix` instead of its `detail`, no reviewed snapshots) is refused whole, so a
+ * change started on one resumes with a fresh review rather than a half-read verdict.
+ */
+export function decodeReview(raw: unknown): ReviewState | undefined {
   if (!isRecord(raw) || !isString(raw.at) || !isVerdict(raw.verdict) || typeof raw.gateOk !== "boolean" || !Array.isArray(raw.findings)) return undefined;
+  // Ids are how a follow-up review names what it checked, so one id twice would settle two questions with one answer.
   const findings: Finding[] = [];
   for (const f of raw.findings) {
     const decoded = decodeFinding(f);
-    if (!decoded) return undefined;
+    if (!decoded || findings.some((x) => x.id === decoded.id)) return undefined;
     findings.push(decoded);
   }
-  const fixRound = raw.fixRound === undefined ? undefined : decodeFixRound(raw.fixRound);
-  if (raw.fixRound !== undefined && !fixRound) return undefined;
-  // The project under its own sibling name is not a sibling: the probe would be applied by a path the reviewer
-  // was never allowed to name.
-  const project = path.basename(fs.realpathSync(cwd));
-  if (findings.some((f) => f.probe?.file.startsWith(`../${project}/`))) return undefined;
-  return { at: raw.at, verdict: raw.verdict, gateOk: raw.gateOk, findings, ...(fixRound ? { fixRound } : {}) };
+  const reviewedSnapshots = recordOf(raw.reviewedSnapshots, (v) => (isCommit(v) ? v : undefined));
+  if (!reviewedSnapshots) return undefined;
+  // An id twice in the sent list would be one hand-off counted twice, so the same rule as findings' ids: unique.
+  const sent = raw.sent === undefined ? undefined : arrayOf(raw.sent, (v) => (isFindingId(v) ? v : undefined));
+  if (raw.sent !== undefined && (!sent || new Set(sent).size !== sent.length)) return undefined;
+  const followUp = raw.followUp === undefined ? undefined : decodeFollowUp(raw.followUp);
+  if (raw.followUp !== undefined && !followUp) return undefined;
+  return { at: raw.at, verdict: raw.verdict, gateOk: raw.gateOk, reviewedSnapshots, findings, ...(sent ? { sent } : {}), ...(followUp ? { followUp } : {}) };
 }
 
 /** A review read back, or undefined when missing or broken. */
-export const readReview = (cwd: string, name: string): ReviewState | undefined => decodeReview(readJson(path.join(changeDir(cwd, name), "findings.json")), cwd);
+export const readReview = (cwd: string, name: string): ReviewState | undefined => decodeReview(readJson(path.join(changeDir(cwd, name), "findings.json")));
 
 export function writeReview(cwd: string, name: string, state: ReviewState, authority: Authority): void {
   checkAuthority(authority, ["build", "human"], "the review");
-  // A fresh review must not erase a round's proofs: only the round's own continuation may write while it runs.
-  if (!authority.fixRound && readReview(cwd, name)?.fixRound?.status === "running")
-    throw new Error("A fix round is running: only that round may write its findings.");
-  if (!decodeReview(state, cwd)) throw new Error("The review has a path or finding pb cannot read back.");
+  if (!decodeReview(state)) throw new Error("The review has a finding or snapshot pb cannot read back.");
   writeJson(path.join(changeDir(cwd, name), "findings.json"), state);
 }
 
@@ -523,14 +510,11 @@ export function appendLog(cwd: string, entry: Record<string, unknown>): void {
   fs.appendFileSync(path.join(stateDir(cwd), "log.jsonl"), `${JSON.stringify({ at: now(), ...entry })}\n`);
 }
 
-export type ChangeState = "locked" | "built" | "reviewed" | "fixing" | "fixed";
+export type ChangeState = "locked" | "built" | "reviewed";
 
 /** Where a change stands, derived from its files. */
 export function changeState(cwd: string, name: string): ChangeState | undefined {
   if (!readLock(cwd, name)) return undefined;
-  const review = readReview(cwd, name);
-  if (review?.fixRound?.status === "running") return "fixing";
-  if (review?.fixRound?.status === "done") return "fixed";
-  if (review) return "reviewed";
+  if (readReview(cwd, name)) return "reviewed";
   return readGate(cwd, name).last?.ok ? "built" : "locked";
 }
