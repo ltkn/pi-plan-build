@@ -214,6 +214,21 @@ constant for the steering turn, which is why the final-turn message becomes
   so. That ends the turn too (the builder is not asked to fix a silence), leaving the human `/pb:review` or
   `/pb:build`.
 
+**A review that never reported judged nothing.** A `report_findings` call whose contents pb cannot read is no report
+(`parseReport`): the change keeps no verdict, and above all no baseline. `reviewedSnapshots` is only ever advanced
+by a review that reported — by a full review, by a follow-up, or by `/pb:review` — so:
+
+- a full review that said nothing leaves the change owing a full review: the next green gate, at the same bytes or
+  at newer ones, runs a full review again. Nothing may read "already reviewed" or start a follow-up from a review
+  that never happened, or a change nobody read could be handed a PASS.
+- a follow-up that said nothing leaves the last judged baseline, `sent` and the findings as they were, so the next
+  follow-up still diffs from the tree a reviewer actually judged and sees the fix the silence missed.
+
+Two rules, one question each: `reviewJudged` (is this record itself a verdict for the tree it recorded — the only
+thing that may excuse a second review) and `hasJudgedBaseline` (has any reviewer ever judged this change — which
+pass is owed, what a builder is sent, what a compaction summary says the session owes). `/pb:status`, the report's
+`Next:` and the builder's message read the same pair, so a failed pass never reads as a finished review.
+
 ## Concurrency and abuse
 
 Each rule gets a test written from the attacker's or the race's side.
@@ -542,6 +557,10 @@ sandbox bullets stay.
 7. **`gateJudgesTree` reuse in `pb_done` is new behaviour for the build**, not just for `/pb:review`: a `pb_done`
    on a tree the last green gate judged runs no commands at all. It is what makes the Esc case cheap and a repeat
    `pb_done` harmless; flagging it because it changes what "call `pb_done`" costs.
+8. **A review whose report pb cannot read must not count as one that reported.** Reading its findings as an empty
+   list would make an unparseable review the cheapest possible PASS, and would leave a baseline behind for a
+   follow-up to diff from — a whole change then passes on a review that never happened. Implemented with a test per
+   case; see "A review that never reported judged nothing".
 
 ## Order of work
 

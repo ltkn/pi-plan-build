@@ -68,6 +68,12 @@ export function parseFindings(raw: unknown): Finding[] | undefined {
   return isRecord(raw) ? findingsOf(raw.findings) : undefined;
 }
 
+/** The full review's report. `reported` hinges on this: a call whose `findings` isn't a list is no report, not an empty one. */
+function parseReport(raw: unknown): { results: FollowUpResult[]; findings: Finding[] } | undefined {
+  const findings = parseFindings(raw);
+  return findings ? { results: [], findings } : undefined;
+}
+
 /**
  * The follow-up reviewer's report: one verdict per finding id, plus new findings. A duplicate id is taken once
  * (first answer wins), and an id it was never given is kept here and dropped at the merge, which is where the
@@ -206,7 +212,7 @@ export async function runReviewer(o: ReviewInput): Promise<ReviewerRun> {
     onActivity: (line) => o.onActivity(line),
   });
   const call = [...run.toolCalls].reverse().find((c) => c.name === tool);
-  const parsed = call ? (followUp ? parseFollowUp(call.arguments) : { results: [] as FollowUpResult[], findings: parseFindings(call.arguments) }) : undefined;
+  const parsed = call ? (followUp ? parseFollowUp(call.arguments) : parseReport(call.arguments)) : undefined;
   return {
     reported: !!parsed,
     findings: parsed?.findings ?? [],
@@ -286,7 +292,9 @@ export function registerReview(pi: ExtensionAPI) {
         at: now(),
         verdict: verdictOf({ reported: run.reported, gateOk: gate.ok, findings: run.findings, lock: change.lock }),
         gateOk: gate.ok,
-        reviewedSnapshots: gate.snapshots,
+        // Only a review that reported may leave a baseline behind: a silence must not become the tree a later
+        // follow-up diffs from, which would let a whole change pass on a review that never happened.
+        reviewedSnapshots: run.reported ? gate.snapshots : {},
         findings: run.findings,
       };
       try {

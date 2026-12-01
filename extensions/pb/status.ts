@@ -6,7 +6,7 @@ import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { changeState, readActive, readGate, readLock, readReview } from "./change.ts";
 import { readConfig } from "./config.ts";
 import { gateReport, runGate } from "./gate.ts";
-import { currentVerdict, openBlocking } from "./report.ts";
+import { currentVerdict, hasJudgedBaseline, openBlocking } from "./report.ts";
 import { activeChange, changeRepos, cmd, post, workspaceSiblings } from "./session.ts";
 import { commitTree, head, projectRepo, treeId } from "./workspace.ts";
 
@@ -43,16 +43,12 @@ export function registerStatus(pi: ExtensionAPI) {
       const review = readReview(ctx.cwd, active.name);
       const lock = readLock(ctx.cwd, active.name);
       const verdict = review ? currentVerdict(review, !!gate.last?.ok, lock) : undefined;
-      // What waits for the builder is what a pass is sent to fix: open P0/P1 that aren't a contract question.
-      const open = review?.gateOk ? openBlocking(review.findings, lock).length : 0;
-      const next =
-        state === "locked"
-          ? `\`/${cmd("build")}\``
-          : state === "built"
-            ? `\`pb_done\` runs the review on the next green gate, or \`/${cmd("review")}\` now`
-            : open
-              ? `\`/${cmd("build")} [direction]\` for the ${open} open finding${open === 1 ? "" : "s"}, or \`/${cmd("commit")}\` anyway`
-              : `\`/${cmd("commit")}\``;
+      // What waits for the builder is what a pass is sent to fix: open P0/P1 that aren't a contract question. With
+      // no judged review yet — none ran, or its reviewer said nothing — the change still owes one.
+      const open = hasJudgedBaseline(review) ? openBlocking(review.findings, lock).length : 0;
+      const owesAReview = `\`pb_done\` runs the review on the next green gate, or \`/${cmd("review")}\` now`;
+      const openFindings = `\`/${cmd("build")} [direction]\` for the ${open} open finding${open === 1 ? "" : "s"}, or \`/${cmd("commit")}\` anyway`;
+      const next = state === "locked" ? `\`/${cmd("build")}\`` : !hasJudgedBaseline(review) ? owesAReview : open ? openFindings : `\`/${cmd("commit")}\``;
       post(
         pi,
         [

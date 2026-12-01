@@ -415,6 +415,77 @@ test("build: a finding still open after the follow-up review reads CHANGES NEEDE
   assert.match(t.lastPost(), /CHANGES NEEDED[\s\S]*Next: `\/pb:build \[direction\]` for the 1 open finding, or `\/pb:commit` anyway/);
 });
 
+test("build: a full review that never reported leaves the change owing one: the next pb_done reviews again", async () => {
+  process.env.MOCK_REVIEW = "silent";
+  const t = setup();
+  await planAndLock(t, async (text, tool) => {
+    if (!text.startsWith("[pb:build")) return;
+    await tool("write", { path: "src/order.mjs", content: CANCEL_IMPLEMENTATION });
+    const done = await tool("pb_done", {});
+    assert.match(done.text, /recorded no verdict and order-cancel still owes a full review/);
+    assert.match(done.text, /Stop here/);
+  });
+  assert.equal(t.state("order-cancel", "findings.json").verdict, "NO VERDICT");
+  // What the human is told matches what pb will do: nothing here reads as a finished review.
+  await t.run("status");
+  assert.match(t.lastPost(), /NO VERDICT/);
+  assert.match(t.lastPost(), /`pb_done` runs the review on the next green gate/);
+  assert.match(t.posts.at(-2) ?? "", /Next: `\/pb:build` so the builder calls it done again/, "the posted report says the same");
+
+  process.env.MOCK_REVIEW = "[]";
+  process.env.MOCK_BRIEF_OUT = path.join(t.workspace, "second-brief.txt");
+  const again = await t.tool("pb_done", {});
+  assert.match(again.text, /the review left nothing for you to fix/);
+  const brief = fs.readFileSync(path.join(t.workspace, "second-brief.txt"), "utf8");
+  assert.match(brief, /## Locked acceptance tests \(proven by pb\)/, "a full review, not a follow-up built on a review that never happened");
+  assert.doesNotMatch(brief, /checking a fix pass/);
+});
+
+test("build: after a full review that never reported, changed code still earns a full review, not a follow-up", async () => {
+  process.env.MOCK_REVIEW = "silent";
+  const t = setup();
+  await planAndLock(t, async (text, tool) => {
+    if (!text.startsWith("[pb:build")) return;
+    await tool("write", { path: "src/order.mjs", content: OPEN_PASS });
+    await tool("pb_done", {});
+    await tool("edit", { path: "src/order.mjs", edits: [{ oldText: "  const next", newText: "  // a note added after the silence\n  const next" }] });
+    process.env.MOCK_REVIEW = "[]";
+    process.env.MOCK_BRIEF_OUT = path.join(t.workspace, "second-brief.txt");
+    await tool("pb_done", {});
+  });
+  // A follow-up here would check the new line against a review that never judged anything, and could hand a PASS to
+  // a change no reviewer has ever read.
+  const brief = fs.readFileSync(path.join(t.workspace, "second-brief.txt"), "utf8");
+  assert.doesNotMatch(brief, /checking a fix pass/);
+  assert.match(brief, /## The change \(its diff from the base\)/);
+});
+
+test("build: a follow-up that never reported keeps the baseline, so the next one still sees the fix it missed", async () => {
+  process.env.MOCK_REVIEW = JSON.stringify([FINDING]);
+  process.env.MOCK_FOLLOW_UP = "silent";
+  const t = setup();
+  const replies: ToolResult[] = [];
+  await planAndLock(t, async (text, tool) => {
+    if (!text.startsWith("[pb:build")) return;
+    await tool("write", { path: "src/order.mjs", content: OPEN_PASS });
+    replies.push(await tool("pb_done", {})); // the full review sends finding 1 back
+    await tool("edit", { path: "src/order.mjs", edits: [{ oldText: "  const next", newText: "  const firstFix = 1;\n  const next" }] });
+    replies.push(await tool("pb_done", {})); // the follow-up that should have checked it says nothing
+    process.env.MOCK_FOLLOW_UP = JSON.stringify({ results: [{ id: 1, fixed: true, why: "guarded" }], findings: [] });
+    process.env.MOCK_BRIEF_OUT = path.join(t.workspace, "second-follow-up.txt");
+    await tool("edit", { path: "src/order.mjs", edits: [{ oldText: "  const firstFix", newText: "  const secondFix = 1;\n  const firstFix" }] });
+    replies.push(await tool("pb_done", {})); // and is asked again, over both fixes
+  });
+  assert.match(replies[1].text, /The follow-up reviewer never reported/);
+  assert.match(replies[2].text, /found nothing still open/);
+  // The unchecked fix is still in the next review's fix diff: a silence advanced nothing.
+  const brief = fs.readFileSync(path.join(t.workspace, "second-follow-up.txt"), "utf8");
+  const fixes = brief.slice(brief.indexOf("## The fixes"), brief.indexOf("## The whole change"));
+  assert.match(fixes, /\+  const firstFix = 1;/, "the diff starts where a reviewer last judged");
+  assert.match(fixes, /\+  const secondFix = 1;/);
+  assert.equal(t.state("order-cancel", "findings.json").verdict, "PASS");
+});
+
 test("build: /pb:build 'keep the API' starts one more pass whose first instruction carries the brief, the findings and the escaped direction", async () => {
   process.env.MOCK_REVIEW = JSON.stringify([FINDING]);
   process.env.MOCK_FOLLOW_UP = JSON.stringify({ results: [{ id: 1, fixed: false, why: "still cancels twice" }], findings: [] });
@@ -548,6 +619,62 @@ test("status: a build paused by the follow-up review says so and names /pb:build
   assert.match(t.lastPost(), /^Gate: GREEN/m);
   assert.match(t.lastPost(), /Findings: 1 \(1 open\)/);
   assert.match(t.lastPost(), /Next: `\/pb:build \[direction\]` for the 1 open finding, or `\/pb:commit` anyway\./);
+});
+
+test("build: Esc mid-follow-up advances nothing, so the retry still checks the fix it was shown", async () => {
+  // The stop must not read as an answer: a follow-up interrupted halfway leaves the baseline where it was, or the
+  // next pass would diff from a review that never reported and check nothing.
+  process.env.MOCK_REVIEW = JSON.stringify([FINDING]);
+  process.env.MOCK_FOLLOW_UP = JSON.stringify({ results: [{ id: 1, fixed: true, why: "guarded" }], findings: [] });
+  const t = setup();
+  const replies: ToolResult[] = [];
+  let before = "";
+  let after = "";
+  await planAndLock(t, async (text, tool) => {
+    if (!text.startsWith("[pb:build")) return;
+    await tool("write", { path: "src/order.mjs", content: OPEN_PASS });
+    await tool("pb_done", {}); // the full review sends finding 1 back
+    await tool("edit", { path: "src/order.mjs", edits: [{ oldText: "  const next", newText: "  const firstFix = 1;\n  const next" }] });
+    before = JSON.stringify(t.state("order-cancel", "findings.json").reviewedSnapshots);
+    process.env.MOCK_REVIEW_HOLD_MS = "1500";
+    const stop = new AbortController();
+    const reviewing = tool("pb_done", {}, stop.signal);
+    await until(() => reviews(t) > 1);
+    stop.abort();
+    replies.push(await reviewing);
+    after = JSON.stringify(t.state("order-cancel", "findings.json").reviewedSnapshots);
+    delete process.env.MOCK_REVIEW_HOLD_MS;
+    process.env.MOCK_BRIEF_OUT = path.join(t.workspace, "retry-follow-up.txt");
+    replies.push(await tool("pb_done", {}));
+  });
+  assert.match(replies[0].text, /stopped/);
+  assert.equal(after, before, "the interrupted follow-up moved nothing");
+  assert.match(replies[1].text, /found nothing still open/);
+  const brief = fs.readFileSync(path.join(t.workspace, "retry-follow-up.txt"), "utf8");
+  assert.match(brief.slice(brief.indexOf("## The fixes")), /\+  const firstFix = 1;/, "the retry is shown the fix the interrupted review never saw");
+  assert.equal(t.state("order-cancel", "findings.json").verdict, "PASS");
+});
+
+test("build: a review recorded while pb was reviewing is kept, not overwritten by the pass that was already running", async () => {
+  // pb merges a follow-up into what was on disk when the pass started, so a review that lands mid-run — the human's
+  // own pass, another build's report — must stand, or the verdict answers bytes that no longer exist.
+  process.env.MOCK_REVIEW = "[]";
+  process.env.MOCK_REVIEW_HOLD_MS = "1200";
+  const t = setup();
+  const human = { at: "2020-01-01T00:00:00.000Z", verdict: "CHANGES NEEDED", gateOk: true, reviewedSnapshots: {}, findings: [{ id: 1, priority: "P1", kind: "bug", title: "written by a pass the human asked for", detail: "still open", status: "open" }] };
+  const replies: ToolResult[] = [];
+  await planAndLock(t, async (text, tool) => {
+    if (!text.startsWith("[pb:build")) return;
+    await tool("write", { path: "src/order.mjs", content: CANCEL_IMPLEMENTATION });
+    const reviewing = tool("pb_done", {});
+    await until(() => reviews(t) > 0);
+    fs.writeFileSync(path.join(t.repo, ".pi/pb/changes/order-cancel/findings.json"), JSON.stringify(human));
+    replies.push(await reviewing);
+  });
+  assert.match(replies[0].text, /A review of order-cancel was recorded while pb was reviewing, so pb kept that one/);
+  assert.deepEqual(t.state("order-cancel", "findings.json"), human, "the review that landed stands, unchanged");
+  await t.run("status");
+  assert.match(t.lastPost(), /CHANGES NEEDED/, "and that is what the human is told the change stands at");
 });
 
 test("build: the review found the tree green, but another session took the build while it ran, so pb_done writes nothing", async () => {

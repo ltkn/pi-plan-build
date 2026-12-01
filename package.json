@@ -1,7 +1,7 @@
 {
   "name": "pi-plan-build",
   "version": "2.0.0",
-  "description": "Plan → lock → build → review for the Pi coding agent: the plan ends in locked acceptance tests, pb runs the gate, and a fresh adversarial reviewer's claims are checked by probes.",
+  "description": "Plan → lock → build → review for the Pi coding agent: the plan ends in locked acceptance tests, pb runs the gate, and a fresh adversarial reviewer's findings go back to the builder to fix.",
   "type": "module",
   "license": "MIT",
   "keywords": [

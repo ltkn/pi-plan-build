@@ -13,7 +13,7 @@ import { type Config, readConfig } from "./config.ts";
 import { type GateResult, changedCommandInputs, gateJudgesTree, gateReport, humanOnly, runGate } from "./gate.ts";
 import { capText, safeLine } from "./markdown.ts";
 import { type BuildStage, builderPrompt, compactionSummary, findingsTask } from "./prompts.ts";
-import { finalReport, findingsForBuilder, openBlocking, sentOpen, verdictOf } from "./report.ts";
+import { finalReport, findingsForBuilder, hasJudgedBaseline, openBlocking, reviewJudged, sentOpen, verdictOf } from "./report.ts";
 import { mergeFollowUp, runReviewer } from "./review.ts";
 import { Type } from "./schema.ts";
 import { activeChange, changeRepos, cmd, hasRole, post, requireRole, sessionOf, workspaceSiblings } from "./session.ts";
@@ -90,10 +90,10 @@ export function registerBuild(pi: ExtensionAPI) {
       // The findings are part of the first message, not something the builder has to remember: a fix pass often
       // runs in a session that never saw the one that earned them.
       const review = readReview(ctx.cwd, active.name);
-      const open = review?.gateOk ? findingsForBuilder(review.findings, lock) : { items: [], rest: 0 };
+      const open = hasJudgedBaseline(review) ? findingsForBuilder(review.findings, lock) : { items: [], rest: 0 };
       // This pass is now the one that was sent these findings: the follow-up review, the compaction summary and
       // the report all read that fact back from the review, so it is written here rather than recomputed.
-      if (review?.gateOk && open.items.length && (review.sent ?? []).join() !== open.items.map((f) => f.id).join())
+      if (hasJudgedBaseline(review) && open.items.length && (review.sent ?? []).join() !== open.items.map((f) => f.id).join())
         writeReview(ctx.cwd, active.name, { ...review, sent: open.items.map((f) => f.id) }, humanAuthority(session));
       const prompt = builderPrompt({
         lock,
@@ -284,13 +284,12 @@ export function registerBuild(pi: ExtensionAPI) {
     });
     const gate = readGate(ctx.cwd, change.name);
     const review = readReview(ctx.cwd, change.name);
-    // The same list the builder was handed, rebuilt from the state: a compacted session must not be told to
-    // fix something it was never given, or left holding a pass it no longer owes.
     // What this pass owes, read back from the hand-off record: a compacted session must not be told to fix
     // something it was never given, or left holding a pass it no longer owes.
-    const owed = review?.gateOk ? sentOpen(review, change.lock) : [];
-    const open = review?.gateOk ? findingsForBuilder(review.findings, change.lock) : { items: [], rest: 0 };
-    const stage: BuildStage = !review?.gateOk ? "building" : owed.length ? "fixing" : "checked";
+    const owedSoFar = hasJudgedBaseline(review);
+    const owed = owedSoFar ? sentOpen(review, change.lock) : [];
+    const open = owedSoFar ? findingsForBuilder(review.findings, change.lock) : { items: [], rest: 0 };
+    const stage: BuildStage = !owedSoFar ? "building" : owed.length ? "fixing" : "checked";
     const summary = compactionSummary({
       lock: change.lock,
       changed: changed.slice(0, 200),
@@ -323,15 +322,20 @@ async function afterGreenGate(
   const session = sessionOf(ctx);
   const repos = changeRepos(ctx.cwd, o.lock);
   const prior = readReview(ctx.cwd, o.name);
+  // The review that last judged this change, with the tree it judged: it decides which pass this gate owes, what
+  // the builder was sent, and where a follow-up's diff starts. A review that said nothing never moves any of that.
+  const judged = hasJudgedBaseline(prior) ? prior : undefined;
   const status = (t?: string) => ctx.ui.setStatus("pb", t === undefined ? undefined : `pb · ${t}`);
-  if (prior?.gateOk && treesUnchanged(repos.map(({ repo }) => repo), prior.reviewedSnapshots)) {
+  // pb spends a review once per tree: a review that stood on these exact bytes needs no second pass, and one that
+  // said nothing stands on nothing, however few bytes have moved since.
+  if (reviewJudged(prior) && treesUnchanged(repos.map(({ repo }) => repo), prior.reviewedSnapshots)) {
     post(pi, finalReport(ctx.cwd, o.name));
     return text("The gate is green and these exact bytes are already reviewed: pb's report stands and pb will not judge them twice. The human decides what is next. Stop here.", true);
   }
-  const followUp = !!prior?.gateOk;
+  const followUp = !!judged;
   // What the builder was actually sent, read back from the record of the hand-off: a finding it never received
   // (a P2, a question about the contract, one over the cap) is neither this pass's to fix nor the follow-up's to judge.
-  const handed = followUp ? sentOpen(prior!, o.lock) : [];
+  const handed = judged ? sentOpen(judged, o.lock) : [];
   const run = await runReviewer({
     cwd: ctx.cwd,
     config: o.config,
@@ -343,7 +347,7 @@ async function afterGreenGate(
     gate: gateReport(o.gate),
     repos,
     snapshots: o.gate.snapshots,
-    ...(followUp ? { check: { findings: handed, from: prior!.reviewedSnapshots } } : {}),
+    ...(judged ? { check: { findings: handed, from: judged.reviewedSnapshots } } : {}),
     sessionDir: path.join(changeDir(ctx.cwd, o.name), "sessions"),
     signal: o.signal,
     onActivity: (line) => status(`review · ${line}`),
@@ -353,28 +357,46 @@ async function afterGreenGate(
     ctx.ui.notify("The review was stopped before it reported: pb kept the green gate and recorded no review.", "warning");
     return text("The human stopped the review. pb kept the green gate and recorded nothing — call pb_done again only when asked to. Stop here.", true);
   }
-  const merged = followUp ? mergeFollowUp(prior!.findings, handed, run) : { findings: run.findings, results: run.results };
+  const merged = judged ? mergeFollowUp(judged.findings, handed, run) : { findings: run.findings, results: run.results };
   // The full review's findings go back to the builder now; a follow-up review's do not, so one `/pb:build` means
   // one fix pass and the human is the one who decides whether to go again.
   const open = followUp ? { items: handed.filter((f) => merged.findings.some((m) => m.id === f.id && m.status === "open")), rest: 0 } : findingsForBuilder(merged.findings, o.lock);
-  const sent = followUp ? prior!.sent ?? [] : open.items.map((f) => f.id);
-  const state: ReviewState = {
-    at: now(),
-    verdict: verdictOf({ reported: run.reported, gateOk: true, findings: merged.findings, lock: o.lock }),
-    gateOk: true,
-    reviewedSnapshots: o.gate.snapshots,
-    findings: merged.findings,
-    ...(sent.length ? { sent } : {}),
-    ...(followUp ? { followUp: { at: now(), results: merged.results } } : {}),
-  };
-  let recorded = false;
+  const sent = judged ? judged.sent ?? [] : open.items.map((f) => f.id);
+  // A reviewer that never reported judged nothing, and that must not become the baseline: a full review records the
+  // silence and leaves the change owing one (no findings, nothing sent), and a follow-up leaves the last review that
+  // judged untouched — its snapshots are where the next follow-up must still diff from, or a fix pass could be
+  // checked past, as if a review that said nothing had looked at it.
+  const state: ReviewState = !run.reported
+    ? judged
+      ? { ...judged, at: now(), verdict: "NO VERDICT" }
+      : { at: now(), verdict: "NO VERDICT", gateOk: true, reviewedSnapshots: {}, findings: [] }
+    : {
+        at: now(),
+        verdict: verdictOf({ reported: true, gateOk: true, findings: merged.findings, lock: o.lock }),
+        gateOk: true,
+        reviewedSnapshots: o.gate.snapshots,
+        findings: merged.findings,
+        ...(sent.length ? { sent } : {}),
+        ...(judged ? { followUp: { at: now(), results: merged.results } } : {}),
+      };
+  // What is on disk now is what this state was merged from: if a review was recorded while the reviewer worked —
+  // the human's own pass, another build's report — that one stands and this one is dropped rather than rewritten
+  // over it, since it answers bytes that may no longer be there.
+  const overtaken = JSON.stringify(readReview(ctx.cwd, o.name)) !== JSON.stringify(prior);
+  let recorded = !overtaken;
   try {
-    writeReview(ctx.cwd, o.name, state, buildAuthority(readActive(ctx.cwd), session));
-    recorded = true;
+    if (recorded) writeReview(ctx.cwd, o.name, state, buildAuthority(readActive(ctx.cwd), session));
   } catch {
     // Ownership moved while the reviewer worked: the other session's pb_done owns the next verdict.
+    recorded = false;
   }
-  if (!recorded) return text(`Another session took the build of ${o.name} while pb was reviewing, so pb recorded nothing. Stop here.`, true);
+  if (!recorded)
+    return text(
+      overtaken
+        ? `A review of ${o.name} was recorded while pb was reviewing, so pb kept that one and recorded nothing. Call pb_done again to judge the change against it. Stop here.`
+        : `Another session took the build of ${o.name} while pb was reviewing, so pb recorded nothing. Stop here.`,
+      true,
+    );
   appendLog(ctx.cwd, {
     type: "review",
     change: o.name,
@@ -386,14 +408,19 @@ async function afterGreenGate(
     outputTokens: run.outputTokens,
   });
   const stillOpen = openBlocking(merged.findings, o.lock);
-  if (!followUp && open.items.length) return text(findingsTask({ name: o.name, findings: open.items, rest: open.rest }));
+  if (!followUp && run.reported && open.items.length) return text(findingsTask({ name: o.name, findings: open.items, rest: open.rest }));
   post(pi, [finalReport(ctx.cwd, o.name), ...(run.missing ? ["", run.missing] : [])].join("\n"));
   const left = stillOpen.length;
-  const ending = followUp
-    ? left
-      ? `The follow-up review left ${left} P0/P1 finding${left === 1 ? "" : "s"} open, so the verdict is CHANGES NEEDED and the build pauses for the human: \`/${cmd("build")} [direction]\` sends one more pass, \`/${cmd("undo")}\` puts the change back, \`/${cmd("commit")}\` ships it anyway. Stop here.`
-      : `The gate is green, the follow-up review found nothing still open, and pb posted the report for the human.${run.missing ? ` ${run.missing}` : ""} Stop here.`
-    : `The gate is green and the review left nothing for you to fix: pb posted the report for the human.${run.missing ? ` ${run.missing}` : ""} Stop here.`;
+  const pause = `\`/${cmd("build")} [direction]\` sends one more pass, \`/${cmd("undo")}\` puts the change back, \`/${cmd("commit")}\` ships it anyway.`;
+  const ending = !run.reported
+    ? followUp
+      ? `The follow-up reviewer never reported, so pb kept the last review's answers and recorded no verdict. The human decides what is next: ${pause} Stop here.`
+      : `The reviewer never reported, so pb recorded no verdict and ${o.name} still owes a full review. The human decides what is next: \`/${cmd("build")}\` has the builder call it done again, \`/${cmd("review")}\` runs a pass of their own. Stop here.`
+    : followUp
+      ? left
+        ? `The follow-up review left ${left} P0/P1 finding${left === 1 ? "" : "s"} open, so the verdict is CHANGES NEEDED and the build pauses for the human: ${pause}`
+        : `The gate is green, the follow-up review found nothing still open, and pb posted the report for the human. Stop here.`
+      : `The gate is green and the review left nothing for you to fix: pb posted the report for the human. Stop here.`;
   return text(ending, true);
 }
 

@@ -70,6 +70,22 @@ export function currentVerdict(review: ReviewState, gateOk: boolean, lock: Lock 
   return verdictOf({ reported: true, gateOk, findings: review.findings, lock });
 }
 
+/**
+ * Whether this record is itself a judgement of the change it recorded: one taken against a red gate proved nothing,
+ * and one whose reviewer never reported is a silence, not a judgement. Only a judgement may stand as the answer to
+ * those bytes, which is the single thing that lets `pb_done` send a builder away without reviewing them again.
+ */
+export const reviewJudged = (review: ReviewState | undefined): review is ReviewState => !!review?.gateOk && review.verdict !== "NO VERDICT";
+
+/**
+ * Whether a reviewer has ever judged this change. `reviewedSnapshots` is only ever advanced by a review that
+ * reported — a full review, a follow-up, or `/pb:review` — so a silence leaves the baseline where it was and a fix
+ * pass can never be checked past it, as if a reviewer that said nothing had looked at the code. Which pass the next
+ * green gate owes, what a builder is sent, and what a compaction summary says the session owes all read this rule.
+ */
+export const hasJudgedBaseline = (review: ReviewState | undefined): review is ReviewState =>
+  !!review?.gateOk && Object.keys(review.reviewedSnapshots).length > 0;
+
 export function finalReport(cwd: string, name: string): string {
   const lock = readLock(cwd, name);
   if (!lock) return `**pb · ${name}**: its lock is missing.`;
@@ -103,7 +119,7 @@ export function finalReport(cwd: string, name: string): string {
   if (gate.assumed?.length) lines.push("", `The builder assumed: ${gate.assumed.map(safeLine).join("; ")}.`);
   if (contract.length)
     lines.push("", `Your call — ${contract.length === 1 ? "this finding questions" : "these findings question"} the locked contract: ${contract.map((f) => `${f.id} (${safeLine(f.file ?? "")})`).join(", ")}. If you agree, \`/${cmd("build")}\` has the builder propose the change to the locked file with pb_lock_change, and you decide it; if not, the contract stands.`);
-  const next = !gateOk ? `\`/${cmd("build")}\` to go on` : owed.length ? `\`/${cmd("build")} [direction]\` for the ${owed.length} open finding${owed.length === 1 ? "" : "s"}${owed.length > MAX_FINDINGS_FOR_BUILDER ? ` (a pass takes ${MAX_FINDINGS_FOR_BUILDER} at most)` : ""}, or \`/${cmd("commit")}\` anyway` : `\`/${cmd("commit")}\``;
+  const next = !gateOk ? `\`/${cmd("build")}\` to go on` : !hasJudgedBaseline(review) ? `\`/${cmd("build")}\` so the builder calls it done again — pb runs the review once more, or \`/${cmd("review")}\` for a pass of your own` : owed.length ? `\`/${cmd("build")} [direction]\` for the ${owed.length} open finding${owed.length === 1 ? "" : "s"}${owed.length > MAX_FINDINGS_FOR_BUILDER ? ` (a pass takes ${MAX_FINDINGS_FOR_BUILDER} at most)` : ""}, or \`/${cmd("commit")}\` anyway` : `\`/${cmd("commit")}\``;
   lines.push("", `Next: ${next}.`);
   return lines.join("\n");
 }

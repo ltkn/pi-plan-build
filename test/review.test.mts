@@ -42,6 +42,26 @@ test("test reports: a parsed failure is red even when the runner exits 0", () =>
   assert.equal(testsFailed({ ok: false }), true);
 });
 
+test("review: a report that doesn't parse is no report, never a clean PASS", async () => {
+  // report_findings happens with findings: "x": a full review that "reported" nothing readable must not read as a
+  // review that found nothing, or a reviewer whose output pb can't parse would be the cheapest possible PASS.
+  process.env.MOCK_REVIEW = '"x"';
+  const t = setup();
+  await planAndLock(t, build());
+  assert.equal(t.state("order-cancel", "findings.json").verdict, "NO VERDICT");
+  assert.match(t.lastPost(), /The reviewer never reported/);
+});
+
+test("review: a report pb can't read is no report, so there is no verdict", async () => {
+  // report_findings happens with findings: "x". A call that happened is not a report: reading it as an empty list
+  // would make an unparseable review the cheapest possible PASS.
+  process.env.MOCK_REVIEW = '"x"';
+  const t = setup();
+  await planAndLock(t, build());
+  assert.equal(t.state("order-cancel", "findings.json").verdict, "NO VERDICT");
+  assert.match(t.lastPost(), /The reviewer never reported, so there is no verdict\./);
+});
+
 test("review: a reviewer that never reports gives no verdict, and a red gate is never PASS", async () => {
   process.env.MOCK_REVIEW = "silent";
   const t = setup();
@@ -53,6 +73,26 @@ test("review: a reviewer that never reports gives no verdict, and a red gate is 
   t.write("src/order.mjs", "export function cancel(order) { return order; }\n");
   await t.run("review");
   assert.equal(t.state("order-cancel", "findings.json").verdict, "UNVERIFIED");
+});
+
+test("review: a pass the human asked for that never reported leaves no baseline for a follow-up to lean on", async () => {
+  // A human's /pb:review whose reviewer dies must not record a tree as judged: the next green gate would otherwise
+  // "follow up" on a review that never happened and hand a PASS to a change nobody read.
+  process.env.MOCK_REVIEW = "silent";
+  const t = setup();
+  await planAndLock(t, async (text, tool) => {
+    if (!text.startsWith("[pb:build")) return;
+    await tool("write", { path: "src/order.mjs", content: SOURCE });
+  });
+  await t.run("review");
+  assert.equal(t.state("order-cancel", "findings.json").verdict, "NO VERDICT");
+  process.env.MOCK_REVIEW = "[]";
+  process.env.MOCK_BRIEF_OUT = path.join(t.workspace, "built-brief.txt");
+  const done = await t.tool("pb_done", {});
+  assert.match(done.text, /the review left nothing for you to fix/);
+  const brief = fs.readFileSync(path.join(t.workspace, "built-brief.txt"), "utf8");
+  assert.doesNotMatch(brief, /checking a fix pass/);
+  assert.match(brief, /## Locked acceptance tests \(proven by pb\)/);
 });
 
 test("review: the reviewer gets read tools and report_findings, never a shell, and a brief with the locked tests and the diff", async () => {
