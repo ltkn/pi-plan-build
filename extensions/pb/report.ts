@@ -86,6 +86,16 @@ export const reviewJudged = (review: ReviewState | undefined): review is ReviewS
 export const hasJudgedBaseline = (review: ReviewState | undefined): review is ReviewState =>
   !!review?.gateOk && Object.keys(review.reviewedSnapshots).length > 0;
 
+/**
+ * What a review that never reported leaves behind. The last review that judged stays as it was — its findings,
+ * its baseline, the findings a builder was sent — and only the verdict and the time say that a pass happened and
+ * said nothing; with nothing judged yet there is nothing to keep, and the silence records no baseline. A pass
+ * that failed changes nothing that a report established, which is the one rule both `pb_done` and `/pb:review`
+ * follow.
+ */
+export const silenceOf = (prior: ReviewState | undefined, gateOk: boolean, at: string): ReviewState =>
+  hasJudgedBaseline(prior) ? { ...prior, at, verdict: "NO VERDICT" } : { at, verdict: "NO VERDICT", gateOk, reviewedSnapshots: {}, findings: [] };
+
 export function finalReport(cwd: string, name: string): string {
   const lock = readLock(cwd, name);
   if (!lock) return `**pb · ${name}**: its lock is missing.`;

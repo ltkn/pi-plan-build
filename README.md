@@ -27,7 +27,7 @@ between the agent and "done":
    diff and says, finding by finding, whether it is actually fixed, and reports anything the fixes broke. A
    fix counts on that answer, never on the builder's word. Anything still open means `CHANGES NEEDED` and the
    build pauses for you: `/pb:build your direction` sends one more pass. A review counts only when its report
-   reaches pb — a reviewer that says nothing pb can read leaves `NO VERDICT` and the change still owes that
+   reaches pb and every entry of it reads — a reviewer that says nothing pb can read leaves `NO VERDICT` and the change still owes that
    review, so nothing passes on a review that never happened.
 6. **Commit.** You see the files and the message; pb commits only after you confirm.
 

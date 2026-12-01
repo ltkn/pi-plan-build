@@ -499,12 +499,9 @@ test("config: maxReviewSteps is a whole number in the range the reviewer needs",
   }
 });
 
-test("findings: what doesn't parse is dropped, the rest is sanitized and numbered most severe first", () => {
+test("findings: one entry that doesn't read voids the report; what does read is sanitized and numbered most severe first", () => {
   const findings = parseFindings({
     findings: [
-      { priority: "P3", kind: "bug", title: "nit", detail: "x" },
-      { priority: "P2", kind: "smell", title: "x", detail: "x" },
-      { priority: "P1", kind: "bug", title: "", detail: "x" },
       { priority: "P2", kind: "gap", title: "untested <!<!---->-- path\u0007", detail: "test it" },
       { priority: "P0", kind: "bug", title: "data loss", detail: "guard it", line: 1.5 },
     ],
@@ -513,6 +510,14 @@ test("findings: what doesn't parse is dropped, the rest is sanitized and numbere
   assert.equal(findings[1].title.includes("<!--") || findings[1].title.includes("\u0007"), false, "sanitized before it is stored");
   assert.equal(findings[0].line, undefined, "a line that isn't a whole number is dropped, not rounded");
   assert.equal(parseFindings({ notFindings: [] }), undefined);
+  // The dropped entry might be the P0 the reviewer spelled wrongly, so a half-readable report is no report at all.
+  for (const bad of [
+    { priority: "P3", kind: "bug", title: "nit", detail: "x" },
+    { priority: "P2", kind: "smell", title: "x", detail: "x" },
+    { priority: "P1", kind: "bug", title: "", detail: "x" },
+    "an entry that isn't a finding",
+  ])
+    assert.equal(parseFindings({ findings: [{ priority: "P1", kind: "bug", title: "a real one", detail: "guard it" }, bad] }), undefined, `a report with ${JSON.stringify(bad)} is unreadable`);
 });
 
 test("findings: a finding's own text can't inject instructions into the builder's prompt", () => {

@@ -13,7 +13,7 @@ import { type Config, readConfig } from "./config.ts";
 import { type GateResult, changedCommandInputs, gateJudgesTree, gateReport, humanOnly, runGate } from "./gate.ts";
 import { capText, safeLine } from "./markdown.ts";
 import { type BuildStage, builderPrompt, compactionSummary, findingsTask } from "./prompts.ts";
-import { finalReport, findingsForBuilder, hasJudgedBaseline, openBlocking, reviewJudged, sentOpen, verdictOf } from "./report.ts";
+import { finalReport, findingsForBuilder, hasJudgedBaseline, openBlocking, reviewJudged, sentOpen, silenceOf, verdictOf } from "./report.ts";
 import { mergeFollowUp, runReviewer } from "./review.ts";
 import { Type } from "./schema.ts";
 import { activeChange, changeRepos, cmd, hasRole, post, requireRole, sessionOf, workspaceSiblings } from "./session.ts";
@@ -362,15 +362,11 @@ async function afterGreenGate(
   // one fix pass and the human is the one who decides whether to go again.
   const open = followUp ? { items: handed.filter((f) => merged.findings.some((m) => m.id === f.id && m.status === "open")), rest: 0 } : findingsForBuilder(merged.findings, o.lock);
   const sent = judged ? judged.sent ?? [] : open.items.map((f) => f.id);
-  // A reviewer that never reported judged nothing, and that must not become the baseline: a full review records the
-  // silence and leaves the change owing one (no findings, nothing sent), and a follow-up leaves the last review that
-  // judged untouched — its snapshots are where the next follow-up must still diff from, or a fix pass could be
-  // checked past, as if a review that said nothing had looked at it.
-  const state: ReviewState = !run.reported
-    ? judged
-      ? { ...judged, at: now(), verdict: "NO VERDICT" }
-      : { at: now(), verdict: "NO VERDICT", gateOk: true, reviewedSnapshots: {}, findings: [] }
-    : {
+  // A reviewer that never reported judged nothing, and that must not become the baseline: what is left behind is
+  // the rule in `silenceOf` — the last review that judged keeps its findings, its hand-off and the tree it judged,
+  // so a fix pass can never be checked past a review that said nothing.
+  const state: ReviewState = run.reported
+    ? {
         at: now(),
         verdict: verdictOf({ reported: true, gateOk: true, findings: merged.findings, lock: o.lock }),
         gateOk: true,
@@ -378,7 +374,8 @@ async function afterGreenGate(
         findings: merged.findings,
         ...(sent.length ? { sent } : {}),
         ...(judged ? { followUp: { at: now(), results: merged.results } } : {}),
-      };
+      }
+    : silenceOf(prior, true, now());
   // What is on disk now is what this state was merged from: if a review was recorded while the reviewer worked —
   // the human's own pass, another build's report — that one stands and this one is dropped rather than rewritten
   // over it, since it answers bytes that may no longer be there.
@@ -393,7 +390,7 @@ async function afterGreenGate(
   if (!recorded)
     return text(
       overtaken
-        ? `A review of ${o.name} was recorded while pb was reviewing, so pb kept that one and recorded nothing. Call pb_done again to judge the change against it. Stop here.`
+        ? `A review of ${o.name} was recorded while pb was reviewing, so pb kept that one and recorded nothing. The human decides what is next: \`/${cmd("build")}\` has the builder call it done again, \`/${cmd("review")}\` runs a pass of their own. Stop here.`
         : `Another session took the build of ${o.name} while pb was reviewing, so pb recorded nothing. Stop here.`,
       true,
     );

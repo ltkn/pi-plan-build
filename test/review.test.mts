@@ -187,21 +187,31 @@ test("review: the brief names the budget the reviewer has", async () => {
 
 const finding = (over: Partial<Finding>): Finding => ({ id: 1, priority: "P1", kind: "bug", title: "a title", detail: "a detail", status: "open", ...over });
 
-test("review: a follow-up report that isn't shaped right is dropped whole, and a duplicate id counts once", () => {
+test("review: a follow-up report is read whole or not at all, and a duplicate id counts once", () => {
   assert.equal(parseFollowUp({ results: [] }), undefined, "a report with no findings list is not a report");
   assert.deepEqual(
     parseFollowUp({
       results: [
         { id: 1, fixed: true, why: "the guard is back" },
         { id: 1, fixed: false, why: "named twice" },
-        { id: "x", fixed: true, why: "an id that isn't a number" },
-        { id: 0, fixed: true, why: "no finding zero" },
-        { id: 2, fixed: "yes", why: "a verdict that isn't true or false" },
       ],
       findings: [],
     })!.results,
     [{ id: 1, fixed: true, why: "the guard is back" }],
+    "the same id answered twice keeps the first answer",
   );
+  // An answer pb can't read isn't an answer it can skip: the verdict for that finding would simply be missing.
+  for (const bad of [
+    { id: "x", fixed: true, why: "an id that isn't a number" },
+    { id: 0, fixed: true, why: "no finding zero" },
+    { id: 2, fixed: "yes", why: "a verdict that isn't true or false" },
+    "an entry that isn't an answer",
+  ])
+    assert.equal(
+      parseFollowUp({ results: [{ id: 1, fixed: true, why: "the guard is back" }, bad], findings: [] }),
+      undefined,
+      `a report holding ${JSON.stringify(bad)} is unreadable`,
+    );
 });
 
 test("review: the follow-up review marks only the findings the builder was sent, and appends what it reports new", () => {

@@ -14,12 +14,12 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 import { fileURLToPath } from "node:url";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
-import { type Finding, type FollowUpResult, type ReviewState, STATE_DIR, appendLog, buildAuthority, changeDir, humanAuthority, now, readActive, readGate, writeGate, writeReview } from "./change.ts";
+import { type Finding, type FollowUpResult, type ReviewState, STATE_DIR, appendLog, buildAuthority, changeDir, humanAuthority, now, readActive, readGate, readReview, writeGate, writeReview } from "./change.ts";
 import { type Config, readConfig } from "./config.ts";
 import { type GateRepo, type GateResult, gateJudgesTree, gateReport, runGate } from "./gate.ts";
 import { capText, safeLine, scrubSecrets } from "./markdown.ts";
 import { FOLLOW_UP_SYSTEM, REVIEW_PROMPT, REVIEWER_SYSTEM, followUpBrief, reviewBrief, reviewFinalTurn } from "./prompts.ts";
-import { finalReport, findingsReport, verdictOf } from "./report.ts";
+import { finalReport, findingsReport, openBlocking, silenceOf, verdictOf } from "./report.ts";
 import { FOLLOW_UP_TOOL, REPORT_TOOL } from "./review-tools.ts";
 import { runFresh } from "./runner.ts";
 import { activeChange, changeRepos, cmd, post, sessionOf, workspaceSiblings } from "./session.ts";
@@ -39,33 +39,52 @@ const RANK = { P0: 0, P1: 1, P2: 2 } as const;
 
 const isRecord = (v: unknown): v is Record<string, unknown> => !!v && typeof v === "object" && !Array.isArray(v);
 const str = (v: unknown, limit: number) => (typeof v === "string" && v.trim() ? scrubSecrets(safeLine(v)).slice(0, limit) : undefined);
+
+/** One entry of the reviewer's findings list, or nothing when it isn't a finding. Text is sanitized, never guessed at. */
+function findingEntry(f: unknown): Finding | undefined {
+  if (!isRecord(f)) return undefined;
+  const priority = f.priority === "P0" || f.priority === "P1" || f.priority === "P2" ? f.priority : undefined;
+  const kind = f.kind === "bug" || f.kind === "gap" ? f.kind : undefined;
+  const title = str(f.title, 600);
+  const detail = str(f.detail, 1200);
+  if (!priority || !kind || !title || !detail) return undefined;
+  return {
+    id: 0,
+    priority,
+    kind,
+    ...(str(f.file, 300) ? { file: str(f.file, 300) } : {}),
+    ...(typeof f.line === "number" && Number.isInteger(f.line) && f.line > 0 ? { line: f.line } : {}),
+    title,
+    detail,
+    status: "open",
+  };
+}
+
+/**
+ * The reviewer's findings list, numbered most severe first. Every entry has to read: one that doesn't decode makes
+ * the whole report unreadable, because the entry pb would have dropped might be the P0 the reviewer spelled
+ * wrongly — a report that half-parses is not a report that found less. Past `MAX_FINDINGS` the list is out of scope
+ * for the report, which bounds a run's work; it is not a parse rule.
+ */
 const findingsOf = (v: unknown): Finding[] | undefined => {
   if (!Array.isArray(v)) return undefined;
-  const out: Finding[] = [];
-  for (const f of v.slice(0, MAX_FINDINGS)) {
-    if (!isRecord(f)) continue;
-    const priority = f.priority === "P0" || f.priority === "P1" || f.priority === "P2" ? f.priority : undefined;
-    const kind = f.kind === "bug" || f.kind === "gap" ? f.kind : undefined;
-    const title = str(f.title, 600);
-    const detail = str(f.detail, 1200);
-    if (!priority || !kind || !title || !detail) continue;
-    out.push({
-      id: 0,
-      priority,
-      kind,
-      ...(str(f.file, 300) ? { file: str(f.file, 300) } : {}),
-      ...(typeof f.line === "number" && Number.isInteger(f.line) && f.line > 0 ? { line: f.line } : {}),
-      title,
-      detail,
-      status: "open",
-    });
-  }
-  return out.sort((a, b) => RANK[a.priority] - RANK[b.priority]).map((f, i) => ({ ...f, id: i + 1 }));
+  const entries = v.slice(0, MAX_FINDINGS).map(findingEntry);
+  if (entries.some((f) => !f)) return undefined;
+  return entries
+    .filter((f): f is Finding => !!f)
+    .sort((a, b) => RANK[a.priority] - RANK[b.priority])
+    .map((f, i) => ({ ...f, id: i + 1 }));
 };
 
-/** The reviewer's report_findings call, validated field by field: what doesn't parse is dropped, never guessed. */
+/** The reviewer's report_findings call: every entry has to read, or there is no report to read. */
 export function parseFindings(raw: unknown): Finding[] | undefined {
   return isRecord(raw) ? findingsOf(raw.findings) : undefined;
+}
+
+/** One entry of the follow-up's results list: whether one finding id is fixed, and the reviewer's reason. */
+function resultEntry(r: unknown): FollowUpResult | undefined {
+  if (!isRecord(r) || !Number.isInteger(r.id) || (r.id as number) < 1 || typeof r.fixed !== "boolean") return undefined;
+  return { id: r.id as number, fixed: r.fixed, why: str(r.why, 400) ?? "the reviewer gave no reason" };
 }
 
 /** The full review's report. `reported` hinges on this: a call whose `findings` isn't a list is no report, not an empty one. */
@@ -75,21 +94,19 @@ function parseReport(raw: unknown): { results: FollowUpResult[]; findings: Findi
 }
 
 /**
- * The follow-up reviewer's report: one verdict per finding id, plus new findings. A duplicate id is taken once
- * (first answer wins), and an id it was never given is kept here and dropped at the merge, which is where the
- * "only what it was sent" rule lives.
+ * The follow-up reviewer's report: one verdict per finding id, plus new findings. Every entry has to read, as in a
+ * full report — a half-parsed list of answers would let a verdict pb never got stand as one. A duplicate id is
+ * taken once (first answer wins), and an id it was never given is kept here and dropped at the merge, which is
+ * where the "only what it was sent" rule lives.
  */
 export function parseFollowUp(raw: unknown): { results: FollowUpResult[]; findings: Finding[] } | undefined {
   if (!isRecord(raw) || !Array.isArray(raw.results) || !Array.isArray(raw.findings)) return undefined;
   const findings = findingsOf(raw.findings);
   if (!findings) return undefined;
+  const entries = raw.results.slice(0, MAX_FINDINGS).map(resultEntry);
+  if (entries.some((r) => !r)) return undefined;
   const results: FollowUpResult[] = [];
-  for (const r of raw.results.slice(0, MAX_FINDINGS)) {
-    if (!isRecord(r) || !Number.isInteger(r.id) || (r.id as number) < 1 || typeof r.fixed !== "boolean") continue;
-    const id = r.id as number;
-    if (results.some((x) => x.id === id)) continue;
-    results.push({ id, fixed: r.fixed, why: str(r.why, 400) ?? "the reviewer gave no reason" });
-  }
+  for (const r of entries.filter((r): r is FollowUpResult => !!r)) if (!results.some((x) => x.id === r.id)) results.push(r);
   return { results, findings };
 }
 
@@ -288,15 +305,17 @@ export function registerReview(pi: ExtensionAPI) {
         return;
       }
 
-      const state: ReviewState = {
-        at: now(),
-        verdict: verdictOf({ reported: run.reported, gateOk: gate.ok, findings: run.findings, lock: change.lock }),
-        gateOk: gate.ok,
-        // Only a review that reported may leave a baseline behind: a silence must not become the tree a later
-        // follow-up diffs from, which would let a whole change pass on a review that never happened.
-        reviewedSnapshots: run.reported ? gate.snapshots : {},
-        findings: run.findings,
-      };
+      // What a silence leaves is the same rule `pb_done` follows: the review that judged stays, findings and
+      // hand-off and all, and only its verdict says a pass came and said nothing.
+      const state: ReviewState = run.reported
+        ? {
+            at: now(),
+            verdict: verdictOf({ reported: true, gateOk: gate.ok, findings: run.findings, lock: change.lock }),
+            gateOk: gate.ok,
+            reviewedSnapshots: gate.snapshots,
+            findings: run.findings,
+          }
+        : silenceOf(readReview(ctx.cwd, change.name), gate.ok, now());
       try {
         // A review the human asked for is recorded with the human's own authority, minted after the run: the
         // build's owner may have changed while the reviewer worked, and a full review is not the build's to write.
@@ -304,7 +323,9 @@ export function registerReview(pi: ExtensionAPI) {
       } catch (e) {
         return ctx.ui.notify(`pb could not record the review: ${String((e as Error).message).slice(0, 200)}`, "error");
       }
-      const open = run.findings.filter((f) => f.status === "open" && f.priority !== "P2").length;
+      // What the builder would be sent next, by the same rule the report and a resumed build read: a finding about
+      // the locked contract is the human's question, not a task.
+      const open = openBlocking(state.findings, change.lock).length;
       post(pi, [finalReport(ctx.cwd, change.name), ...(run.missing ? ["", run.missing] : []), "", open ? `Nothing is fixed by this command: \`/${cmd("build")}\` sends the ${open} open finding${open === 1 ? "" : "s"} to the builder, with your own direction after it.` : "Nothing is open, so there is nothing for the builder to fix."].join("\n"));
     },
   });

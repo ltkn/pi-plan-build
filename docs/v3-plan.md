@@ -214,8 +214,12 @@ constant for the steering turn, which is why the final-turn message becomes
   so. That ends the turn too (the builder is not asked to fix a silence), leaving the human `/pb:review` or
   `/pb:build`.
 
-**A review that never reported judged nothing.** A `report_findings` call whose contents pb cannot read is no report
-(`parseReport`): the change keeps no verdict, and above all no baseline. `reviewedSnapshots` is only ever advanced
+**A review that never reported judged nothing.** A report counts only whole: `report_findings` read through
+`parseReport`, `report_follow_up` through `parseFollowUp`, and one entry that doesn't decode — a finding without a
+priority, an answer with an id that isn't a number — makes the whole report unreadable. The entry pb would have
+skipped might be the P0 spelled wrongly, and a report that half-reads would say the change found less than it did.
+Only the reviewer's report is read this way: decoding `findings.json` back is strict in its own way and refuses.
+The change an unreadable report leaves keeps no verdict, and above all no baseline. `reviewedSnapshots` is only ever advanced
 by a review that reported — by a full review, by a follow-up, or by `/pb:review` — so:
 
 - a full review that said nothing leaves the change owing a full review: the next green gate, at the same bytes or
@@ -223,6 +227,9 @@ by a review that reported — by a full review, by a follow-up, or by `/pb:revie
   that never happened, or a change nobody read could be handed a PASS.
 - a follow-up that said nothing leaves the last judged baseline, `sent` and the findings as they were, so the next
   follow-up still diffs from the tree a reviewer actually judged and sees the fix the silence missed.
+- `/pb:review` follows the same rule (`silenceOf`), because it takes the change's review away when it records one:
+  a pass the human asked for that said nothing leaves that review standing — findings, hand-off and judged tree —
+  rather than cancelling the pass the builder owes.
 
 Two rules, one question each: `reviewJudged` (is this record itself a verdict for the tree it recorded — the only
 thing that may excuse a second review) and `hasJudgedBaseline` (has any reviewer ever judged this change — which

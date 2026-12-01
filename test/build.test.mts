@@ -655,6 +655,73 @@ test("build: Esc mid-follow-up advances nothing, so the retry still checks the f
   assert.equal(t.state("order-cancel", "findings.json").verdict, "PASS");
 });
 
+test("build: a pass the human asked for that says nothing keeps the review that judged", async () => {
+  // /pb:review takes the change's review away when it records one, so a silent pass of that command must leave the
+  // findings, the hand-off and the judged tree exactly as they were — or a command the human ran to help would
+  // silently cancel the pass the builder owes.
+  process.env.MOCK_REVIEW = JSON.stringify([FINDING]);
+  const t = setup();
+  await planAndLock(t, async (text, tool) => {
+    if (!text.startsWith("[pb:build")) return;
+    await tool("write", { path: "src/order.mjs", content: OPEN_PASS });
+    const done = await tool("pb_done", {});
+    assert.match(done.text, /1\. \[P1 bug\]/, "the full review sends finding 1 back");
+  });
+  const before = t.state("order-cancel", "findings.json");
+  assert.equal(before.sent.join(), "1");
+
+  process.env.MOCK_REVIEW = "silent";
+  await t.run("review");
+  const after = t.state("order-cancel", "findings.json");
+  assert.equal(after.verdict, "NO VERDICT");
+  assert.deepEqual(after.findings, before.findings, "the finding the builder owes is still there");
+  assert.deepEqual(after.sent, before.sent, "and still the one it was sent");
+  assert.deepEqual(after.reviewedSnapshots, before.reviewedSnapshots, "and the tree it was judged at");
+  await t.run("status");
+  assert.match(t.lastPost(), /`\/pb:build \[direction\]` for the 1 open finding/, "what the human is told is what is still owed");
+
+  process.env.MOCK_FOLLOW_UP = JSON.stringify({ results: [{ id: 1, fixed: true, why: "guarded" }], findings: [] });
+  process.env.MOCK_BRIEF_OUT = path.join(t.workspace, "follow-up.txt");
+  const done = await t.tool("pb_done", {});
+  assert.match(done.text, /found nothing still open/);
+  assert.match(fs.readFileSync(path.join(t.workspace, "follow-up.txt"), "utf8"), /checking a fix pass/, "the next pass is the follow-up the kept baseline owes");
+  assert.equal(t.state("order-cancel", "findings.json").verdict, "PASS");
+});
+
+test("build: one unreadable finding voids the report: a P2 next to junk is no verdict, not a PASS", async () => {
+  // A lone P2 wouldn't block, so the only way this reads as PASS is by throwing away the entry pb couldn't read —
+  // and the entry it threw away could have been the P0.
+  process.env.MOCK_REVIEW = JSON.stringify([NICE_TO_HAVE, "not a finding"]);
+  const t = setup();
+  await planAndLock(t, async (text, tool) => {
+    if (!text.startsWith("[pb:build")) return;
+    await tool("write", { path: "src/order.mjs", content: CANCEL_IMPLEMENTATION });
+    const done = await tool("pb_done", {});
+    assert.match(done.text, /The reviewer never reported/);
+  });
+  assert.equal(t.state("order-cancel", "findings.json").verdict, "NO VERDICT");
+  assert.equal(t.state("order-cancel", "findings.json").findings.length, 0, "nothing half-read is kept as a finding");
+});
+
+test("build: one unreadable answer voids a follow-up report, and the review that judged stays", async () => {
+  process.env.MOCK_REVIEW = JSON.stringify([FINDING]);
+  process.env.MOCK_FOLLOW_UP = JSON.stringify({ results: [{ id: 1, fixed: true, why: "guarded" }, "not an answer"], findings: [] });
+  const t = setup();
+  const replies: ToolResult[] = [];
+  await planAndLock(t, async (text, tool) => {
+    if (!text.startsWith("[pb:build")) return;
+    await tool("write", { path: "src/order.mjs", content: OPEN_PASS });
+    await tool("pb_done", {}); // the full review sends finding 1 back
+    await tool("edit", { path: "src/order.mjs", edits: [{ oldText: "  const next", newText: "  const firstFix = 1;\n  const next" }] });
+    replies.push(await tool("pb_done", {})); // the follow-up whose second answer pb can't read
+  });
+  assert.match(replies[0].text, /The follow-up reviewer never reported/);
+  const state = t.state("order-cancel", "findings.json");
+  assert.equal(state.verdict, "NO VERDICT", "a report pb had to discard gives no verdict");
+  assert.equal(state.findings.filter((f: { status: string }) => f.status === "open").length, 1, "and the finding stays open, unanswered");
+  assert.equal(state.sent.join(), "1", "the hand-off and the judged tree are as the full review left them");
+});
+
 test("build: a review recorded while pb was reviewing is kept, not overwritten by the pass that was already running", async () => {
   // pb merges a follow-up into what was on disk when the pass started, so a review that lands mid-run — the human's
   // own pass, another build's report — must stand, or the verdict answers bytes that no longer exist.
@@ -672,6 +739,8 @@ test("build: a review recorded while pb was reviewing is kept, not overwritten b
     replies.push(await reviewing);
   });
   assert.match(replies[0].text, /A review of order-cancel was recorded while pb was reviewing, so pb kept that one/);
+  assert.match(replies[0].text, /The human decides what is next: `\/pb:build` has the builder call it done again/, "the message is for the human: the turn ends here either way");
+  assert.doesNotMatch(replies[0].text, /Call pb_done again/);
   assert.deepEqual(t.state("order-cancel", "findings.json"), human, "the review that landed stands, unchanged");
   await t.run("status");
   assert.match(t.lastPost(), /CHANGES NEEDED/, "and that is what the human is told the change stands at");
