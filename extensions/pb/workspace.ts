@@ -102,24 +102,44 @@ export const realPath = (p: string): string => {
   }
 };
 
+// Every link the whole walk may follow. 40 is the kernel's own bound (Linux `MAXSYMLINKS`; macOS allows 32), so a
+// chain pb stops on is one the OS itself refuses to resolve — no write ever lands past here.
 const MAX_LINK_HOPS = 40;
 
-/** An absolute path walked from the filesystem root, following every link on the way and leaving what isn't there as given. */
+/**
+ * An absolute path walked from the filesystem root the way the kernel walks it: each part is applied where the
+ * walk stands, links followed before `..`, so `..` goes up from wherever the last link landed — never cancelled on
+ * paper first. `.` and empty parts are skipped; `..` steps to the parent of where the walk stands (which is
+ * link-free, since every link was already followed), and `..` at the root stays at the root. A link's target is a
+ * path of its own: its raw parts (which can hold links, `.` and `..` too) are walked from its root when absolute,
+ * from the link's own folder when relative, with the parts not yet walked behind them. One hop budget counts every
+ * link followed in the whole walk. Parts are split raw — `path.resolve`/`path.relative` would cancel `..` first.
+ */
 function walkLinks(abs: string): string {
   const root = path.parse(abs).root;
+  let rest = abs.slice(root.length).split(path.sep);
   let at = root;
-  for (const part of path.relative(root, abs).split(path.sep).filter((p) => p !== "")) {
-    at = path.join(at, part);
-    for (let hop = 0; hop < MAX_LINK_HOPS; hop++) {
-      let where: string;
-      try {
-        if (!fs.lstatSync(at).isSymbolicLink()) break;
-        where = fs.readlinkSync(at);
-      } catch {
-        break; // nothing stands here (yet): this name is read as it was written
-      }
-      at = path.resolve(path.dirname(at), where);
+  let hops = MAX_LINK_HOPS;
+  while (rest.length > 0) {
+    const part = rest.shift()!;
+    if (part === "" || part === ".") continue;
+    if (part === "..") {
+      at = path.dirname(at);
+      continue;
     }
+    at = path.join(at, part);
+    let where: string | undefined;
+    try {
+      if (fs.lstatSync(at).isSymbolicLink()) where = fs.readlinkSync(at);
+    } catch {
+      continue; // nothing stands here (yet): this name is read as it was written
+    }
+    if (where === undefined) continue;
+    if (hops-- <= 0) return at; // a chain that never settles is read as far as it went
+    const targetRoot = path.isAbsolute(where) ? path.parse(where).root : path.dirname(at);
+    const targetParts = (path.isAbsolute(where) ? where.slice(targetRoot.length) : where).split(path.sep);
+    rest = [...targetParts, ...rest];
+    at = targetRoot;
   }
   return at;
 }
@@ -132,11 +152,16 @@ function walkLinks(abs: string): string {
  * stopped at the last existing folder would drop the link standing there.
  */
 export function realLanding(target: string): string {
-  const abs = path.resolve(target);
+  // `target` is absolute and raw: `..`/`.` are kept so the walk applies them where the OS lands, not on paper.
+  // Callers that resolve on paper first (the file tools) have already cancelled their own `..`; the walk must not
+  // re-cancel a shell target's. The fast path is the OS resolver (`.native`): the JS `realpathSync` cancels `..`
+  // lexically before following links — in the input and in a link's target alike — landing a `link/..` path at the
+  // link's own parent instead of the target's. A path with a missing end makes the resolver throw and is walked
+  // part by part below, so a link standing there is still followed.
   try {
-    return fs.realpathSync(abs);
+    return fs.realpathSync.native(target);
   } catch {
-    return walkLinks(abs);
+    return walkLinks(target);
   }
 }
 

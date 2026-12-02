@@ -178,7 +178,7 @@ test("state: the active change is decoded strictly, so a hand-edited name or ses
 
 const SCRATCH = "/scratch/project";
 const risk = (command: string, o: { installs?: boolean; credentials?: boolean; env?: Record<string, string> } = {}) =>
-  commandRisk(command, { cwd: SCRATCH, writable: (p) => p === "/dev/null" || p.startsWith("/scratch/") || p.startsWith("/tmp/"), installs: o.installs ?? true, credentials: o.credentials ?? true, env: { HOME: "/home/u", TMPDIR: "/tmp/", OUT: "/scratch/project/out", ...o.env } });
+  commandRisk(command, { cwd: SCRATCH, writable: writableIn(["/scratch", "/tmp"]), installs: o.installs ?? true, credentials: o.credentials ?? true, env: { HOME: "/home/u", TMPDIR: "/tmp/", OUT: "/scratch/project/out", ...o.env } });
 
 test("shell rules: a remote write is put to the human however it is wrapped, spelled or hidden, and approving it means the user's logins", () => {
   for (const [command, expected] of [
@@ -855,9 +855,123 @@ test("paths: a link is read as the file it stands for, even when that file isn't
     // Through a linked folder, a file that doesn't exist yet still lands where the folder is.
     fs.symlinkSync("src", path.join(repo, "mirror"), "dir");
     assert.equal(locate(repo, "mirror/new.mjs")?.rel, "src/new.mjs");
+    // Two links are enough to leave: a link whose target is missing is followed to that target, and a link
+    // standing inside the target's own path is followed too — the whole target is walked, not just its last part.
+    fs.symlinkSync("..", path.join(repo, "out"), "dir");
+    fs.symlinkSync("out/authorized_keys", path.join(repo, "chain.txt"), "file");
+    assert.equal(realLanding(path.join(repo, "chain.txt")), path.join(dir, "authorized_keys"), "the link inside the target's path is followed as well");
+    assert.equal(locate(repo, "chain.txt"), undefined, "a chain of links out of the repository is not a file inside it");
+    assert.equal(writableIn([repo])(path.join(repo, "chain.txt")), false, "and it is not writable as one either");
     // A link that points at itself is followed as far as it goes, never around.
     fs.symlinkSync("loop", path.join(repo, "loop"), "file");
     assert.equal(realLanding(path.join(repo, "loop")), path.join(repo, "loop"));
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("paths: `..` is applied where the OS lands, after each link — in the input and in a link's target", () => {
+  const dir = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "pb-dotdot-")));
+  try {
+    const repo = path.join(dir, "repo");
+    const deep = path.join(dir, "outside", "far", "deep");
+    fs.mkdirSync(repo);
+    fs.mkdirSync(path.join(repo, "sub"));
+    fs.mkdirSync(deep, { recursive: true });
+    fs.symlinkSync(deep, path.join(repo, "out"), "dir");
+    // `..` after a link in the input goes up from the link's target, not from the link's own parent.
+    assert.equal(realLanding(`${repo}/out/../keys`), path.join(deep, "..", "keys"), "a raw `link/..` lands beside the target");
+    assert.equal(writableIn([repo])(`${repo}/out/../keys`), false, "and is not writable as a file of the repository");
+    // A link whose target holds `..` lands the same way even when the target exists and a same-named decoy sits
+    // inside the repository: the OS resolver must not cancel the target's `..` onto the decoy.
+    fs.writeFileSync(path.join(deep, "..", "keys"), "outside");
+    fs.writeFileSync(path.join(repo, "keys"), "decoy");
+    fs.symlinkSync("out/../keys", path.join(repo, "notes.txt"), "file");
+    assert.equal(realLanding(path.join(repo, "notes.txt")), path.join(deep, "..", "keys"), "the target's `..` is not cancelled onto the in-repo decoy");
+    // A real folder's `..` still resolves inside, and a chain of them settles at the same place.
+    assert.equal(realLanding(`${repo}/sub/../f`), path.join(repo, "f"), "a plain folder's `..` stays inside");
+    assert.equal(realLanding(`${repo}/sub/../sub/../f`), path.join(repo, "f"), "a `..` chain settles");
+    assert.equal(writableIn([repo])(`${repo}/sub/../f`), true);
+    // A relative target that climbs past the root stops at the root; a target that is only `..` steps to the
+    // link's own parent; a trailing separator is an empty part, not a name.
+    fs.symlinkSync(Array(30).fill("..").join("/"), path.join(repo, "pastroot"), "dir");
+    assert.equal(realLanding(path.join(repo, "pastroot")), path.parse(repo).root, "`..` past the root stays at the root");
+    fs.symlinkSync("..", path.join(repo, "onlyup"), "dir");
+    assert.equal(realLanding(path.join(repo, "onlyup")), dir, "a target that is only `..` steps to the link's parent");
+    fs.symlinkSync("sub/", path.join(repo, "trail"), "dir");
+    assert.equal(realLanding(path.join(repo, "trail")), path.join(repo, "sub"), "a trailing separator is skipped");
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("shell rules: a write target's `..` is judged where the OS lands, while a plain folder and a logical cd stay inside", () => {
+  const dir = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "pb-dotdot-sh-")));
+  try {
+    const repo = path.join(dir, "repo");
+    const deep = path.join(dir, "outside", "far", "deep");
+    fs.mkdirSync(repo);
+    fs.mkdirSync(path.join(repo, "sub"));
+    fs.mkdirSync(deep, { recursive: true });
+    fs.symlinkSync(deep, path.join(repo, "out"), "dir");
+    const build = (command: string) => commandRisk(command, { cwd: repo, writable: writableIn([repo]), installs: false, credentials: false, env: process.env });
+    assert.match(build(`echo x > ${repo}/out/../shellkeys`)?.reason ?? "", /outside what this session may change/, "a redirect through `link/..` is judged outside");
+    assert.match(build(`git -C ${repo}/out/.. reset --hard`)?.reason ?? "", /outside what this session may change/, "git -C through `link/..` is judged outside");
+    assert.match(build(`tee ${repo}/out/../teekeys`)?.reason ?? "", /outside what this session may change/, "a writer operand through `link/..` is judged outside");
+    assert.match(build(`sed -i '' s/a/b/ ${repo}/out/../sedkeys`)?.reason ?? "", /outside what this session may change/, "sed -i's file through `link/..` is judged outside");
+    assert.equal(build(`echo x > ${repo}/sub/../f`), undefined, "a plain folder's `..` runs unasked");
+    assert.equal(build("cd out/.. && echo x > f"), undefined, "a logical cd resolves `..` on paper, so f is inside");
+    // The seam between the two rules: `cd` tracks the directory on paper, the write target is walked physically.
+    assert.match(build("cd out && echo x > ../f")?.reason ?? "", /outside what this session may change/, "a cd onto a link plus a relative `..` is judged beside the link's target, where bash writes");
+    assert.equal(build("cd sub && echo x > ../f"), undefined, "the same words through a real folder stay inside");
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("shell rules: a `~` pb can't expand names a place it can't read, and so does a cd it can't follow", () => {
+  const dir = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "pb-home-")));
+  try {
+    const repo = path.join(dir, "repo");
+    const home = path.join(dir, "home");
+    const elsewhere = path.join(dir, "elsewhere");
+    fs.mkdirSync(repo);
+    fs.mkdirSync(home);
+    fs.mkdirSync(elsewhere);
+    // The whole private folder is what this session may change, so a question here can only come from a place pb
+    // can't read, never from a path that happens to lie outside it.
+    const judge = (command: string, env: Record<string, string | undefined> = { HOME: home }) =>
+      commandRisk(command, { cwd: repo, writable: writableIn([dir]), installs: false, credentials: false, env });
+    const unreadable = "a change to a path pb can't read from the command's text";
+    // Another user's home and the shell's own directory stack come from places pb never reads, and with no HOME
+    // (an empty one included) even a plain `~` is the password database's answer, not a name inside the change.
+    for (const command of ["echo x > ~nobodyxyz/keys", "echo x > ~root/keys", "echo x > ~+/f", "echo x > ~-/f"])
+      assert.equal(judge(command)?.reason, unreadable, command);
+    for (const command of ["echo x > ~/.zshrc", "echo x > ~/f"]) {
+      assert.equal(judge(command, {})?.reason, unreadable, `${command} with no HOME`);
+      assert.equal(judge(command, { HOME: "" })?.reason, unreadable, `${command} with an empty HOME`);
+    }
+    // The home the environment does name is an ordinary place this session may change, spelled either way.
+    assert.equal(judge("echo x > ~/f"), undefined, "`~/f` runs as the same literal path would");
+    assert.equal(judge("echo x > ~ f"), undefined, "a bare `~` is that home too");
+    // What pb reads as the directory: a known option, a `--` that ends the options, a variable the environment holds.
+    assert.equal(judge("cd ~/src && echo x > f"), undefined, "a cd through the known home leaves the directory known");
+    assert.equal(judge(`cd -L ${elsewhere} && echo x > f`), undefined, "`cd -L` is an option pb reads, and the name follows it");
+    assert.match(judge("cd -L /tmp && echo x > f")?.reason ?? "", /outside what this session may change/, "so the directory really is /tmp, and the write is judged there, not at the repository it came from");
+    assert.equal(judge(`pushd -n ${elsewhere} && echo x > f`), undefined, "so is `pushd -n`");
+    assert.equal(judge('cd -- "$DIR" && echo x > f', { HOME: home, DIR: elsewhere }), undefined, "after `--` a variable the environment holds is still read");
+    assert.equal(judge("cd -- -p && echo x > f"), undefined, "`cd -- -p` is the folder named -p");
+    assert.equal(judge("cd -- -p && echo x > ../f"), undefined, "and its `..` goes up from there, back into the repository");
+    assert.equal(judge("cd -- && echo x > f"), undefined, "`cd --` alone goes home");
+    // What pb can't read as the directory: an option pb doesn't know (bash may reject it and move nowhere, and pb
+    // can't read every version's parser), a stack entry, a second directory, a variable with no value, a home the
+    // environment doesn't name. The write after them is a question, not a place pb invented; an absolute target is
+    // still judged where it lands.
+    for (const command of [
+      "cd ~nobodyxyz/f && echo x > f", "cd ~root && echo x > .zshrc", `cd -f ${elsewhere} && echo x > f`, "cd -f /tmp && echo x > f", "cd - && echo x > f", "pushd -2 && echo x > f",
+      "pushd +1 && echo x > f", 'cd "$UNSET_DIR" && echo x > f', "cd src extra && echo x > f",
+    ]) assert.equal(judge(command)?.reason, unreadable, command);
+    assert.equal(judge(`cd ~nobodyxyz/f && echo x > ${path.join(repo, "f")}`), undefined, "an absolute target after an unreadable cd is still judged, not refused");
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }
