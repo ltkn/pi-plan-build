@@ -23,7 +23,7 @@ import { lockedTestCommand, describeLockedTest, testTitlesOf } from "./test-spec
 import { Decisions, EXECUTION_TOOLS, commandCap, commandRisk } from "./shell-rules.ts";
 import { stackCommands } from "./stack.ts";
 import { cannotLoad, testsFailed } from "./test-reports.ts";
-import { type Located, type Repo, PROJECT, absolutePath, changedFiles, locate, parseShownPath, projectRepo, repoByName, shownPath, siblingRepo, snapshot, treeId, writableIn } from "./workspace.ts";
+import { type Located, type Repo, PROJECT, absolutePath, changedFiles, locate, parseShownPath, projectRepo, repoByName, shownPath, siblingRepo, snapshot, tempRoots, treeId, writableIn } from "./workspace.ts";
 
 const MAX_TEST_FILES = 12;
 const MAX_FIXTURES = 6;
@@ -304,7 +304,7 @@ export function registerPlan(pi: ExtensionAPI) {
     // The shell is for looking and measuring: a command that changes something outside the temp directory, or
     // reaches beyond this machine, is put to the human first. A heuristic, so every command is also measured after.
     const command = String(ev.input.command ?? "");
-    const risk = commandRisk(command, { cwd: ctx.cwd, writable: writableIn([os.tmpdir()], [projectRepo(ctx.cwd), ...workspaceSiblings(ctx.cwd)].map((r) => r.root)), installs: true, credentials: false, env: process.env });
+    const risk = commandRisk(command, { cwd: ctx.cwd, writable: writableIn(tempRoots(), [projectRepo(ctx.cwd), ...workspaceSiblings(ctx.cwd)].map((r) => r.root)), installs: true, credentials: false, env: process.env });
     if (risk) {
       const choice = ctx.hasUI ? await decisions.decide(sessionOf(ctx) ?? "", risk, command, () => ctx.ui.select(`While planning, Pi wants to run ${risk.reason}:\n\n${JSON.stringify(command)}`, [RUN_IT, REFUSE_IT])) : undefined;
       if (choice !== RUN_IT) return { block: true, reason: `The human did not approve ${risk.reason}. Planning looks and measures; say what you would run and why, or put it in a pb_try experiment.` };

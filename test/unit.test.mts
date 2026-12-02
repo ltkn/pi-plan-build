@@ -18,7 +18,7 @@ import { writableIn } from "../extensions/pb/workspace.ts";
 import { Decisions, commandCap, commandRisk, sandboxCommand, scrubPrefix, scrubbedEnv } from "../extensions/pb/shell-rules.ts";
 import { cannotLoad, expectsReport, failureLines, parseJUnitXml, parseVitestJson } from "../extensions/pb/test-reports.ts";
 import { hasRole, requireRole } from "../extensions/pb/session.ts";
-import { changedLines, diffText, head, locate, modelPath, parseShownPath, projectRepo, realLanding, resolveToolPath, siblingRepo } from "../extensions/pb/workspace.ts";
+import { changedLines, diffText, head, locate, modelPath, parseShownPath, projectRepo, realLanding, resolveToolPath, siblingRepo, tempRoots } from "../extensions/pb/workspace.ts";
 import type { Finding, Lock, ReviewState, Verdict } from "../extensions/pb/change.ts";
 import { setup, sh } from "./harness.mts";
 import { tempDir } from "./temp.mts";
@@ -809,17 +809,24 @@ test("shell rules: the scratch directory pb's prompts name is free in every sess
   const writeAt = (dir: string) => `mkdir -p ${dir} && cat > ${dir}/x.mjs <<'EOF'\nconsole.log(1);\nEOF\nnode ${dir}/x.mjs`;
   const mktemp = `S="$(mktemp -d)" && cat > "$S/x.mjs" <<'EOF'\nconsole.log(1);\nEOF\nnode "$S/x.mjs"; rm -rf "$S"`;
   // Each session's own rule and environment, exactly as its guard builds them (plan.ts, build.ts, try-guard.ts).
+  const roots = tempRoots();
   const sessions = {
-    planning: (command: string, env: Record<string, string | undefined>) => commandRisk(command, { cwd: app, writable: writableIn([temp], [projectRepo(app).root]), installs: true, credentials: false, env }),
-    build: (command: string, env: Record<string, string | undefined>) => commandRisk(command, { cwd: app, writable: writableIn([app, temp], [path.join(app, ".pi")]), installs: false, credentials: false, env }),
-    trier: (command: string, env: Record<string, string | undefined>) => commandRisk(command, { cwd: path.join(temp, "pb-try", "project"), writable: writableIn([path.join(temp, "pb-try"), temp], []), installs: true, credentials: true, env: scrubbedEnv(env) }),
+    planning: (command: string, env: Record<string, string | undefined>) => commandRisk(command, { cwd: app, writable: writableIn(roots, [projectRepo(app).root]), installs: true, credentials: false, env }),
+    build: (command: string, env: Record<string, string | undefined>) => commandRisk(command, { cwd: app, writable: writableIn([app, ...roots], [path.join(app, ".pi")]), installs: false, credentials: false, env }),
+    trier: (command: string, env: Record<string, string | undefined>) => commandRisk(command, { cwd: path.join(temp, "pb-try", "project"), writable: writableIn([path.join(temp, "pb-try"), ...roots], []), installs: true, credentials: true, env: scrubbedEnv(env) }),
   };
   const noTmp = { ...process.env } as Record<string, string | undefined>;
   delete noTmp.TMPDIR;
+  const tmpIsDir = (() => { try { return fs.statSync("/tmp").isDirectory(); } catch { return false; } })();
   for (const [name, ask] of Object.entries(sessions)) {
     assert.equal(ask(writeAt(scratch), process.env), undefined, `${name}: the directory its prompt names runs without a question`);
     assert.equal(ask(writeAt(scratch), noTmp), undefined, `${name}: the same path with no TMPDIR in the environment: the prompt never relies on a variable`);
     assert.equal(ask(mktemp, process.env)?.reason, "a change to a path pb can't read from the command's text", `${name}: mktemp is still a question`);
+    if (tmpIsDir) {
+      assert.equal(ask("cd /tmp && mkdir -p pb-temp-root && echo z > pb-temp-root/f", process.env), undefined, `${name}: literal /tmp is scratch too`);
+      if (realLanding("/tmp") === "/private/tmp")
+        assert.equal(ask("echo z > /private/tmp/pb-temp-root-f", process.env), undefined, `${name}: the folder /tmp resolves to is scratch too`);
+    }
   }
   // A machine whose temp directory is elsewhere: the literal /tmp is not free there. The roots say that, not the host.
   assert.equal(
@@ -835,6 +842,16 @@ test("shell rules: the scratch directory pb's prompts name is free in every sess
   const throughLink = `echo x > ${link}/notes.md`;
   assert.match(sessions.planning(throughLink, process.env)?.reason ?? "", /^a change to .*pb-scratch-into-project\/notes\.md, outside what this session may change$/, "planning: a scratch link into the project is asked about");
   assert.equal(sessions.build!(throughLink, process.env), undefined, "the build's own repository stays writable through a scratch link");
+  // A link under /tmp is no way into the project either: the temp root frees the scratch folder, not its target.
+  if (tmpIsDir) {
+    const tmpLink = path.join("/tmp", `pb-temp-link-${process.pid}`);
+    fs.symlinkSync(app, tmpLink, "dir");
+    try {
+      assert.match(sessions.planning(`echo z > ${tmpLink}/notes.md`, process.env)?.reason ?? "", /^a change to .*notes\.md, outside what this session may change$/, "planning: a link under /tmp into the project is asked about");
+    } finally {
+      fs.unlinkSync(tmpLink);
+    }
+  }
 });
 
 test("paths: a link is read as the file it stands for, even when that file isn't there yet", () => {

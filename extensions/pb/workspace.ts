@@ -572,6 +572,25 @@ export function changedLines(diff: string): Map<string, { added: { line: number;
 }
 
 /**
+ * The scratch folders every shell session may write without asking: the system temp directory, and literal `/tmp`
+ * when it is a real directory. On macOS `/tmp` leads to `/private/tmp`, a different folder from `os.tmpdir()`;
+ * models reach for it by habit, and it is scratch space no less. `writableIn` judges each root with `realLanding`,
+ * so a target spelled `/private/tmp/f` is matched by the `/tmp` root too. Nothing else joins: no `/var/tmp`, no
+ * guess at a temp directory a command builds for itself.
+ */
+export function tempRoots(): string[] {
+  const roots = [os.tmpdir()];
+  try {
+    if (!fs.statSync("/tmp").isDirectory()) return roots;
+    const landing = realLanding("/tmp");
+    if (!roots.some((root) => realLanding(root) === landing)) roots.push("/tmp");
+  } catch {
+    // No /tmp on this machine: only the system temp directory is free.
+  }
+  return roots;
+}
+
+/**
  * Whether a path lies inside one of `roots`, judged after links are followed (`realLanding`: a linked install, a
  * link out of a root, and a link whose target is missing are all read at what they stand for), so none of them is
  * inside a root by accident; a path inside `except` never is, even when a root holds it (a workspace kept in the

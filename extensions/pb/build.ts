@@ -20,19 +20,19 @@ import { activeChange, changeRepos, cmd, hasRole, post, requireRole, sessionOf, 
 import { type Risk, Decisions, EXECUTION_TOOLS, commandCap, commandRisk, hasHiddenControl, outsideRisk } from "./shell-rules.ts";
 import { stackCommands } from "./stack.ts";
 import { lockedTestCommand } from "./test-spec.ts";
-import { absolutePath, changedFiles, commitOfTree, liesWithin, locate, modelPath, parseShownPath, projectRepo, realLanding, relOfShown, repoByName, repoOfShown, resolveToolPath, shownPath, snapshot, treeId, treesUnchanged, writableIn } from "./workspace.ts";
+import { absolutePath, changedFiles, commitOfTree, liesWithin, locate, modelPath, parseShownPath, projectRepo, realLanding, relOfShown, repoByName, repoOfShown, resolveToolPath, shownPath, snapshot, tempRoots, treeId, treesUnchanged, writableIn } from "./workspace.ts";
 
 /** Above this many lines, an existing file is edited, never rewritten whole: a rewrite costs minutes of decode and can drop what it didn't mean to touch. */
 const REWRITE_LINE_LIMIT = 200;
 
 /**
- * The build's scratch space, named in its prompt and freed in its guard by one answer: the temp directory, unless
- * a repository of the workspace lives inside it. There "somewhere in temp" reaches beside and above the change, so
- * the guard frees nothing outside the change and the prompt names no directory it would then ask about.
+ * The build's scratch space, named in its prompt and freed in its guard by one answer: the temp directories, unless
+ * a repository of the workspace lives inside one of them. There "somewhere in temp" reaches beside and above the
+ * change, so the guard frees nothing outside the change and the prompt names no directory it would then ask about.
  */
 function scratchDir(cwd: string): string | undefined {
-  const temp = os.tmpdir();
-  return [projectRepo(cwd), ...workspaceSiblings(cwd)].some((r) => liesWithin(temp, r.root)) ? undefined : temp;
+  const roots = tempRoots();
+  return [projectRepo(cwd), ...workspaceSiblings(cwd)].some((r) => roots.some((root) => liesWithin(root, r.root))) ? undefined : os.tmpdir();
 }
 const GREENS_KEPT = 20;
 const RUN_IT = "Run it";
@@ -160,7 +160,7 @@ export function registerBuild(pi: ExtensionAPI) {
     ];
     // The builder's scratch space, or nothing when the change lives inside the temp directory (scratchDir).
     const scratch = scratchDir(ctx.cwd);
-    const roots = [...lock.repos.flatMap((r) => repoByName(ctx.cwd, r.name)?.root ?? []), ...(scratch ? [scratch] : [])];
+    const roots = [...lock.repos.flatMap((r) => repoByName(ctx.cwd, r.name)?.root ?? []), ...(scratch ? tempRoots() : [])];
     // One predicate for the file tools and the shell both: where they disagree is where a write slips through.
     const writable = writableIn(roots, forbidden);
     // One answer per reason and target for this session; a dialog nobody answered is asked again, and with no UI

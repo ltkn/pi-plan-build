@@ -7,7 +7,9 @@ import * as path from "node:path";
 import { afterEach, test } from "node:test";
 import { copyBudget, copyRepositoryFiles, privateWorkspace } from "../extensions/pb/research.ts";
 import { runFresh } from "../extensions/pb/runner.ts";
-import tryGuard, { REFUSE, RUN, RUN_WITH_LOGINS, TRY_GUARD_ENV, TRY_GUARD_EXTENSION, workingSandbox } from "../extensions/pb/try-guard.ts";
+import { sandboxCommand } from "../extensions/pb/shell-rules.ts";
+import tryGuard, { REFUSE, RUN, RUN_WITH_LOGINS, TRY_GUARD_ENV, TRY_GUARD_EXTENSION, trySandboxRoots, tryWritableRoots, workingSandbox } from "../extensions/pb/try-guard.ts";
+import { realLanding, tempRoots, writableIn } from "../extensions/pb/workspace.ts";
 import { setup, sh } from "./harness.mts";
 import { tempDir } from "./temp.mts";
 
@@ -164,6 +166,26 @@ const insideSandbox = (command: string): string => {
 };
 
 const sandboxed = workingSandbox([os.tmpdir()], []) !== undefined;
+
+test("try guard: the sandbox allows every temp root the guard frees, in both profiles", () => {
+  const scratch = fs.realpathSync(tempDir("pb-try-roots-"));
+  const cwd = path.join(scratch, "project");
+  const guardRoots = tryWritableRoots(cwd);
+  const sandboxRoots = trySandboxRoots(cwd);
+  for (const root of guardRoots) assert.ok(sandboxRoots.includes(root), `the sandbox writes where the guard frees writes: ${root}`);
+  const writable = writableIn(guardRoots, []);
+  const tmpIsDir = (() => { try { return fs.statSync("/tmp").isDirectory(); } catch { return false; } })();
+  if (tmpIsDir)
+    assert.ok(tempRoots().some((root) => realLanding(root) === realLanding("/tmp")), "the folder /tmp leads to is a temp root the two lists share");
+  const profile = sandboxCommand("true", { kind: "sandbox-exec", writable: sandboxRoots.map(realLanding), protect: [] });
+  const binds = sandboxCommand("true", { kind: "bwrap", writable: sandboxRoots.map(realLanding), protect: [] });
+  for (const root of tempRoots()) {
+    assert.equal(writable(path.join(root, "pb-temp-root-check")), true, `the guard frees a write under ${root}`);
+    const landed = realLanding(root);
+    assert.ok(profile.includes(`(subpath ${JSON.stringify(landed)})`), `sandbox-exec writes under ${landed}`);
+    assert.ok(binds.includes(`'--bind' '${landed}' '${landed}'`), `bwrap binds ${landed}`);
+  }
+});
 
 test("try guard: what no rule names runs in an OS sandbox that cannot write to the real workspace; what the human approved runs outside it", { skip: !sandboxed && "this machine has no working sandbox-exec or bwrap" }, async () => {
   const real = fs.realpathSync(tempDir("pb-real-ws-"));

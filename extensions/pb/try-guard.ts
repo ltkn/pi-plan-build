@@ -1,6 +1,6 @@
 /**
  * Loaded only into pb_try's process (`pi -e`), which starts without pb's own extension. The trier works freely
- * in its scratch copy and the system temp directory: pipes, scripts, interpreters, the project's own tasks.
+ * in its scratch copy and the temp directories: pipes, scripts, interpreters, the project's own tasks.
  * What `commandRisk` names (a remote write, a tool acting with the user's logins, a change outside the copy, an
  * install, a credential file) is put to the human through Pi's dialog, which pb relays from this process to the
  * session that asked; with nobody to answer, it is refused. Every shell command runs without credentials and with
@@ -14,7 +14,7 @@ import * as os from "node:os";
 import * as path from "node:path";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { type Risk, type Sandbox, TIMED_OUT, Decisions, commandRisk, sandboxCommand, scrubPrefix, scrubbedEnv } from "./shell-rules.ts";
-import { resolveToolPath, writableIn } from "./workspace.ts";
+import { resolveToolPath, tempRoots, writableIn } from "./workspace.ts";
 
 export const TRY_GUARD_ENV = "PI_PB_TRY_GUARD";
 
@@ -65,6 +65,12 @@ const darwinCacheDir = (): string[] => {
   return dir ? [dir] : [];
 };
 
+/** Where the guard lets the trier write: its scratch copy and every temp root. */
+export const tryWritableRoots = (cwd: string): string[] => [path.dirname(cwd), ...tempRoots()];
+
+/** Where the OS boundary lets it write: the same folders, plus cache directories no command names itself. */
+export const trySandboxRoots = (cwd: string): string[] => [...tryWritableRoots(cwd), ...darwinCacheDir()];
+
 /**
  * The OS sandbox this machine offers, proven to work by running one command in it, or undefined: a missing or
  * broken sandbox (no `bwrap`, user namespaces disabled, a nested sandbox) leaves the guard's rules alone in charge.
@@ -87,9 +93,9 @@ export default function tryGuard(pi: ExtensionAPI) {
   process.once("exit", () => fs.rmSync(privateHome, { recursive: true, force: true }));
   // pb_try runs in `<scratch>/project`; the scratch root also holds the copied `<scratch>/sibling-*` repos.
   const cwd = (() => { try { return fs.realpathSync(process.cwd()); } catch { return process.cwd(); } })();
-  const writable = writableIn([path.dirname(cwd), os.tmpdir()], settings?.protect ?? []);
+  const writable = writableIn(tryWritableRoots(cwd), settings?.protect ?? []);
   const decisions = new Decisions();
-  const sandbox = settings ? workingSandbox([path.dirname(cwd), os.tmpdir(), ...darwinCacheDir()], settings.protect) : undefined;
+  const sandbox = settings ? workingSandbox(trySandboxRoots(cwd), settings.protect) : undefined;
 
   const ask = async (ctx: ExtensionContext | undefined, what: string, risk: Risk): Promise<string> => {
     if (!ctx?.hasUI) return REFUSE;
