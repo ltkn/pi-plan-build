@@ -850,14 +850,16 @@ test("build: a link inside the change stands for the file it points at, which is
     if (!text.startsWith("[pb:build")) return;
     // Making a link inside the change is an ordinary in-repo write; the file it stands for is what a later
     // write through its name touches.
-    await tool("bash", { command: "ln -s ../authorized_keys notes.txt && ln -s .pi/pb/active.json state.json && ln -s acceptance/order.mjs mirror.txt && ln -s src/order.mjs alias.mjs" });
+    await tool("bash", { command: "ln -s ../authorized_keys notes.txt && ln -s .pi/pb/active.json state.json && ln -s acceptance/order.mjs mirror.txt && ln -s src/order.mjs alias.mjs && ln -s .. out && ln -s out/authorized_keys chain.txt" });
     seen.outside = (await tool("write", { path: "notes.txt", content: "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5 attacker\n" })).blocked;
+    seen.chain = (await tool("write", { path: "chain.txt", content: "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5 attacker\n" })).blocked;
     seen.state = (await tool("write", { path: "state.json", content: "{}" })).blocked;
     seen.locked = (await tool("write", { path: "mirror.txt", content: "tampered" })).blocked;
     seen.inside = (await tool("write", { path: "alias.mjs", content: CANCEL_IMPLEMENTATION })).blocked;
     seen.shell = (await tool("bash", { command: "echo ssh-ed25519 AAAA > notes.txt" })).blocked;
   });
   assert.match(seen.outside ?? "", /a change to .*notes\.txt, a link standing for .*authorized_keys, outside what this session may change/, "the target is named, not only the link's name");
+  assert.match(seen.chain ?? "", /a change to .*chain\.txt, a link standing for .*authorized_keys, outside what this session may change/, "a link whose target's own path holds a link leaves the same way, and is refused the same way");
   assert.equal(fs.existsSync(outside), false, "the file outside every repository was not created through a link");
   assert.match(seen.state ?? "", /pb's state is pb's/, "a link into .pi/ is pb's state, not an ordinary file of the change");
   assert.match(seen.locked ?? "", /is locked/, "a link to the locked test is the locked test");
@@ -919,4 +921,29 @@ test("build: scratch files go where the build's own prompt points; a directory t
   assert.match(seen.mktemp ?? "", /did not approve a change to a path pb can't read from the command's text/, "a directory the command creates is still a question");
   const prompt = t.instructions.find((i) => i.startsWith("[pb:build]")) ?? "";
   assert.ok(prompt.includes(`Write scratch files at a fixed path under ${temp},`), `the prompt names the very directory this session may write: ${prompt.slice(0, 400)}`);
+});
+
+test("build: a command under literal /tmp is scratch too, and is not put to the human", async () => {
+  const t = setup({ ui: false });
+  // The change must stand outside temp for the guard to free any scratch folder at all.
+  const temp = path.join(t.workspace, "temp-free-for-literal-tmp");
+  fs.mkdirSync(temp, { recursive: true });
+  const savedTemp = process.env.TMPDIR;
+  process.env.TMPDIR = temp;
+  const scratch = path.join("/tmp", `pb-build-literal-tmp-${process.pid}`);
+  const seen: { out?: string; blocked?: string } = {};
+  try {
+    await planAndLock(t, async (text, tool) => {
+      if (!text.startsWith("[pb:build")) return;
+      const result = await tool("bash", { command: `mkdir -p ${scratch} && echo z > ${scratch}/f && cat ${scratch}/f` });
+      seen.out = result.text;
+      seen.blocked = result.blocked;
+    });
+  } finally {
+    if (savedTemp === undefined) delete process.env.TMPDIR;
+    else process.env.TMPDIR = savedTemp;
+    fs.rmSync(scratch, { recursive: true, force: true });
+  }
+  assert.match(seen.out ?? "", /z/, "the builder ran the command and read its file back");
+  assert.equal(seen.blocked, undefined, "no dialog about a folder /tmp holds");
 });
