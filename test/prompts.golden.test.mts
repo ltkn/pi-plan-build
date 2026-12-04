@@ -54,6 +54,7 @@ const RENDERED: Record<string, string> = {
   "planner-section-sandboxed": plannerSection(undefined, TEMP, true),
   plan: planPrompt("let admins cancel a pending order"),
   builder: builderPrompt({ lock: LOCK, brief: BRIEF, temp: TEMP }),
+  "builder-sandboxed": builderPrompt({ lock: LOCK, brief: BRIEF, temp: TEMP, sandboxed: true }),
   "builder-fix-pass": builderPrompt({ lock: LOCK, brief: BRIEF, temp: TEMP, findings: OPEN, rest: 3, direction: DIRECTION }),
   "findings-task": findingsTask({ name: "order-cancel", findings: OPEN, rest: 3 }),
   compaction: compactionSummary({ lock: LOCK, changed: ["src/order/cancel.ts"], lastGate: "Gate: RED — 1 problem", pendingRequests: [], stage: "fixing", findings: FINDINGS, rest: 3, direction: DIRECTION }),

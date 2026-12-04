@@ -9,18 +9,8 @@ import { gateReport } from "../extensions/pb/gate.ts";
 import { setNotifySink } from "../extensions/pb/notify.ts";
 import { PLANNER_SECTION } from "../extensions/pb/prompts.ts";
 import { enterLease, gateWorkspaceRoot } from "../extensions/pb/gate-workspace.ts";
-import { setSandboxSwitchedOff, workingSandbox } from "../extensions/pb/sandbox.ts";
-import { CANCEL_IMPLEMENTATION, LOCK, ORDER_TEST, type Agent, planAndLock, setup, sh } from "./harness.mts";
-
-/** A test of the text rules planning falls back on where the machine has no OS sandbox. */
-const withoutSandbox = (body: () => Promise<void>) => async () => {
-  setSandboxSwitchedOff(true);
-  try {
-    await body();
-  } finally {
-    setSandboxSwitchedOff(false);
-  }
-};
+import { workingSandbox } from "../extensions/pb/sandbox.ts";
+import { CANCEL_IMPLEMENTATION, LOCK, ORDER_TEST, type Agent, planAndLock, setup, sh, withoutSandbox } from "./harness.mts";
 
 const implementer: Agent = async (text, tool) => {
   if (text.startsWith("[pb:build")) {
@@ -520,7 +510,7 @@ test("flow: a lock interrupted before it was saved leaves no test file behind on
   assert.match(t.notes.at(-1) ?? "", /removed 1 file a lock wrote.*left alone: .*edited\.test\.mjs/);
 });
 
-test("flow: a neighbour nobody named in `workspace` cannot make the gate red", async () => {
+test("flow: without a sandbox, a neighbour nobody named in `workspace` cannot make the gate red", withoutSandbox(async () => {
   process.env.MOCK_REVIEW = "[]";
   const t = setup({ sibling: true, ui: false });
   await planAndLock(t, async (text, tool) => {
@@ -535,7 +525,7 @@ test("flow: a neighbour nobody named in `workspace` cannot make the gate red", a
   assert.deepEqual(gate.unattributed, [], "an unconfigured repository is never measured, so it is never named");
   assert.equal(gate.ok, true, gateReport(gate));
   assert.equal(t.lastPost().includes("../web"), false, "and it never reaches the human as a problem");
-});
+}));
 
 test("flow: planning names what a command changed only in the project and the siblings `workspace` names", async () => {
   for (const configured of [false, true]) {
@@ -564,7 +554,7 @@ test("flow: a repository the lock names is part of the change with no `workspace
   assert.deepEqual(t.state("order-cancel", "lock.json").repos.map((r: { name: string }) => r.name), [".", "../web"]);
 });
 
-test("flow: a sibling changed behind the gate's back is named and blocks the gate", async () => {
+test("flow: without a sandbox, a sibling changed behind the gate's back is named and blocks the gate", withoutSandbox(async () => {
   process.env.MOCK_REVIEW = "[]";
   const t = setup({ sibling: true, ui: false, config: { workspace: ["../web"] } });
   await planAndLock(t, async (text, tool) => {
@@ -578,7 +568,7 @@ test("flow: a sibling changed behind the gate's back is named and blocks the gat
   assert.equal(gate.ok, false);
   assert.ok(gate.unattributed.includes("../web"), "a tool cannot make a new repository part of the change");
   assert.match(gateReport(gate), /Changed during the build/);
-});
+}));
 
 /* ---------------- the warm gate copy one change keeps, and when it goes ---------------- */
 

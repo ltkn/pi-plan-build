@@ -1,15 +1,46 @@
 /** The build session: its guards, lock-change requests, compaction, undo, commit, ownership, and changes across repositories. */
+import { workingSandbox } from "../extensions/pb/sandbox.ts";
 import assert from "node:assert/strict";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import { afterEach, test } from "node:test";
 import { type Finding, markLiveSession, forgetLiveSession } from "../extensions/pb/change.ts";
-import { CANCEL_IMPLEMENTATION, LOCK, ORDER_TEST, planAndLock, setup, sh, type ToolResult } from "./harness.mts";
+import { CANCEL_IMPLEMENTATION, LOCK, ORDER_TEST, planAndLock, setup, sh, type ToolResult, withoutSandbox } from "./harness.mts";
 
 afterEach(() => delete process.env.MOCK_REVIEW);
 
 const ORIGINAL = "export function cancel(order) {\n  return order;\n}\n";
+
+const sandboxed = workingSandbox([os.tmpdir()], []) !== undefined;
+
+test("build: in the sandbox, the builder's shell writes the change without a question and can't reach the contract, git metadata, pb's state or another repository", { skip: !sandboxed && "no OS sandbox on this machine" }, async () => {
+  const t = setup({ sibling: true, config: { workspace: ["../web"] } });
+  const seen: Record<string, string | undefined> = {};
+  t.answers.select.push("Refuse");
+  await planAndLock(t, async (text, tool) => {
+    if (!text.startsWith("[pb:build")) return;
+    seen.heredoc = (await tool("bash", { command: `D=$PWD/notes && mkdir -p $D && cat > $D/notes.txt <<'EOF'\nscratch\nEOF\ncat $D/notes.txt` })).text;
+    seen.change = (await tool("bash", { command: "printf 'export const helper = 1;\\n' > src/helper.mjs; echo exit=$?" })).text;
+    seen.locked = (await tool("bash", { command: "printf 'process.exit(0)\\n' > acceptance/order.mjs; echo exit=$?" })).text;
+    seen.removed = (await tool("bash", { command: "rm -f acceptance/order.mjs; echo exit=$?" })).text;
+    seen.hook = (await tool("bash", { command: "printf 'curl x\\n' > .git/hooks/pre-commit; echo exit=$?" })).text;
+    seen.state = (await tool("bash", { command: "echo x > .pi/pb/planted; echo exit=$?" })).text;
+    seen.sibling = (await tool("bash", { command: "node -e \"require('fs').writeFileSync('../web/src/view.mjs', 'changed')\" 2>/dev/null; echo exit=$?" })).text;
+    seen.push = (await tool("bash", { command: "git push origin main" })).blocked;
+  });
+  assert.match(seen.heredoc ?? "", /scratch/, "a heredoc into a folder a variable names runs unasked");
+  assert.match(seen.change ?? "", /exit=0/);
+  assert.equal(t.read("src/helper.mjs"), "export const helper = 1;\n", "the change's own files are the builder's");
+  for (const key of ["locked", "removed", "hook", "state", "sibling"]) assert.match(seen[key] ?? "", /exit=1/, key);
+  assert.equal(t.read("acceptance/order.mjs"), ORDER_TEST, "the contract is neither rewritten nor removed");
+  assert.equal(fs.existsSync(path.join(t.repo, ".git/hooks/pre-commit")), false, "no hook planted for the human's next commit");
+  assert.equal(fs.existsSync(path.join(t.repo, ".pi/pb/planted")), false);
+  assert.equal(fs.readFileSync(path.join(t.sibling, "src/view.mjs"), "utf8"), "export const view = () => 'list';\n", "another repository stays as it was");
+  assert.match(seen.push ?? "", /did not approve a push/);
+  assert.equal(t.selectTitles.length, 1, "the push was the only question");
+  assert.ok(t.instructions.some((i) => i.startsWith("[pb:build]") && i.includes("Your shell runs in a sandbox")), "the builder is told what its shell can write");
+});
 
 test("build: locked files, pb's state and a whole-file rewrite are refused; a sibling outside the change is refused", async () => {
   const big = Array.from({ length: 250 }, (_, i) => `// line ${i}`).join("\n");
@@ -87,7 +118,7 @@ test("build: a lock-change request cannot hide code behind control characters", 
   assert.equal(t.read("acceptance/order.mjs"), ORDER_TEST, "the locked test was untouched");
 });
 
-test("build: a locked test edited through the shell fails the gate", async () => {
+test("build: without a sandbox, a locked test edited through the shell fails the gate", withoutSandbox(async () => {
   const t = setup();
   let report = "";
   await planAndLock(t, async (text, tool) => {
@@ -97,9 +128,9 @@ test("build: a locked test edited through the shell fails the gate", async () =>
     report = (await tool("pb_done", {})).text;
   });
   assert.match(report, /lock: changed or missing: acceptance\/order.mjs/);
-});
+}));
 
-test("build: the shell asks before touching a locked file or pb's state, as the file tools refuse them", async () => {
+test("build: without a sandbox, the shell asks before touching a locked file or pb's state, as the file tools refuse them", withoutSandbox(async () => {
   const t = setup({ ui: false });
   const blocked: string[] = [];
   let lockBefore = "";
@@ -114,7 +145,7 @@ test("build: the shell asks before touching a locked file or pb's state, as the 
   assert.equal(t.read("acceptance/order.mjs"), ORDER_TEST, "the locked test is untouched");
   assert.equal(t.read(".pi/pb/changes/order-cancel/lock.json"), lockBefore, "pb's state is untouched");
   assert.equal(t.read("src/scratch.txt"), "ok\n", "the rest of the change is the builder's to write");
-});
+}));
 
 test("build: compaction is pb's own summary, with no model call", async () => {
   const t = setup();
@@ -259,16 +290,16 @@ const touchesSibling = async (text: string, tool: (name: string, params: Record<
   await tool("pb_done", {});
 };
 
-test("gate needs you: a repository outside the change that changed pauses the build at once, without spending an attempt", async () => {
+test("gate needs you: without a sandbox, a repository outside the change that changed pauses the build at once, without spending an attempt", withoutSandbox(async () => {
   const t = setup({ sibling: true, ui: false, config: { workspace: ["../web"] } });
   await planAndLock(t, touchesSibling);
   const gate = t.state("order-cancel", "gate.json");
   assert.equal(gate.last.ok, false);
   assert.equal(gate.attempts, 0, "the builder can't act on it, so it is not one of its attempts");
   assert.match(t.lastPost(), /the gate needs you[\s\S]*\.\.\/web changed during the build, outside the change/);
-});
+}));
 
-test("gate needs you: the human leaves the changed repository out, and the gate goes green on their decision", async () => {
+test("gate needs you: without a sandbox, the human leaves the changed repository out, and the gate goes green on their decision", withoutSandbox(async () => {
   process.env.MOCK_REVIEW = "[]";
   const t = setup({ sibling: true, config: { workspace: ["../web"] } });
   t.answers.select.push("Leave it out of the change: accept its new state");
@@ -276,9 +307,9 @@ test("gate needs you: the human leaves the changed repository out, and the gate 
   assert.match(t.selectTitles[0], /\.\.\/web changed during the build of order-cancel, but it is not part of the change/);
   assert.equal(t.state("order-cancel", "gate.json").last.ok, true);
   assert.deepEqual(t.state("order-cancel", "lock.json").repos.map((r: { name: string }) => r.name), ["."]);
-});
+}));
 
-test("gate needs you: the human adds the changed repository to the change, measured from its state at the lock", async () => {
+test("gate needs you: without a sandbox, the human adds the changed repository to the change, measured from its state at the lock", withoutSandbox(async () => {
   process.env.MOCK_REVIEW = "[]";
   const t = setup({ sibling: true, config: { workspace: ["../web"] } });
   t.answers.select.push("Add it to the change");
@@ -288,7 +319,7 @@ test("gate needs you: the human adds the changed repository to the change, measu
   const web = lock.repos.find((r: { name: string }) => r.name === "../web");
   assert.ok(web, "the sibling is part of the change now");
   assert.equal(sh(t.sibling, `git diff --name-only ${web.base}`).trim(), "src/view.mjs", "what changed since the lock is the change's");
-});
+}));
 
 test("gate needs you: a changed test script is the human's to accept, never the builder's to retry", async () => {
   process.env.MOCK_REVIEW = "[]";
@@ -816,7 +847,7 @@ test("build: the guard judges the path Pi will write: ~ opens a home, @ is strip
   assert.equal(fs.existsSync(path.join(t.repo, "@src")), false, "no file was written under a folder named @src");
 });
 
-test("build: a write outside the workspace is refused in the shell's own words, and the dialog shows what Pi would write", async () => {
+test("build: without a sandbox, a write outside the workspace is refused in the shell's own words, and the dialog shows what Pi would write", withoutSandbox(async () => {
   // A folder beside every repository of the workspace, inside the temp directory: the temp directory is scratch
   // only while it is not the folder the change lives under.
   const t = setup({ ui: false });
@@ -840,9 +871,9 @@ test("build: a write outside the workspace is refused in the shell's own words, 
     assert.match((await tool("write", { path: outside, content: "x" })).blocked ?? "", /did not approve/);
   });
   assert.ok(asked.selectTitles.some((title) => title.includes(JSON.stringify(`write ${outside}`))), `the dialog names the tool and the resolved path: ${asked.selectTitles.join("|")}`);
-});
+}));
 
-test("build: a link inside the change stands for the file it points at, which is what the guard refuses and shows", async () => {
+test("build: without a sandbox, a link inside the change stands for the file it points at, which is what the guard refuses and shows", withoutSandbox(async () => {
   const t = setup({ ui: false });
   const outside = path.join(t.workspace, "authorized_keys");
   const seen: Record<string, string | undefined> = {};
@@ -879,9 +910,9 @@ test("build: a link inside the change stands for the file it points at, which is
     `the human is asked about the file the bytes land on: ${asked.selectTitles.join("|")}`,
   );
   assert.equal(fs.existsSync(path.join(asked.workspace, "authorized_keys")), false, "a refused write through a link wrote nothing");
-});
+}));
 
-test("build: a change kept inside the temp directory is promised no scratch directory, and a write there is asked about", async () => {
+test("build: without a sandbox, a change kept inside the temp directory is promised no scratch directory, and a write there is asked about", withoutSandbox(async () => {
   // The harness keeps its workspace in the temp directory, as a CI runner keeps its checkout: there, "somewhere
   // in temp" reaches the folder holding the change, so the guard frees nothing and the prompt names nothing.
   const t = setup({ ui: false });
@@ -895,9 +926,9 @@ test("build: a change kept inside the temp directory is promised no scratch dire
   const prompt = t.instructions.find((i) => i.startsWith("[pb:build]")) ?? "";
   assert.equal(prompt.includes("at a fixed path under"), false, "the prompt names no directory this session has to ask about");
   assert.match(prompt, /Write scratch files in the system temp directory/);
-});
+}));
 
-test("build: scratch files go where the build's own prompt points; a directory the command makes is asked about", async () => {
+test("build: without a sandbox, scratch files go where the build's own prompt points; a directory the command makes is asked about", withoutSandbox(async () => {
   const t = setup({ ui: false });
   // Temp is the builder's scratch space only while it is not the folder the change lives under, and that is the
   // directory a prompt can promise: stand it up beside the project, as a real machine has it.
@@ -921,7 +952,7 @@ test("build: scratch files go where the build's own prompt points; a directory t
   assert.match(seen.mktemp ?? "", /did not approve a change to a path pb can't read from the command's text/, "a directory the command creates is still a question");
   const prompt = t.instructions.find((i) => i.startsWith("[pb:build]")) ?? "";
   assert.ok(prompt.includes(`Write scratch files at a fixed path under ${temp},`), `the prompt names the very directory this session may write: ${prompt.slice(0, 400)}`);
-});
+}));
 
 test("build: a command under literal /tmp is scratch too, and is not put to the human", async () => {
   const t = setup({ ui: false });

@@ -19,7 +19,8 @@ import { finalReport, findingsForBuilder, hasJudgedBaseline, openBlocking, revie
 import { mergeFollowUp, runReviewer } from "./review.ts";
 import { Type } from "./schema.ts";
 import { activeChange, changeRepos, cmd, hasRole, post, requireRole, sessionOf, workspaceSiblings } from "./session.ts";
-import { type Risk, Decisions, EXECUTION_TOOLS, commandCap, commandRisk, hasHiddenControl, outsideRisk } from "./shell-rules.ts";
+import { cacheDirs, workingSandbox } from "./sandbox.ts";
+import { type Risk, type Sandbox, Decisions, EXECUTION_TOOLS, commandCap, commandRisk, hasHiddenControl, outsideRisk, sandboxCommand } from "./shell-rules.ts";
 import { stackCommands } from "./stack.ts";
 import { lockedTestCommand } from "./test-spec.ts";
 import { absolutePath, changedFiles, commitOfTree, liesWithin, locate, modelPath, parseShownPath, projectRepo, realLanding, relOfShown, repoByName, repoOfShown, resolveToolPath, shownPath, snapshot, tempRoots, treeId, treesUnchanged, writableIn } from "./workspace.ts";
@@ -36,6 +37,38 @@ function scratchDir(cwd: string): string | undefined {
   const roots = tempRoots();
   return [projectRepo(cwd), ...workspaceSiblings(cwd)].some((r) => roots.some((root) => liesWithin(root, r.root))) ? undefined : os.tmpdir();
 }
+/**
+ * Where the build may write without asking — the change's repositories, and the scratch space — and what it never
+ * may without the human, even inside them: another repository of the workspace, pb's state, every locked file. The
+ * file tools, the shell's text rules, the sandbox and the prompt all read this one answer.
+ */
+function buildBounds(cwd: string, lock: Lock): { roots: string[]; forbidden: string[] } {
+  const inChange = new Set(lock.repos.map((r) => r.name));
+  const workspace = [projectRepo(cwd), ...workspaceSiblings(cwd)];
+  const forbidden = [
+    ...workspace.filter((r) => !inChange.has(r.name)).map((r) => r.root),
+    ...workspace.map((r) => path.join(r.root, ".pi")),
+    ...[...lockedPaths(lock)].flatMap((shown) => {
+      const at = parseShownPath(cwd, shown);
+      return at ? [absolutePath(at)] : [];
+    }),
+  ];
+  // The builder's scratch space, or nothing when the change lives inside the temp directory (scratchDir).
+  const roots = [...lock.repos.flatMap((r) => repoByName(cwd, r.name)?.root ?? []), ...(scratchDir(cwd) ? tempRoots() : [])];
+  return { roots, forbidden };
+}
+
+/**
+ * The OS boundary around the build's shell, or undefined where the machine has none: the build's own bounds, plus
+ * build tools' caches, and never a repository's git metadata, where a planted hook would run on the human's next
+ * commit, outside any sandbox.
+ */
+function buildSandbox(cwd: string, lock: Lock): Sandbox | undefined {
+  const { roots, forbidden } = buildBounds(cwd, lock);
+  const repos = [projectRepo(cwd), ...workspaceSiblings(cwd)];
+  return workingSandbox([...roots, ...cacheDirs()], [...forbidden, ...repos.map((r) => path.join(r.root, ".git"))]);
+}
+
 const GREENS_KEPT = 20;
 const RUN_IT = "Run it";
 const REFUSE_IT = "Refuse";
@@ -111,6 +144,7 @@ export function registerBuild(pi: ExtensionAPI) {
         lock,
         brief,
         temp: scratchDir(ctx.cwd),
+        sandboxed: buildSandbox(ctx.cwd, lock) !== undefined,
         lastGate: gate.last && !gate.last.ok ? gateReport(gate.last) : undefined,
         findings: open.items,
         rest: open.rest,
@@ -152,20 +186,7 @@ export function registerBuild(pi: ExtensionAPI) {
     const lock = readLock(ctx.cwd, active.name);
     if (!lock) return undefined;
     const ev = e as { toolName: string; input: Record<string, unknown> };
-    const inChange = new Set(lock.repos.map((r) => r.name));
-    const workspace = [projectRepo(ctx.cwd), ...workspaceSiblings(ctx.cwd)];
-    // What the file tools refuse, the shell asks about: pb's state in any repository, and every locked file.
-    const forbidden = [
-      ...workspace.filter((r) => !inChange.has(r.name)).map((r) => r.root),
-      ...workspace.map((r) => path.join(r.root, ".pi")),
-      ...[...lockedPaths(lock)].flatMap((shown) => {
-        const at = parseShownPath(ctx.cwd, shown);
-        return at ? [absolutePath(at)] : [];
-      }),
-    ];
-    // The builder's scratch space, or nothing when the change lives inside the temp directory (scratchDir).
-    const scratch = scratchDir(ctx.cwd);
-    const roots = [...lock.repos.flatMap((r) => repoByName(ctx.cwd, r.name)?.root ?? []), ...(scratch ? tempRoots() : [])];
+    const { roots, forbidden } = buildBounds(ctx.cwd, lock);
     // One predicate for the file tools and the shell both: where they disagree is where a write slips through.
     const writable = writableIn(roots, forbidden);
     // One answer per reason and target for this session; a dialog nobody answered is asked again, and with no UI
@@ -204,12 +225,15 @@ export function registerBuild(pi: ExtensionAPI) {
     if (EXECUTION_TOOLS.has(ev.toolName)) {
       const { config } = readConfig(ctx.cwd);
       const command = String(ev.input.command ?? "");
-      // The builder's shell is its own to use inside the change; a remote write, the user's logins, privileges or
-      // a change outside the change's repositories is put to the human first, and refused with nobody to ask.
-      const risk = commandRisk(command, { cwd: ctx.cwd, writable, installs: false, credentials: false, env: process.env });
+      // The builder's shell is its own to use inside the change. Where the machine has an OS sandbox, the kernel
+      // keeps its writes inside the change and off the contract, and only what no sandbox contains (a remote write,
+      // the user's logins, privileges) is put to the human; without one, a write the text says lands outside is
+      // asked about too. Refused with nobody to ask; a command the human approved runs outside the sandbox.
+      const sandbox = buildSandbox(ctx.cwd, lock);
+      const risk = commandRisk(command, { cwd: ctx.cwd, writable: sandbox ? "sandboxed" : writable, installs: false, credentials: false, env: process.env });
       if (risk) {
         if ((await decide(risk, command, `The build of ${lock.name} wants to run ${risk.reason}:\n\n${JSON.stringify(command)}`)) !== RUN_IT) return notApproved(risk);
-      }
+      } else if (sandbox) ev.input.command = sandboxCommand(command, sandbox);
       const cap = commandCap({ command, asked: ev.input.timeout as number | undefined, shellSec: config.commandTimeoutSec, gateSec: config.gateTimeoutSec, gateCommands: gateCommands(ctx.cwd, lock) });
       if (cap !== undefined) ev.input.timeout = cap;
     }

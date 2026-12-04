@@ -164,7 +164,7 @@ const lockedList = (lock: Lock) => {
   return lines.join("\n");
 };
 
-export function builderPrompt(o: { lock: Lock; brief: string; temp?: string; lastGate?: string; findings?: Finding[]; rest?: number; direction?: string; extra?: string }): string {
+export function builderPrompt(o: { lock: Lock; brief: string; temp?: string; sandboxed?: boolean; lastGate?: string; findings?: Finding[]; rest?: number; direction?: string; extra?: string }): string {
   // The change is named on its own line, not in the tag: the instruction that starts a build reads the same
   // whether it is the first pass or one the human sent back.
   const pass = (o.findings ?? []).length
@@ -191,7 +191,9 @@ export function builderPrompt(o: { lock: Lock; brief: string; temp?: string; las
     "",
     "How to work:",
     "- Read the Pointers, then the tests; reuse what the codebase already has, and follow the engineering standards in AGENTS.md. A broad question about the codebase goes to pb_explore, an experiment whose output this session doesn't need (library behaviour, a benchmark) to pb_try; each starts from nothing, so give it what you know. This session stays lean.",
-    `- Your shell runs freely inside the change's repositories. pb asks the human before a command that writes to a locked file, pb's state (\`.pi/\`), another repository or a system beyond this machine; when refused, don't look for another way: name it at pb_done. ${scratchHint(o.temp, "the human")}`,
+    o.sandboxed
+      ? `- ${o.temp !== undefined && safeLine(o.temp) === o.temp ? `Write scratch files under ${o.temp}. ` : ""}Your shell runs in a sandbox: it can write the change's repositories${o.temp !== undefined ? ", the temp directory" : ""} and build tools' caches, never a locked file, a repository's \`.git\`, pb's state (\`.pi/\`) or another repository (a write there fails with "Operation not permitted"). pb asks the human before a command that reaches beyond this machine or uses their logins; when refused, don't look for another way: name it at pb_done.`
+      : `- Your shell runs freely inside the change's repositories. pb asks the human before a command that writes to a locked file, pb's state (\`.pi/\`), another repository or a system beyond this machine; when refused, don't look for another way: name it at pb_done. ${scratchHint(o.temp, "the human")}`,
     "- Make the locked tests pass, and keep the project's own build, tests and lint green. Add your own tests where the change needs more than the acceptance tests prove.",
     "- Edit an existing file with `edit`: pb refuses a `write` that rewrites an existing file of more than 200 lines.",
     "- A locked test you believe is wrong: call pb_lock_change with the test, its new content and why, then carry on with the rest. The human decides when you call pb_done. Never work around a locked test.",

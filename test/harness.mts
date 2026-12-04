@@ -6,6 +6,7 @@
  * once the run that sent it has settled; a replaced session's pi and ctx throw if used again.
  * The fresh reviewer is test/mock-pi.mjs (PI_PB_PI_COMMAND), told what to report through MOCK_REVIEW.
  */
+import { setSandboxSwitchedOff } from "../extensions/pb/sandbox.ts";
 import { execSync } from "node:child_process";
 import * as fs from "node:fs";
 import * as os from "node:os";
@@ -350,5 +351,18 @@ export const until = async (cond: () => boolean, ms = 5000) => {
   while (!cond()) {
     if (Date.now() - start > ms) throw new Error("timed out waiting");
     await new Promise((r) => setTimeout(r, 10));
+  }
+};
+
+/**
+ * A test of what stands in where the machine has no OS sandbox: the shells' text rules, and the gate catching a
+ * write the builder's shell made outside the change, which a sandbox would have refused before it happened.
+ */
+export const withoutSandbox = (body: () => Promise<void>) => async () => {
+  setSandboxSwitchedOff(true);
+  try {
+    await body();
+  } finally {
+    setSandboxSwitchedOff(false);
   }
 };
