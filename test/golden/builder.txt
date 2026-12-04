@@ -1,4 +1,4 @@
-words: 403
+words: 400
 
 [pb:build]
 Change: order-cancel — Admins can cancel a pending order
@@ -13,7 +13,7 @@ A pending order can be cancelled by an admin; any other order refuses with 409.
 ## Decisions
 - 409 for a non-pending order: the client shows its message.
 
-Locked acceptance tests (read-only; each must pass when pb runs it as `node <file>` from its repository's root):
+Locked acceptance tests (read-only; each must pass when pb runs it from its repository's root):
 - `node acceptance/cancel-order.mjs`
 - `node acceptance/cancel-order.mjs` in ../web
 

@@ -14,6 +14,7 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 import { KEBAB_NAME } from "./names.ts";
 import { hasHiddenControl } from "./shell-rules.ts";
+import { CARGO_TARGET, JVM_CLASS, NATIVE_RUNNERS, type NativeLock, type NativeRunner } from "./locked-tests.ts";
 import { lockedTestCommand } from "./test-spec.ts";
 import { COMMIT_ID, PROJECT, isRepoName, isShownPath, relOfShown, repoOfShown } from "./workspace.ts";
 import type { CheckName, CheckOutcome, GateResult } from "./gate.ts";
@@ -25,6 +26,11 @@ export interface LockedFile {
   /** the shown path ("src/a.test.ts", "../web/src/a.test.ts") */
   path: string;
   sha256: string;
+}
+
+/** A locked acceptance test: a `node <file>` script, or with `native`, a test in the project's own framework. */
+export interface LockedTest extends LockedFile {
+  native?: NativeLock;
 }
 
 export interface ContractFixture {
@@ -52,7 +58,7 @@ export interface Lock {
   title: string;
   lockedAt: string;
   /** the acceptance tests: the one list the gate runs, each as `node <file>` */
-  tests: LockedFile[];
+  tests: LockedTest[];
   fixtures: ContractFixture[];
   /** every fixture file, source and copies, with its hash: locked like the tests */
   fixtureFiles: LockedFile[];
@@ -207,6 +213,23 @@ const recordOf = (v: unknown, decode: (x: unknown) => string | undefined): Recor
 const decodeLockedFile = (x: unknown): LockedFile | undefined =>
   isRecord(x) && isShownPath(x.path) && isSha256(x.sha256) ? { path: x.path, sha256: x.sha256 } : undefined;
 
+const decodeNative = (x: unknown): NativeLock | undefined => {
+  if (!isRecord(x) || !NATIVE_RUNNERS.includes(x.runner as NativeRunner)) return undefined;
+  const runner = x.runner as NativeRunner;
+  if (typeof x.cases !== "number" || !Number.isInteger(x.cases) || x.cases < 1 || x.cases > 10_000) return undefined;
+  const pattern = runner === "maven" || runner === "gradle" ? JVM_CLASS : runner === "cargo" ? CARGO_TARGET : undefined;
+  if (pattern ? !(isString(x.target) && pattern.test(x.target)) : x.target !== undefined) return undefined;
+  return { runner, cases: x.cases, ...(pattern ? { target: x.target as string } : {}) };
+};
+
+const decodeLockedTest = (x: unknown): LockedTest | undefined => {
+  const file = decodeLockedFile(x);
+  if (!file || !isRecord(x)) return undefined;
+  if (x.native === undefined) return file;
+  const native = decodeNative(x.native);
+  return native ? { ...file, native } : undefined;
+};
+
 const decodeFixture = (x: unknown): ContractFixture | undefined => {
   if (!isRecord(x) || !isShownPath(x.source)) return undefined;
   const copies = arrayOf(x.copies, (c) => (isShownPath(c) ? c : undefined));
@@ -250,7 +273,7 @@ const decodeRequest = (x: unknown): LockChangeRequest | undefined => {
 export function decodeLock(raw: unknown, name: string): Lock | undefined {
   if (!isRecord(raw) || raw.name !== name || !isString(raw.title)) return undefined;
   const repos = arrayOf(raw.repos, decodeRepo);
-  const tests = arrayOf(raw.tests, decodeLockedFile);
+  const tests = arrayOf(raw.tests, decodeLockedTest);
   const fixtures = arrayOf(raw.fixtures, decodeFixture);
   const fixtureFiles = arrayOf(raw.fixtureFiles, decodeLockedFile);
   const commandInputs = arrayOf(raw.commandInputs, decodeLockedFile);

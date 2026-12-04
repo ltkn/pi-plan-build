@@ -1,9 +1,9 @@
-words: 240
+words: 237
 
 [pb] This build session was compacted. Where the build of order-cancel (Admins can cancel a pending order) stands:
 
 The brief: .pi/pb/changes/order-cancel/brief.md (read it again before going on).
-Locked acceptance tests (read-only; each must pass when pb runs it as `node <file>` from its repository's root):
+Locked acceptance tests (read-only; each must pass when pb runs it from its repository's root):
 - `node acceptance/cancel-order.mjs`
 - `node acceptance/cancel-order.mjs` in ../web
 

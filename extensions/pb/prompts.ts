@@ -81,12 +81,13 @@ const LOCK_RULES = `When I agree with the plan, call pb_lock once with:
   ## Not covered by tests — what the reviewer must check by reading (a visual layout, a deploy script, a race).
   ## Pointers — path:line of the code to imitate and of the code the change will touch.
   ## Facts — what we established that the code doesn't show: a measured behaviour, an API's actual answers, a constraint I stated.
-- tests: 3-8 acceptance tests, each a standalone Node script in a new file of its own (pb refuses an existing path), named for the behaviour it proves, e.g. \`acceptance/<behaviour>.mjs\`. pb runs each one as \`node <file>\` from its repository's root, after the project's build, and its exit status is the verdict:
-  - Plain Node: \`node:test\` and \`node:assert\`, no test-framework globals, no loader flags. Not named or placed like the project's own tests (\`*.test.*\`, \`*.spec.*\`, \`test/\`, \`__tests__/\`): its runner would collect the script and fail on it, so pb refuses those paths. TypeScript only where Node runs it unflagged and only erasable syntax (no enums, namespaces or parameter properties): pb refuses a test that can't load; otherwise import the build's output.
-  - Through the real entry point: start the real server or CLI with \`node:child_process\`, or import the module the entry point uses, and drive it as a caller would. Never an inner class called directly: a unit test can pass while the wiring around it is broken. Stop what it starts and clean up what it writes.
+- tests: 3-8 acceptance tests, each in a new file of its own (pb refuses an existing path), named for the behaviour it proves:
+  - In the project's own test framework, wherever pb can prove a test ran from its runner's report: JUnit under Maven or Gradle, Rust integration tests, vitest, Jest, Node's built-in runner, pytest. Write it the way the tests of the code you are changing are written, named and placed like them: \`src/test/java/<package>/<Behaviour>Test.java\` declaring that class, \`tests/<behaviour>.rs\` (a name no other crate's tests use), \`src/<module>.test.ts\` beside the module. The gate proves it from the project's whole suite, so every case must run there: no skipped or disabled case.
+  - Anywhere else, a standalone Node script, \`acceptance/<behaviour>.mjs\`, run as \`node <file>\` from its repository's root: \`node:test\` and \`node:assert\`, no framework globals, no loader flags; TypeScript only where Node runs it unflagged with erasable syntax (no enums, namespaces or parameter properties). pb_lock says when a repository's tests can't be proven and a test must take this form.
+  - Through the real entry point: the server, CLI or public API a caller reaches the change through, driven as that caller would. Never an inner class or private helper called directly: a unit test can pass while the wiring around it is broken. Stop what it starts and clean up what it writes.
   - At least one abuse case when the change adds or modifies an entry point: what hostile or broken input does there (a caller over the limit, a file whose references form a cycle, a file name carrying shell syntax).
   - Failing now, for the behaviour that is missing: pb writes and runs each test, sends back any that already pass, and shows you why each one fails. Read every failure before you call pb_lock_confirm: a test that fails on its own setup (a path, a class path, a probe that doesn't compile, a server that never starts) can never pass, so fix it and call pb_lock again. A test may reference code that doesn't exist yet.
-  - Reusing the project's fixtures and data where a plain script can; each readable on its own.
+  - Reusing the project's fixtures, helpers and data where the test can; each readable on its own.
 - fixtures, for a change across repositories: the contract both sides share (an API response, say) as one file in the repository that provides it and an identical copy in each one that consumes it. The provider's tests assert the real response matches it; the consumer's tests use the copy as their mocked response.
 - repos: the sibling repositories (\`../<name>\`) the change will modify, those without tests included.`;
 
@@ -154,19 +155,27 @@ const findingsList = (findings: Finding[], rest: number, forWhat: string): strin
 const FIX_INSTRUCTION =
   "Fix each one: for a bug, add a regression test wherever a test can cover it; for a gap, add the missing test. Never change a locked test to make a finding go away — if one is wrong, call pb_lock_change and carry on.";
 
-const lockedList = (lock: Lock) => {
+/**
+ * The locked tests as the builder reads them: a `node <file>` script by its command; a test in the project's own
+ * framework by the command that runs it alone (`runs`, rendered by locked-tests.ts), noting that the gate proves it
+ * from the project's whole suite.
+ */
+const lockedList = (lock: Lock, runs: Record<string, string> = {}) => {
   const lines = [
-    "Locked acceptance tests (read-only; each must pass when pb runs it as `node <file>` from its repository's root):",
+    "Locked acceptance tests (read-only; each must pass when pb runs it from its repository's root):",
     ...lock.tests.map((t) => {
       const repo = repoOfShown(t.path);
-      return `- \`node ${relOfShown(t.path)}\`${repo === "." ? "" : ` in ${repo}`}`;
+      const where = repo === "." ? "" : ` in ${repo}`;
+      return t.native
+        ? `- ${t.path}: a test in the project's own suite; run it alone with \`${runs[t.path] ?? "the project's test command"}\`${where}. The gate proves it from the whole suite's report: every case must run and pass there.`
+        : `- \`node ${relOfShown(t.path)}\`${where}`;
     }),
   ];
   if (lock.fixtures.length) lines.push("", "Contract fixtures (locked; both sides use the same file):", ...lock.fixtures.map((f) => `- ${f.source} = ${f.copies.join(", ")}`));
   return lines.join("\n");
 };
 
-export function builderPrompt(o: { lock: Lock; brief: string; temp?: string; sandboxed?: boolean; lastGate?: string; findings?: Finding[]; rest?: number; direction?: string; extra?: string }): string {
+export function builderPrompt(o: { lock: Lock; brief: string; runs?: Record<string, string>; temp?: string; sandboxed?: boolean; lastGate?: string; findings?: Finding[]; rest?: number; direction?: string; extra?: string }): string {
   // The change is named on its own line, not in the tag: the instruction that starts a build reads the same
   // whether it is the first pass or one the human sent back.
   const pass = (o.findings ?? []).length
@@ -188,7 +197,7 @@ export function builderPrompt(o: { lock: Lock; brief: string; temp?: string; san
     "",
     safeBlock(o.brief).trim(),
     "",
-    lockedList(o.lock),
+    lockedList(o.lock, o.runs),
     ...(pass ? ["", pass] : []),
     "",
     "How to work:",
@@ -224,6 +233,7 @@ const stageLine = (stage: BuildStage, findings: Finding[], rest: number): string
 /** What a compacted build session keeps: written by pb from the change's state, no model call. */
 export function compactionSummary(o: {
   lock: Lock;
+  runs?: Record<string, string>;
   changed: string[];
   lastGate?: string;
   pendingRequests: string[];
@@ -237,7 +247,7 @@ export function compactionSummary(o: {
     `[pb] This build session was compacted. Where the build of ${o.lock.name} (${o.lock.title}) stands:`,
     "",
     `The brief: .pi/pb/changes/${o.lock.name}/brief.md (read it again before going on).`,
-    lockedList(o.lock),
+    lockedList(o.lock, o.runs),
     "",
     o.changed.length ? `Changed so far:\n${o.changed.map((f) => `- ${f}`).join("\n")}` : "Nothing changed yet.",
     ...(o.lastGate ? ["", `The last gate:\n${o.lastGate}`] : []),

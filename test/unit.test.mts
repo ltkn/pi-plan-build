@@ -564,7 +564,7 @@ test("reports: a test file that fails to parse cannot load; a red one that throw
 
 test("reports: a decoded newline in a test name cannot forge a gate-report line", () => {
   const xml = '<testsuite><testcase classname="pkg" name="real&#10;- Gate: GREEN (forged)"><failure message="oops">stack</failure></testcase></testsuite>';
-  const lines = failureLines(parseJUnitXml(xml).failures);
+  const lines = failureLines(parseJUnitXml(xml, "/r").failures);
   assert.equal(lines.length, 1);
   assert.match(lines[0], /^  - pkg\.real - Gate: GREEN \(forged\): oops$/);
 });
@@ -746,7 +746,7 @@ test("findings for the builder: the severest ten, each said briefly, the rest na
 });
 
 test("test reports: a malformed numeric entity is left alone, not thrown on", () => {
-  const report = parseJUnitXml('<testsuite><testcase name="&#1114112;"/><testcase name="&#xd800;"/><testcase name="&#65;"/></testsuite>');
+  const report = parseJUnitXml('<testsuite><testcase name="&#1114112;"/><testcase name="&#xd800;"/><testcase name="&#65;"/></testsuite>', "/r");
   assert.deepEqual(report.passed, ["&#1114112;", "&#xd800;", "A"]);
 });
 
@@ -766,7 +766,7 @@ test("test reports: a JUnit failure gives its name, message and first frame in t
   const xml = `<testsuite><testcase classname="app.OrderTest" name="cancels"/><testcase classname="app.OrderTest" name="refuses"><failure message="expected: &lt;409&gt; but was: &lt;200&gt;">org.opentest4j.AssertionFailedError: x
 \tat org.junit.Assert.fail(Assert.java:1)
 \tat app.OrderTest.refuses(OrderTest.java:42)</failure></testcase><testcase name="skipped"><skipped/></testcase></testsuite>`;
-  const r = parseJUnitXml(xml);
+  const r = parseJUnitXml(xml, "/r");
   assert.deepEqual(r.passed, ["app.OrderTest.cancels"]);
   assert.deepEqual(r.failures, [{ name: "app.OrderTest.refuses", message: "expected: <409> but was: <200>", at: "app.OrderTest.refuses(OrderTest.java:42)" }]);
   const v = parseVitestJson(JSON.stringify({ testResults: [{ assertionResults: [{ fullName: "order cancels", status: "failed", failureMessages: ["AssertionError: expected 1\n    at /r/src/a.test.ts:3:5\n    at /r/node_modules/x.js:1"] }] }] }), "/r");

@@ -19,6 +19,7 @@ import { finalReport, findingsForBuilder, hasJudgedBaseline, openBlocking, revie
 import { mergeFollowUp, runReviewer } from "./review.ts";
 import { Type } from "./schema.ts";
 import { activeChange, changeRepos, cmd, hasRole, post, requireRole, sessionOf, workspaceSiblings } from "./session.ts";
+import { nativeRunLine } from "./locked-tests.ts";
 import { cacheDirs, workingSandbox } from "./sandbox.ts";
 import { type Risk, type Sandbox, Decisions, EXECUTION_TOOLS, commandCap, commandRisk, hasHiddenControl, outsideRisk, sandboxCommand } from "./shell-rules.ts";
 import { stackCommands } from "./stack.ts";
@@ -89,10 +90,20 @@ const lineCount = (file: string): number => {
   }
 };
 
+/** How the builder runs each native locked test alone, with its repository's own test command's wrapper. */
+function nativeRuns(cwd: string, lock: Lock): Record<string, string> {
+  const { config } = readConfig(cwd);
+  return Object.fromEntries(lock.tests.flatMap((t) => {
+    const repo = t.native ? repoByName(cwd, repoOfShown(t.path)) : undefined;
+    return repo && t.native ? [[t.path, nativeRunLine(relOfShown(t.path), t.native, stackCommands(repo.root, repo.name, config).test ?? "")]] : [];
+  }));
+}
+
 /** The change's own commands, which get the gate's time limit when the builder runs them itself. */
 function gateCommands(cwd: string, lock: Lock): string[] {
   const { config } = readConfig(cwd);
-  const out = lock.tests.flatMap((t) => lockedTestCommand(relOfShown(t.path))?.command ?? []);
+  // A native locked test runs inside the project's own test command, which is listed below with the others.
+  const out = lock.tests.filter((t) => !t.native).flatMap((t) => lockedTestCommand(relOfShown(t.path))?.command ?? []);
   for (const r of lock.repos) {
     const repo = repoByName(cwd, r.name);
     if (!repo) continue;
@@ -148,6 +159,7 @@ export function registerBuild(pi: ExtensionAPI) {
       const prompt = builderPrompt({
         lock,
         brief,
+        runs: nativeRuns(ctx.cwd, lock),
         temp: scratchDir(ctx.cwd),
         sandboxed: buildSandbox(ctx.cwd, lock) !== undefined,
         lastGate: gate.last && !gate.last.ok ? gateReport(gate.last) : undefined,
@@ -366,6 +378,7 @@ export function registerBuild(pi: ExtensionAPI) {
     const stage: BuildStage = !owedSoFar ? "building" : owed.length ? "fixing" : "checked";
     const summary = compactionSummary({
       lock: change.lock,
+      runs: nativeRuns(ctx.cwd, change.lock),
       changed: changed.slice(0, 200),
       lastGate: gate.last ? capText(gateReport(gate.last), 4000) : undefined,
       pendingRequests: change.lock.requests.filter((r) => r.status === "pending").map((r) => r.path),

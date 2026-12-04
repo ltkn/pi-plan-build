@@ -10,8 +10,10 @@ between the agent and "done":
 
 1. **Plan together.** You and Pi agree on what to build. Nothing in the project changes yet.
 2. **Lock it.** Agreeing the plan is the approval: the planner writes a short brief and 3–8 acceptance tests
-   that drive the real entry point, an abuse case among them. pb sees each one fail, then locks them: the
-   build can't change them.
+   that drive the real entry point, an abuse case among them — in the project's own test framework (JUnit
+   with Maven or Gradle, Rust integration tests, vitest, Jest, Node's runner, pytest), or as standalone Node
+   scripts where pb can't read the runner's report. pb runs each one and shows the planner why it fails, then
+   locks them: the build can't change them, and the gate proves them from your own suite's report.
 3. **Build in a fresh session.** The builder knows only the brief and the tests. When it says done, pb runs
    the gate itself (format, build, the locked tests, the suite, lint, analyzers, test weakening, hygiene) and
    sends every failure back at once. Those commands run in a private copy of the change, never in your working

@@ -16,7 +16,8 @@ import { packageScript } from "./manifest.ts";
 import { safeBlock, safeLine } from "./markdown.ts";
 import { lockedTestCommand } from "./test-spec.ts";
 import { stackCommands } from "./stack.ts";
-import { type TestFailure, type TestReport, expectsReport, failureLines, testsFailed, withReport } from "./test-reports.ts";
+import { proveLocked } from "./locked-tests.ts";
+import { type ReportedCase, type TestFailure, type TestReport, expectsReport, failureLines, testsFailed, withReport } from "./test-reports.ts";
 import { type Repo, absolutePath, changedFiles, parseShownPath, relOfShown, repoByName, repoOfShown, shownPath, snapshot, treesUnchanged, treeId } from "./workspace.ts";
 
 export type CheckName = "lock" | "contract fixtures" | "format" | "build" | "locked tests" | "tests" | "lint" | "analyzer";
@@ -77,14 +78,14 @@ const readFile = (file: string) => {
 };
 
 /** `evidence` binds a report to this run: pb-owned output for vitest/pytest, a strict marker for JUnit. */
-export async function runTests(command: CommandInput, repo: Repo, timeoutSec: number, signal?: AbortSignal, evidence?: { reportDir: string; markerMs: number }): Promise<{ result: CommandResult; failures?: TestFailure[]; passed?: string[]; files?: string[]; reported: boolean; noTests: boolean }> {
+export async function runTests(command: CommandInput, repo: Repo, timeoutSec: number, signal?: AbortSignal, evidence?: { reportDir: string; markerMs: number }): Promise<{ result: CommandResult; failures?: TestFailure[]; passed?: string[]; cases?: ReportedCase[]; reported: boolean; noTests: boolean }> {
   const report = withReport(command, repo.root, evidence?.reportDir);
   const started = evidence?.markerMs ?? Date.now() - 1000;
   try {
     const result = await runCommand(report.command, repo.root, { timeoutSec, signal });
     let parsed: TestReport | undefined;
     try {
-      parsed = report.read(started);
+      parsed = report.read(started, result.output);
     } catch {
       // A broken report can't fail the gate on its own: the runner's own result still decides.
     }
@@ -93,7 +94,7 @@ export async function runTests(command: CommandInput, repo: Repo, timeoutSec: nu
       result: { ...result, command: commandText(command) },
       failures: parsed?.failures,
       passed: parsed?.passed,
-      files: parsed?.files,
+      cases: parsed?.cases,
       reported: parsed !== undefined,
       noTests: (parsed !== undefined && total === 0) || (expectsReport(command, repo.root) && parsed === undefined),
     };
@@ -229,6 +230,7 @@ export async function runGate(input: GateInput): Promise<GateResult> {
       const { stack } = p;
       const progress = (what: string) => input.onProgress?.(`${p.repo.name === "." ? "" : `${p.repo.name} · `}${what}`);
 
+      let suiteReport: TestReport | undefined;
       const run = async (check: CheckName, command: CommandInput | null, tests = false): Promise<boolean> => {
         if (!command) {
           checks.push({ repo: p.repo.name, check, status: "not configured" });
@@ -241,8 +243,9 @@ export async function runGate(input: GateInput): Promise<GateResult> {
         const markerMs = Date.now();
         const ran = tests
           ? await runTests(command, copy.repo, timeoutSec, signal, { reportDir: workspace.reportDir, markerMs })
-          : { result: await runCommand(command, copy.repo.root, { timeoutSec, signal }), failures: undefined, noTests: false, passed: undefined, files: undefined };
+          : { result: await runCommand(command, copy.repo.root, { timeoutSec, signal }), failures: undefined, noTests: false, passed: undefined, cases: undefined, reported: false };
         const { result: r, failures, noTests } = ran;
+        if (check === "tests") suiteReport = ran.reported ? { passed: ran.passed ?? [], failures: failures ?? [], cases: ran.cases ?? [] } : undefined;
         const bad = testsFailed(r, failures) || noTests;
         const detail = noTests && !failures?.length ? "the test command ran no tests" : failedDetail(r, failures);
         checks.push({ repo: p.repo.name, check, command: text, status: bad ? "failed" : "passed", ...(bad ? { detail, ...(failures?.length ? { failures } : {}) } : {}) });
@@ -256,7 +259,7 @@ export async function runGate(input: GateInput): Promise<GateResult> {
         // One `node <file>` per locked test. The files come from lock.tests — the same hashed list the build guard
         // protects — so a name that is not a locked test can never be labelled a "locked tests" proof. Its exit
         // status, not argv text or a report the test process writes, is the proof that the contract ran.
-        for (const file of lockedTestsIn(lock, p.repo.name)) {
+        for (const file of lockedTestsIn(lock, p.repo.name).filter((t) => !t.native)) {
           const rendered = lockedTestCommand(relOfShown(file.path));
           if (!rendered) {
             checks.push({ repo: p.repo.name, check: "locked tests", status: "failed", detail: `pb cannot run ${safeLine(file.path)} on its own.` });
@@ -265,6 +268,12 @@ export async function runGate(input: GateInput): Promise<GateResult> {
           await run("locked tests", argvCommand(rendered.command, rendered.argv), true);
         }
         if (stack.test) await run("tests", shellCommand(stack.test), true);
+        // A locked test in the project's own framework is proven by the suite that just ran, never by a run of its
+        // own: its cases must be in that report, all passed — so it also runs in the project's normal build.
+        for (const file of lockedTestsIn(lock, p.repo.name).filter((t) => t.native)) {
+          const proof = stack.test ? proveLocked(suiteReport, relOfShown(file.path), file.native!, file.path) : { passed: false, problem: "this repository has no test command to run it", failures: [] };
+          checks.push({ repo: p.repo.name, check: "locked tests", ...(stack.test ? { command: stack.test } : {}), status: proof.passed ? "passed" : "failed", ...(proof.passed ? {} : { detail: `${safeLine(file.path)}: ${proof.problem}`, ...(proof.failures.length ? { failures: proof.failures } : {}) }) });
+        }
         await run("lint", stack.lint ? shellCommand(stack.lint) : null);
       }
 

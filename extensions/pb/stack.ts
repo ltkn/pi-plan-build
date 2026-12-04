@@ -45,7 +45,9 @@ function detectTest(root: string): string | null {
   if (has("pom.xml")) return `${has("mvnw") ? "./mvnw" : "mvn"} -B -q test`;
   if (has("build.gradle") || has("build.gradle.kts")) return `${has("gradlew") ? "./gradlew" : "gradle"} test -q`;
   if (packageScript(root, "test")) return "npm test --silent";
-  if (has("Cargo.toml")) return "cargo test -q";
+  // Not `-q`: the case names are the report pb proves locked tests from, and `--no-fail-fast` runs every test
+  // binary even after one fails, so a locked test after a failing one still reports.
+  if (has("Cargo.toml")) return "cargo test --no-fail-fast";
   if (has("go.mod")) return "go test ./...";
   if (has("pyproject.toml") || has("pytest.ini") || has("setup.cfg")) return "pytest -q";
   return null;

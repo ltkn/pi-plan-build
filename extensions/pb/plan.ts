@@ -9,7 +9,8 @@ import * as path from "node:path";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { askConfirm, askSelect } from "./ask.ts";
 import { type Active, type LockedFile, STATE_DIR, TEXT_LIMITS, activeUnreadable, appendLog, changeDir, clearActive, humanAuthority, isLiveSession, liveElsewhere, markLiveSession, now, planningAuthority, processAlive, readActive, readLock, sha256, writeActive, writeBrief, writeJson, writeLock } from "./change.ts";
-import { argvCommand, outcomeOf, outputSummary, runCommand, shellCommand } from "./command.ts";
+import { argvCommand, commandText, outcomeOf, outputSummary, runCommand, shellCommand } from "./command.ts";
+import { type NativeLock, casesOfLocked, classifyLockedTest, proveLocked, redCheckCommand } from "./locked-tests.ts";
 import { readConfig } from "./config.ts";
 import { isTestPath } from "./diff-checks.ts";
 import { runTests } from "./gate.ts";
@@ -254,6 +255,8 @@ interface LockFile {
   at: Located;
   shown: string;
   content: string;
+  /** a test in the project's own framework, proven from its runner's report; absent for a `node <file>` script */
+  native?: NativeLock;
 }
 
 /**
@@ -461,9 +464,12 @@ export function registerPlan(pi: ExtensionAPI) {
       const tests = params.tests.slice(0, MAX_TEST_FILES).flatMap((t) => {
         const f = parseNew(t.path, "test", t.content);
         if (!f) return [];
-        if (!ACCEPTANCE_FILE.test(f.at.rel) || !lockedTestCommand(f.at.rel)) return void problems.push(`test ${f.shown}: an acceptance test is a Node script pb runs as \`node <file>\` (.mjs, .cjs, .js, .mts, .cts or .ts)`), [];
-        // The project's own runner would collect a file named like its tests and fail on a plain script.
-        if (isTestPath(f.at.rel)) return void problems.push(`test ${f.shown}: named like the project's own tests, so its test runner would pick it up as a suite; use a path such as acceptance/<behaviour>.mjs`), [];
+        // A file named like the project's own tests is one of them, proven from its runner's report; anything else
+        // is a standalone Node script, run as `node <file>`.
+        const form = classifyLockedTest({ repo: f.at.repo, rel: f.at.rel, content: f.content, testCommand: stackCommands(f.at.repo.root, f.at.repo.name, config).test, isTestPath: isTestPath(f.at.rel) });
+        if (form.kind === "refused") return void problems.push(`test ${f.shown}: ${form.reason}`), [];
+        if (form.kind === "native") return [{ ...f, native: form.lock }];
+        if (!ACCEPTANCE_FILE.test(f.at.rel) || !lockedTestCommand(f.at.rel)) return void problems.push(`test ${f.shown}: an acceptance test outside the project's own test folders is a Node script pb runs as \`node <file>\` (.mjs, .cjs, .js, .mts, .cts or .ts)`), [];
         return [f];
       });
       if ((params.fixtures ?? []).length > MAX_FIXTURES) problems.push(`fixtures: at most ${MAX_FIXTURES}`);
@@ -516,7 +522,32 @@ export function registerPlan(pi: ExtensionAPI) {
         const passing: string[] = [];
         const unrunnable: string[] = [];
         const red: string[] = [];
-        for (const t of tests) {
+        // Native tests run once per repository and runner, with the command pb renders, and are judged by what the
+        // runner's report attributes to each: a test whose cases all pass already tests nothing new.
+        const native = tests.filter((t) => t.native);
+        for (const key of new Set(native.map((t) => `${t.at.repo.name}\0${t.native!.runner}`))) {
+          const group = native.filter((t) => `${t.at.repo.name}\0${t.native!.runner}` === key);
+          const { repo } = group[0].at;
+          const testCommand = stackCommands(repo.root, repo.name, config).test ?? "";
+          const command = redCheckCommand(group[0].native!.runner, group.map((t) => ({ rel: t.at.rel, lock: t.native! })), testCommand);
+          if (!command) {
+            unrunnable.push(`${group.map((t) => t.shown).join(", ")}: pb can't render a command that runs only these`);
+            continue;
+          }
+          const r = await runTests(command, repo, config.gateTimeoutSec, signal);
+          if (r.result.timedOut || r.result.aborted) {
+            unrunnable.push(`${group.map((t) => t.shown).join(", ")}: \`${commandText(command)}\` ${r.result.timedOut ? "timed out" : "was stopped"}, which proves nothing about the tests; make them run quickly`);
+            continue;
+          }
+          const report = r.reported ? { passed: r.passed ?? [], failures: r.failures ?? [], cases: r.cases ?? [] } : undefined;
+          for (const t of group) {
+            const proof = proveLocked(report, t.at.rel, t.native!, t.shown);
+            if (proof.passed) passing.push(t.shown);
+            // Without a case of its own, the run's output is the evidence: a compile error, a missing class.
+            else red.push(`- ${t.shown} (\`${commandText(command)}\`): ${proof.problem}${casesOfLocked(report, t.at.rel, t.native!).length ? "" : `\n${outputSummary(r.result.output, RED_EVIDENCE_CHARS).replace(/^/gm, "    ")}`}`);
+          }
+        }
+        for (const t of tests.filter((x) => !x.native)) {
           const command = lockedTestCommand(t.at.rel)!;
           const r = await runTests(argvCommand(command.command, command.argv), t.at.repo, config.gateTimeoutSec, signal);
           const where = t.at.repo.name === PROJECT ? "" : ` in ${t.at.repo.name}`;
@@ -610,7 +641,7 @@ export function registerPlan(pi: ExtensionAPI) {
           name,
           title,
           lockedAt: now(),
-          tests: tests.map(hash),
+          tests: tests.map((t) => ({ ...hash(t), ...(t.native ? { native: t.native } : {}) })),
           fixtures: fixtures.map((x) => ({ source: x.source.shown, copies: x.copies.map((c) => c.shown) })),
           fixtureFiles: fixtures.flatMap((x) => [x.source, ...x.copies]).map(hash),
                     commandInputs,

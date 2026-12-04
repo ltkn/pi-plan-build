@@ -14,6 +14,12 @@ export const isTestPath = (rel: string): boolean => TEST_FILE.test(rel);
 const TEST_CASE =
   /@Test\b|@ParameterizedTest\b|@RepeatedTest\b|@TestFactory\b|^\s*(?:async\s+)?def\s+test_|#\[test\]|#\[(?:tokio::)?test\]|^func\s+Test\w*\s*\(|^\s*(?:it|test)(?:\.(?:each\([^)]*\)|skip|only|todo))?\s*\(/gm;
 const SKIP = /@Disabled\b|@Ignore\b|\.skip\s*\(|\b(?:xit|xdescribe|xtest)\s*\(|pytest\.mark\.skip(?:if)?|@unittest\.skip|\bt\.Skip(?:Now|f)?\(|#\[ignore\]|\.todo\s*\(/g;
+/** How many test cases a file declares, by the one rule the weakening check counts them with. */
+export const countTestCases = (content: string): number => content.match(TEST_CASE)?.length ?? 0;
+
+/** Whether a file skips or disables one of its own cases. */
+export const hasSkippedCase = (content: string): boolean => (content.match(SKIP)?.length ?? 0) > 0;
+
 const ONLY = /\b(?:it|test|describe)\.only\s*\(|\bf(?:it|describe)\s*\(/g;
 const ASSERT = /\bassert\w*\s*[(.\s]|\bexpect\s*\(|\.should\b|\bverify\s*\(|\bassertThat\s*\(/g;
 

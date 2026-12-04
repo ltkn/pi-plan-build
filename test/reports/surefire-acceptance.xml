@@ -1,0 +1,23 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<testsuite xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xsi:noNamespaceSchemaLocation="https://maven.apache.org/surefire/maven-surefire-plugin/xsd/surefire-test-report.xsd" version="3.0.2" name="ark.orders.OrderCancelAcceptanceTest" time="0.023" tests="5" errors="0" skipped="1" failures="1">
+  <testcase name="pendingIsCancelled" classname="ark.orders.OrderCancelAcceptanceTest" time="0.002"/>
+  <testcase name="each(String)[1]" classname="ark.orders.OrderCancelAcceptanceTest" time="0.003"/>
+  <testcase name="each(String)[2]" classname="ark.orders.OrderCancelAcceptanceTest" time="0.001"/>
+  <testcase name="later" classname="ark.orders.OrderCancelAcceptanceTest" time="0.0">
+    <skipped message="void ark.orders.OrderCancelAcceptanceTest.later() is @Disabled"/>
+  </testcase>
+  <testcase name="shippedRefuses" classname="ark.orders.OrderCancelAcceptanceTest" time="0.002">
+    <failure message="expected: &lt;refused&gt; but was: &lt;shipped&gt;" type="org.opentest4j.AssertionFailedError"><![CDATA[org.opentest4j.AssertionFailedError: expected: <refused> but was: <shipped>
+	at org.junit.jupiter.api.AssertionFailureBuilder.build(AssertionFailureBuilder.java:151)
+	at org.junit.jupiter.api.AssertionFailureBuilder.buildAndThrow(AssertionFailureBuilder.java:132)
+	at org.junit.jupiter.api.AssertEquals.failNotEqual(AssertEquals.java:197)
+	at org.junit.jupiter.api.AssertEquals.assertEquals(AssertEquals.java:182)
+	at org.junit.jupiter.api.AssertEquals.assertEquals(AssertEquals.java:177)
+	at org.junit.jupiter.api.Assertions.assertEquals(Assertions.java:1145)
+	at ark.orders.OrderCancelAcceptanceTest.shippedRefuses(OrderCancelAcceptanceTest.java:8)
+	at java.base/java.lang.reflect.Method.invoke(Method.java:565)
+	at java.base/java.util.ArrayList.forEach(ArrayList.java:1604)
+	at java.base/java.util.ArrayList.forEach(ArrayList.java:1604)
+]]></failure>
+  </testcase>
+</testsuite>

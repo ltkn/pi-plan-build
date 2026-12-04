@@ -10,9 +10,10 @@ import { scrubSecrets } from "./markdown.ts";
  * command is parsed to argv first and never reaches a shell, so a wrapper, assignment or operator cannot
  * survive the tool boundary.
  */
-export type CommandInput = { shell: string } | { display: string; argv: string[]; env?: Record<string, string> };
+export type CommandInput = { shell: string; env?: Record<string, string> } | { display: string; argv: string[]; env?: Record<string, string> };
 
-export const shellCommand = (command: string): CommandInput => ({ shell: command });
+/** A project's own command, with variables pb adds to its environment (a report destination, never a credential). */
+export const shellCommand = (command: string, env?: Record<string, string>): CommandInput => ({ shell: command, ...(env ? { env } : {}) });
 export const argvCommand = (display: string, argv: string[], env?: Record<string, string>): CommandInput => {
   if (!argv.length || argv.some((a) => typeof a !== "string" || a.includes("\0"))) throw new Error("a command needs a non-empty argv");
   return { display, argv, ...(env ? { env } : {}) };
@@ -50,8 +51,8 @@ export async function runCommand(command: CommandInput, cwd: string, o: { timeou
     // Only a project's own command gets a shell; a model-written command was parsed to argv and runs without one.
     const proc =
       "shell" in command
-        ? spawn(command.shell, { cwd, shell: true, detached: posix, stdio: ["ignore", "pipe", "pipe"] })
-        : spawn(command.argv[0], command.argv.slice(1), { cwd, shell: false, detached: posix, stdio: ["ignore", "pipe", "pipe"], ...("env" in command && command.env ? { env: { ...process.env, ...command.env } } : {}) });
+        ? spawn(command.shell, { cwd, shell: true, detached: posix, stdio: ["ignore", "pipe", "pipe"], ...(command.env ? { env: { ...process.env, ...command.env } } : {}) })
+        : spawn(command.argv[0], command.argv.slice(1), { cwd, shell: false, detached: posix, stdio: ["ignore", "pipe", "pipe"], ...(command.env ? { env: { ...process.env, ...command.env } } : {}) });
     let closed = false;
     const kill = (signal: NodeJS.Signals) => {
       if (closed) return;
