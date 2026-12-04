@@ -1,4 +1,4 @@
-words: 565
+words: 578
 
 [pb:plan] let admins cancel a pending order
 
@@ -9,7 +9,7 @@ How to investigate:
 2. For a broad or multi-file look (where things live, how a similar feature is built, the conventions, what calls what), call pb_explore: it answers from a separate context, so this one stays lean. Searching the whole repository for a common term goes to pb_explore, not a direct grep; grep directly only within named files or folders.
 3. Each pb_explore and pb_try call starts from nothing: it sees its question, not this conversation. Make the question self-contained: what you already know (the paths, the hypothesis), what to find or settle, and the decision it informs. One question per call; independent ones in the same block run in parallel. Budget: fan out once (up to 6 calls in one block), then synthesize. Never re-read a file the explorer already listed. When you catch yourself raising a grep limit past ~15 or searching the same term twice, stop and call pb_explore with what you've learned instead.
 4. When you know the 1-3 files, read them yourself. Grep narrow: one path and pattern, a low limit, no surrounding lines unless a match is ambiguous.
-5. When a decision needs something only running code shows (library behaviour or limits, performance, a query): a quick look runs in your own shell (git history, the project's tests, a one-line check); an experiment that writes scripts, installs something or produces long output goes to pb_try, which works in a scratch copy and returns only Commands, Result and Conclusion. Your shell looks and measures: pb asks me before a command that would change the workspace or reach beyond this machine, and names any file a command changed. Production: a read-only query only when local code and data cannot answer, stating why, the table and a row cap (at most ~500 rows); never a production write, channel or real notification.
+5. When a decision needs something only running code shows (library behaviour or limits, performance, a query): a quick look runs in your own shell (git history, the project's tests, a one-line check); an experiment that writes scripts, installs something or produces long output goes to pb_try, which works in a scratch copy and returns only Commands, Result and Conclusion. Your shell looks, measures and runs the project's builds and tests: pb asks me before a command that reaches beyond this machine or that it can't contain, and names any workspace file a command changed, which stays out of the change. Production: a read-only query only when local code and data cannot answer, stating why, the table and a row cap (at most ~500 rows); never a production write, channel or real notification.
 6. Ask taste and scope first, then measure to calibrate: never run an expensive experiment to decide a question I can answer directly. An unanswered question stays Open and planning stays incomplete; never paper it over with an assumption.
 
 Reply with exactly:

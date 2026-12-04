@@ -21,7 +21,8 @@ import { PLANNER_SECTION, planPrompt, plannerSection } from "./prompts.ts";
 import { Type } from "./schema.ts";
 import { cmd, dispatchAfterRun, hasRole, post, requireRole, sessionOf, workspaceSiblings } from "./session.ts";
 import { lockedTestCommand, describeLockedTest, testTitlesOf } from "./test-spec.ts";
-import { Decisions, EXECUTION_TOOLS, commandCap, commandRisk } from "./shell-rules.ts";
+import { cacheDirs, workingSandbox } from "./sandbox.ts";
+import { type Sandbox, Decisions, EXECUTION_TOOLS, commandCap, commandRisk, sandboxCommand } from "./shell-rules.ts";
 import { stackCommands } from "./stack.ts";
 import { cannotLoad, testsFailed } from "./test-reports.ts";
 import { type Located, type Repo, PROJECT, absolutePath, changedFiles, locate, parseShownPath, projectRepo, repoByName, shownPath, siblingRepo, snapshot, tempRoots, treeId, writableIn } from "./workspace.ts";
@@ -261,6 +262,16 @@ function stopPlanning(ctx: ExtensionContext) {
   ctx.ui.notify(`Planning is off: this is plain Pi, with the conversation as it is. /${cmd("plan")} plans again from here.`, "info");
 }
 
+/**
+ * The OS boundary around planning's shell, or undefined where the machine has none: it may write the temp
+ * directories, build tools' caches and the workspace's repositories, whose every change is measured and named,
+ * but never a repository's git metadata (its history, refs, hooks and config) or pb's own state.
+ */
+function planningSandbox(cwd: string): Sandbox | undefined {
+  const repos = [projectRepo(cwd), ...workspaceSiblings(cwd)];
+  return workingSandbox([...tempRoots(), ...cacheDirs(), ...repos.map((r) => r.root)], [...repos.map((r) => path.join(r.root, ".git")), path.join(projectRepo(cwd).root, ".pi")]);
+}
+
 export function registerPlan(pi: ExtensionAPI) {
   pi.registerCommand(cmd("plan"), {
     description: `Plan a change with Pi. The project's files stay untouched; agreeing the plan locks its acceptance tests and starts the build. "off" leaves planning; no argument plans on in this conversation.`,
@@ -301,7 +312,7 @@ export function registerPlan(pi: ExtensionAPI) {
   // discussion; Pi patches only a changed section, so the cached prefix survives turn to turn.
   pi.on("before_agent_start", (e, ctx) => {
     const sections = e.systemPromptOptions.sections as Record<string, string>;
-    if (hasRole(readActive(ctx.cwd), sessionOf(ctx), "planning")) sections[PLANNER_SECTION] = plannerSection(readConfig(ctx.cwd).config.extra.plan, os.tmpdir());
+    if (hasRole(readActive(ctx.cwd), sessionOf(ctx), "planning")) sections[PLANNER_SECTION] = plannerSection(readConfig(ctx.cwd).config.extra.plan, os.tmpdir(), planningSandbox(ctx.cwd) !== undefined);
     else delete sections[PLANNER_SECTION];
   });
 
@@ -321,14 +332,17 @@ export function registerPlan(pi: ExtensionAPI) {
       return { block: true, reason: "Planning changes no file. pb_lock writes the acceptance tests once we agree; everything else is the build's." };
     if (!EXECUTION_TOOLS.has(ev.toolName)) return undefined;
     if (ev.toolName !== "bash") return { block: true, reason: "Planning's shell is bash." };
-    // The shell is for looking and measuring: a command that changes something outside the temp directory, or
-    // reaches beyond this machine, is put to the human first. A heuristic, so every command is also measured after.
+    // The shell looks, measures and runs the project's builds and tests. Where the machine has an OS sandbox, what a
+    // command writes is bounded by it, and only what no sandbox contains (a remote write, the user's logins, an
+    // install, sudo) is put to the human; without one, a write outside the temp directory is asked about too, read
+    // from the command's text. Either way every command is measured after, and what it changed is named.
     const command = String(ev.input.command ?? "");
-    const risk = commandRisk(command, { cwd: ctx.cwd, writable: writableIn(tempRoots(), [projectRepo(ctx.cwd), ...workspaceSiblings(ctx.cwd)].map((r) => r.root)), installs: true, credentials: false, env: process.env });
+    const sandbox = planningSandbox(ctx.cwd);
+    const risk = commandRisk(command, { cwd: ctx.cwd, writable: sandbox ? "sandboxed" : writableIn(tempRoots(), [projectRepo(ctx.cwd), ...workspaceSiblings(ctx.cwd)].map((r) => r.root)), installs: true, credentials: false, env: process.env });
     if (risk) {
       const choice = ctx.hasUI ? await decisions.decide(sessionOf(ctx) ?? "", risk, command, () => askSelect(ctx, { title: `While planning, Pi wants to run ${risk.reason}:\n\n${JSON.stringify(command)}`, options: [RUN_IT, REFUSE_IT], body: `wants to run a command: ${risk.reason}` })) : undefined;
       if (choice !== RUN_IT) return { block: true, reason: `The human did not approve ${risk.reason}. Planning looks and measures; say what you would run and why, or put it in a pb_try experiment.` };
-    }
+    } else if (sandbox) ev.input.command = sandboxCommand(command, sandbox);
     const { config } = readConfig(ctx.cwd);
     const cap = commandCap({ command, asked: ev.input.timeout as number | undefined, shellSec: config.commandTimeoutSec, gateSec: config.gateTimeoutSec, gateCommands: [] });
     if (cap !== undefined) ev.input.timeout = cap;

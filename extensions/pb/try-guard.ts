@@ -7,14 +7,14 @@
  * a private home unless the human approved it with their logins, and gets a limit that never outlasts the run.
  * pb hands the settings over in PI_PB_TRY_GUARD; without them the guard fails closed: no shell at all.
  */
-import { spawnSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { askSelect } from "./ask.ts";
-import { type Risk, type Sandbox, TIMED_OUT, Decisions, commandRisk, sandboxCommand, scrubPrefix, scrubbedEnv } from "./shell-rules.ts";
+import { cacheDirs, workingSandbox } from "./sandbox.ts";
+import { type Risk, TIMED_OUT, Decisions, commandRisk, sandboxCommand, scrubPrefix, scrubbedEnv } from "./shell-rules.ts";
 import { resolveToolPath, tempRoots, writableIn } from "./workspace.ts";
 
 export const TRY_GUARD_ENV = "PI_PB_TRY_GUARD";
@@ -51,38 +51,11 @@ export const REFUSE = "Refuse";
 
 const CREDENTIAL_FILE = /(?:^|\/)\.(?:ssh|aws|azure|kube|gnupg|docker|netrc|npmrc|pypirc|pgpass|git-credentials|config\/(?:gh|gcloud|hub|op))(?:\/|$)/;
 
-const real = (p: string): string | undefined => {
-  try {
-    return fs.realpathSync(p);
-  } catch {
-    return undefined;
-  }
-};
-
-/** macOS keeps a per-user cache beside the temp directory; compilers and SDK tools write there. */
-const darwinCacheDir = (): string[] => {
-  if (process.platform !== "darwin") return [];
-  const dir = spawnSync("/usr/bin/getconf", ["DARWIN_USER_CACHE_DIR"], { encoding: "utf8" }).stdout?.trim();
-  return dir ? [dir] : [];
-};
-
 /** Where the guard lets the trier write: its scratch copy and every temp root. */
 export const tryWritableRoots = (cwd: string): string[] => [path.dirname(cwd), ...tempRoots()];
 
 /** Where the OS boundary lets it write: the same folders, plus cache directories no command names itself. */
-export const trySandboxRoots = (cwd: string): string[] => [...tryWritableRoots(cwd), ...darwinCacheDir()];
-
-/**
- * The OS sandbox this machine offers, proven to work by running one command in it, or undefined: a missing or
- * broken sandbox (no `bwrap`, user namespaces disabled, a nested sandbox) leaves the guard's rules alone in charge.
- */
-export function workingSandbox(writable: string[], protect: string[]): Sandbox | undefined {
-  const kind = process.platform === "darwin" && fs.existsSync("/usr/bin/sandbox-exec") ? "sandbox-exec" : process.platform === "linux" ? "bwrap" : undefined;
-  if (!kind) return undefined;
-  const sandbox: Sandbox = { kind, writable: writable.flatMap((p) => real(p) ?? []), protect: protect.flatMap((p) => real(p) ?? []) };
-  const probe = spawnSync("/bin/bash", ["-c", sandboxCommand("true", sandbox)], { stdio: "ignore", timeout: 10_000 });
-  return probe.status === 0 ? sandbox : undefined;
-}
+export const trySandboxRoots = (cwd: string): string[] => [...tryWritableRoots(cwd), ...cacheDirs()];
 
 export default function tryGuard(pi: ExtensionAPI) {
   const settings = readTryGuardSettings(process.env[TRY_GUARD_ENV]);

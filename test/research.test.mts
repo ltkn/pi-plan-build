@@ -9,7 +9,8 @@ import { copyBudget, copyRepositoryFiles, privateWorkspace } from "../extensions
 import { runFresh } from "../extensions/pb/runner.ts";
 import { setNotifySink } from "../extensions/pb/notify.ts";
 import { sandboxCommand } from "../extensions/pb/shell-rules.ts";
-import tryGuard, { REFUSE, RUN, RUN_WITH_LOGINS, TRY_GUARD_ENV, TRY_GUARD_EXTENSION, trySandboxRoots, tryWritableRoots, workingSandbox } from "../extensions/pb/try-guard.ts";
+import tryGuard, { REFUSE, RUN, RUN_WITH_LOGINS, TRY_GUARD_ENV, TRY_GUARD_EXTENSION, trySandboxRoots, tryWritableRoots } from "../extensions/pb/try-guard.ts";
+import { workingSandbox } from "../extensions/pb/sandbox.ts";
 import { realLanding, tempRoots, writableIn } from "../extensions/pb/workspace.ts";
 import { setup, sh } from "./harness.mts";
 import { tempDir } from "./temp.mts";

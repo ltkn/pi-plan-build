@@ -50,7 +50,8 @@ const DIRECTION = "keep the API as it is";
 const TEMP = "/tmp/pb-golden-temp";
 
 const RENDERED: Record<string, string> = {
-  "planner-section": plannerSection(undefined, TEMP),
+  "planner-section": plannerSection(undefined, TEMP, false),
+  "planner-section-sandboxed": plannerSection(undefined, TEMP, true),
   plan: planPrompt("let admins cancel a pending order"),
   builder: builderPrompt({ lock: LOCK, brief: BRIEF, temp: TEMP }),
   "builder-fix-pass": builderPrompt({ lock: LOCK, brief: BRIEF, temp: TEMP, findings: OPEN, rest: 3, direction: DIRECTION }),
@@ -83,7 +84,9 @@ test("scratch hint: a temp directory that isn't a plain line is not named", () =
 for (const [name, text] of Object.entries(RENDERED)) {
   if (!text.includes("Write scratch files")) continue;
   test(`scratch hint: ${name} says who is asked`, () => {
-    assert.match(text, /Write scratch files at a fixed path under \S+, [^\n]*asks (me|the human) about\./);
+    // Inside the sandbox no path is read from text, so the hint promises the boundary instead of a question.
+    if (name.endsWith("-sandboxed")) assert.match(text, /Write scratch files under \S+\. Your shell runs in a sandbox: [^\n]*"Operation not permitted"/);
+    else assert.match(text, /Write scratch files at a fixed path under \S+, [^\n]*asks (me|the human) about\./);
   });
 }
 

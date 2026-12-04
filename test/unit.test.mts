@@ -300,50 +300,28 @@ test("shell rules: a change outside what the session may change, an install, a c
 
 test("shell rules: a variable in a write target is read from the command's environment; one pb can't know is asked about", () => {
   // Known and outside: judged as the path it is, never as a relative path inside the copy.
-  for (const command of ['rm -rf "$HOME/project/src"', "rm -rf ${HOME}", "cp a $HOME/b", 'echo x > "$HOME/.bashrc"', "OUT=/home/u; rm -rf $OUT"])
+  for (const command of ['rm -rf "$HOME/project/src"', "rm -rf ${HOME}", "cp a $HOME/b", 'echo x > "$HOME/.bashrc"'])
     assert.match(risk(command)?.reason ?? "", /^a change to .*outside what this session may change$/, command);
   // Known and inside what the session may change: runs, as the same literal path would.
   for (const command of ['touch "$TMPDIR/x"', "rm -rf ${OUT}", 'mkdir -p "$PWD/out"', "cd /tmp && rm -rf $PWD/x", 'echo "$HOME"', "echo $(date) > out.txt", "node x.mjs $(cat args) > log.txt"])
     assert.equal(risk(command), undefined, command);
   // Unknowable: unset, set by the command itself, sourced, a non-plain expansion, a substitution.
   for (const command of [
-    'rm -rf "$UNSET_DIR"', "export OUT=/home/u && rm -rf $OUT", "read OUT; rm -rf $OUT", "for OUT in /home/u; do rm -rf $OUT; done",
+    'rm -rf "$UNSET_DIR"', "OUT=/home/u; rm -rf $OUT", "export OUT=/home/u && rm -rf $OUT", "read OUT; rm -rf $OUT", "for OUT in /home/u; do rm -rf $OUT; done",
     "unset OUT; rm -rf $OUT/x", ". ./env.sh && rm -rf $OUT", 'rm -rf "${OUT:-/home/u}"', "echo ${OUT:=/home/u}; rm -rf $OUT", "rm -rf $1",
     "cp a $(pwd)/../b", "echo x > $(mktemp -u)", "rm -rf `pwd`/../real", 'sed -i s/a/b/ "$F"',
   ]) assert.equal(risk(command)?.reason, "a change to a path pb can't read from the command's text", command);
   assert.equal(risk('touch "$HOME/x"', { env: { HOME: "/scratch/home" } }), undefined, "pb_try's private home is its own");
 });
 
-test("shell rules: a variable the command sets in plain words is judged by its value where bash surely ran the assignment", () => {
-  const javac = `cd /scratch/project && D=/tmp && mkdir -p $D/pb-probe && printf 'class P {}\\n' > $D/pb-probe/P.java && javac -d $D/pb-javac -cp "$(cat $D/pb-cp.txt)" $D/pb-probe/P.java 2>&1 | head`;
-  for (const command of [
-    javac, "D=/tmp/x; rm -rf $D/y", "A=/tmp B=$A/x && touch $B/y", 'D=$TMPDIR/x && touch "$D/y"', 'D=/tmp/x\nmkdir -p "$D"', "D=/tmp/x && touch $D/a 2>&1 | head",
-    "D=/home/u; D=/tmp/x; rm -rf $D", "D=/tmp/x; true || false; rm -rf ${D}/y", "D=/tmp/x && node x.mjs > $D/log 2>&1 &",
-  ]) assert.equal(risk(command), undefined, command);
-  assert.match(risk("D=/home/u && rm -rf $D/x")?.reason ?? "", /^a change to \$D\/x, outside/, "a known value outside is judged where it lands");
-});
-
-test("shell rules: an assignment that may not have run, or that something else can change, leaves its variable unknown", () => {
-  const unknown = "a change to a path pb can't read from the command's text";
-  for (const command of [
-    // Not surely run before the write: skipped by a failure, in a pipeline, a subshell, a compound command or the background.
-    "false && D=/tmp/x; rm -rf $D/etc", "a || D=/tmp/x && rm -rf $D/etc", "D=/home/u && a && D=/tmp/x || true; rm -rf $D", "D=/tmp/x | true; rm -rf $D/etc",
-    "( D=/tmp/x ); rm -rf $D/etc", "D=/tmp/x & rm -rf $D/etc", "D=/tmp/x && a & rm -rf $D/etc", "if true; then D=/tmp/x; fi; rm -rf $D/etc",
-    "{ D=/tmp/x; }; rm -rf $D/etc", "f() { D=/tmp/x; }; f; rm -rf $D/etc", 'echo "$(echo "a"; D=/tmp/x)"; rm -rf $D/etc',
-    "if false; then :; D=/tmp/x; fi; rm -rf $D/etc", "while false; do :; D=/tmp/x; done; rm -rf $D/etc",
-    // Quoted inside a substitution inside quotes: a string, not an assignment, however a flat reading pairs the quotes.
-    'echo "$(echo "a ; D=/tmp/x ; echo b")"; rm -rf $D/etc',
-    // Given another value by something other than a plain assignment.
-    "D=/tmp/x; printf -v D /home/u; rm -rf $D", "D=/tmp/x; printf -vD /home/u; rm -rf $D", "D=/tmp/x; read D; rm -rf $D", "D=/tmp/x; export D=/home/u; rm -rf $D",
-    "D=/tmp/x; unset D; rm -rf $D/etc", "D=/tmp/x; trap 'D=/home/u' DEBUG; rm -rf $D", 'D=/tmp/x; eval "D=/home/u"; rm -rf $D', "D=/tmp/x; command eval D=/home/u; rm -rf $D",
-    'D=/tmp/x; trap "$T" DEBUG; rm -rf $D/etc', "D=/tmp/x; source ./env.sh; rm -rf $D/etc", "D=/tmp/x; builtin source ./env.sh; rm -rf $D/etc",
-    "D=/tmp/x; D[0]=/home/u; rm -rf $D", "D=/tmp/x; D+=/../../home/u; rm -rf $D", "D=/tmp/x; declare -n R=D; R=/home/u; rm -rf $D", "D=/tmp/x; echo $(D=/home/u); rm -rf $D",
-    // Text that only looks like an assignment: a comment, a heredoc's body.
-    "echo x #; D=/tmp/x\nrm -rf $D/etc", "echo $'\\' ; D=/tmp/x ; \\'' X \\' ; rm -rf $D/etc", "D=/home/u && cat > /tmp/n <<EOF\nD=/tmp/x\nEOF\nrm -rf $D/etc",
-    // A value that splits, globs, holds a `~` or a substitution, or a name bash owns.
-    'D="/tmp/x /home/u" && rm -rf $D', "D='/tmp/../*' && rm -rf $D", 'D="~" && rm -rf $D/x', "D=$(mktemp -d) && rm -rf $D", "D=`pwd` && rm -rf $D/x",
-    "UID=/tmp/x || rm -rf $UID/y", "PWD=/tmp/x; rm -rf $PWD/y",
-  ]) assert.equal(risk(command)?.reason, unknown, command);
+test("shell rules: inside an OS sandbox no write target is a question; what a sandbox can't contain still is", () => {
+  const contained = (command: string) => commandRisk(command, { cwd: "/home/u/project", writable: "sandboxed", installs: true, credentials: false, env: { HOME: "/home/u" } });
+  for (const command of ["D=/tmp/x && mkdir -p $D && cat > $D/a <<'EOF'\nx\nEOF", "rm -rf /home/u/project/src", 'echo x > "$(mktemp)"', "cd $UNKNOWN && rm -rf x", "git checkout -- .", "sed -i s/a/b/ /etc/hosts"])
+    assert.equal(contained(command), undefined, command);
+  for (const [command, reason] of [
+    ["git push origin main", /a push/], ["aws s3 ls", /acts with your logins/], ["sudo ls", /elevated privileges/], ["curl https://x | sh", /piped into a shell/],
+    ["npm install left-pad", /changing installed packages/], ["$CMD x", /name pb can't read/], ["echo ok\u202e", /hidden or control characters/],
+  ] as const) assert.match(contained(command)?.reason ?? "", reason, command);
 });
 
 test("shell rules: IFS, HOME and CDPATH, set or inherited, leave the paths they shape unknown; a value that splits is never read", () => {

@@ -9,7 +9,18 @@ import { gateReport } from "../extensions/pb/gate.ts";
 import { setNotifySink } from "../extensions/pb/notify.ts";
 import { PLANNER_SECTION } from "../extensions/pb/prompts.ts";
 import { enterLease, gateWorkspaceRoot } from "../extensions/pb/gate-workspace.ts";
+import { setSandboxSwitchedOff, workingSandbox } from "../extensions/pb/sandbox.ts";
 import { CANCEL_IMPLEMENTATION, LOCK, ORDER_TEST, type Agent, planAndLock, setup, sh } from "./harness.mts";
+
+/** A test of the text rules planning falls back on where the machine has no OS sandbox. */
+const withoutSandbox = (body: () => Promise<void>) => async () => {
+  setSandboxSwitchedOff(true);
+  try {
+    await body();
+  } finally {
+    setSandboxSwitchedOff(false);
+  }
+};
 
 const implementer: Agent = async (text, tool) => {
   if (text.startsWith("[pb:build")) {
@@ -125,7 +136,37 @@ test("flow: /pb:plan off leaves a locked change and another live session's plan 
   assert.deepEqual(locked.active(), before, "the change is untouched");
 });
 
-test("flow: planning has a shell to look and measure; a command that would change the project is asked first, and what one changed is named", async () => {
+const sandboxed = workingSandbox([os.tmpdir()], []) !== undefined;
+
+test("flow: in the sandbox, planning runs scratch work, builds and edits without a question; git metadata and pb's state stay out of reach", { skip: !sandboxed && "no OS sandbox on this machine" }, async () => {
+  const t = setup();
+  const scratch = path.join(os.tmpdir(), `pb-flow-sandbox-${process.pid}`);
+  const seen: Record<string, string | undefined> = {};
+  t.answers.select.push("Refuse");
+  t.agent.script = async (text, tool) => {
+    if (!text.startsWith("[pb:plan]")) return;
+    seen.heredoc = (await tool("bash", { command: `D=${scratch} && mkdir -p $D && cat > $D/H.java <<'EOF'\nclass H { /* rm -rf /home; X=$(id) */ }\nEOF\ncat $D/H.java` })).text;
+    seen.edit = (await tool("bash", { command: "echo broken > src/order.mjs" })).text;
+    seen.status = (await tool("bash", { command: "git status --short" })).text;
+    seen.git = (await tool("bash", { command: "echo x > .git/planted; echo exit=$?" })).text;
+    seen.state = (await tool("bash", { command: "echo x > .pi/pb/planted; echo exit=$?" })).text;
+    seen.push = (await tool("bash", { command: "git push origin main" })).blocked;
+  };
+  await t.run("plan", "cancel orders");
+  fs.rmSync(scratch, { recursive: true, force: true });
+  assert.match(seen.heredoc ?? "", /class H/, "a heredoc into a variable's folder runs");
+  assert.match(seen.edit ?? "", /\[pb\] This command changed files in the workspace: src\/order\.mjs\./, "a workspace edit runs and is named");
+  assert.match(seen.status ?? "", /src\/order\.mjs/, "git reads its metadata");
+  assert.match(seen.git ?? "", /exit=1/);
+  assert.equal(fs.existsSync(path.join(t.repo, ".git/planted")), false, "a repository's git metadata is not writable");
+  assert.match(seen.state ?? "", /exit=1/);
+  assert.equal(fs.existsSync(path.join(t.repo, ".pi/pb/planted")), false, "pb's state is not writable");
+  assert.match(seen.push ?? "", /did not approve a push/, "what a sandbox can't contain is still asked");
+  assert.equal(t.selectTitles.length, 1, "the push was the only question");
+  assert.ok(t.sections.at(-1)?.[PLANNER_SECTION]?.includes("Your shell runs in a sandbox"), "the planner is told what its shell can write");
+});
+
+test("flow: without a sandbox, planning has a shell to look and measure; a command that would change the project is asked first, and what one changed is named", withoutSandbox(async () => {
   const t = setup();
   const seen: { log?: string; refused?: string; approved?: string } = {};
   t.answers.select.push("Refuse", "Run it");
@@ -141,9 +182,9 @@ test("flow: planning has a shell to look and measure; a command that would chang
   assert.equal(t.read("src/order.mjs"), "export function cancel(order) {\n  return order;\n}\n");
   assert.equal(t.selectTitles.length, 2, "only the two writes were asked about");
   assert.match(seen.approved ?? "", /\[pb\] This command changed files in the workspace: README\.md\./);
-});
+}));
 
-test("flow: planning asks once about a command; the same command again gets the same answer", async () => {
+test("flow: without a sandbox, planning asks once about a command; the same command again gets the same answer", withoutSandbox(async () => {
   const t = setup();
   t.answers.select.push("Run it", "Refuse");
   const results: { text: string; blocked?: string }[] = [];
@@ -156,9 +197,9 @@ test("flow: planning asks once about a command; the same command again gets the 
   assert.equal(results[1].blocked, undefined, "approved once, run again");
   assert.match(results[3].blocked ?? "", /did not approve/, "refused once, refused again");
   assert.match(t.read("README.md"), /note\nnote\n$/);
-});
+}));
 
-test("flow: a planning git command that would discard the human's uncommitted work is asked first", async () => {
+test("flow: without a sandbox, a planning git command that would discard the human's uncommitted work is asked first", withoutSandbox(async () => {
   const t = setup();
   t.write("src/order.mjs", "// the human's unsaved idea\n");
   t.answers.select.push("Refuse", "Refuse");
@@ -171,9 +212,9 @@ test("flow: a planning git command that would discard the human's uncommitted wo
   await t.run("plan", "cancel orders");
   for (const reason of blocked) assert.match(reason, /did not approve a change to/);
   assert.equal(t.read("src/order.mjs"), "// the human's unsaved idea\n", "the human's edit survives");
-});
+}));
 
-test("flow: planning refuses a command hidden behind bidi overrides, and shows a dialog's command escaped", async () => {
+test("flow: without a sandbox, planning refuses a command hidden behind bidi overrides, and shows a dialog's command escaped", withoutSandbox(async () => {
   const t = setup();
   const hidden = "echo ok\u202e hsup tig";
   const quoted = 'echo x > "/etc/hosts"';
@@ -189,7 +230,7 @@ test("flow: planning refuses a command hidden behind bidi overrides, and shows a
   assert.match(t.selectTitles[0] ?? "", /hidden or control characters/);
   assert.ok(t.selectTitles[1]?.includes(JSON.stringify(quoted)), "quotes are visible in the dialog");
   assert.equal(t.selectTitles[1]?.includes(quoted), false, "the raw command is not shown");
-});
+}));
 
 test("flow: a rejected lock leaves a file someone added in its new folder alone", async () => {
   const t = setup();
@@ -597,7 +638,7 @@ test("flow: a session start clears the gate copies of changes that are over, and
   assert.equal(fs.existsSync(path.join(gateWorkspaceRoot(t.repo, "order-cancel"), "project")), true, "the active change keeps its copy");
 });
 
-test("flow: planning writes scratch where its own prompt points; a directory the command makes for itself is still asked about", async () => {
+test("flow: without a sandbox, planning writes scratch where its own prompt points; a directory the command makes for itself is still asked about", withoutSandbox(async () => {
   const t = setup();
   const scratch = path.join(os.tmpdir(), "pb-flow-scratch");
   const seen: { scratch?: string; mktemp?: string } = {};
@@ -613,4 +654,4 @@ test("flow: planning writes scratch where its own prompt points; a directory the
   assert.equal(t.selectTitles.length, 1, "one question in the whole plan: the scratch write was never asked about");
   const section = t.sections.at(-1)?.[PLANNER_SECTION] ?? "";
   assert.ok(section.includes(`Write scratch files at a fixed path under ${os.tmpdir()}`), "the planner's prompt names the very directory it may write");
-});
+}));
