@@ -6,6 +6,7 @@
  */
 import { randomUUID } from "node:crypto";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
+import { askEditor } from "./ask.ts";
 import { activeUnreadable, appendLog, changeState, clearActive, readActive } from "./change.ts";
 import type { GateRepo } from "./gate.ts";
 import { removeGateWorkspace } from "./gate-workspace.ts";
@@ -83,7 +84,8 @@ export function registerCommit(pi: ExtensionAPI) {
         return post(pi, [`**Not committed** — nobody is here to confirm. \`/${cmd("commit")}\` would commit:`, "", ...shown, "", "```text", message || "(no message: you write it)", "```"].join("\n"));
       }
       const nonce = randomUUID();
-      const edited = await ctx.ui.editor(`Commit: edit the message, delete a file's line to leave it out`, commitEditorText(message, files, nonce));
+      // The human opened /pb:commit themselves: no ping for an editor they are already looking at.
+      const edited = await askEditor(ctx, { title: `Commit: edit the message, delete a file's line to leave it out`, prefill: commitEditorText(message, files, nonce), body: "asks you to confirm the commit", change: change?.name, silent: true });
       const chosen = edited === undefined ? undefined : readCommitEditor(edited, files, nonce);
       if (chosen?.invalid) return ctx.ui.notify(chosen.invalid, "warning");
       if (!chosen?.message) return ctx.ui.notify("Not committed.", "info");

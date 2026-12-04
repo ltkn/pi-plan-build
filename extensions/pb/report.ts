@@ -6,6 +6,7 @@
 import { type Finding, type FollowUpResult, type Lock, type ReviewState, type Verdict, lockedFileOf, readGate, readLock, readReview } from "./change.ts";
 import { gateReport } from "./gate.ts";
 import { safeLine } from "./markdown.ts";
+import { nextStep, whereNow } from "./next.ts";
 import { changeRepos, cmd } from "./session.ts";
 import { changedFiles, shownPath, snapshot } from "./workspace.ts";
 
@@ -96,7 +97,7 @@ export const hasJudgedBaseline = (review: ReviewState | undefined): review is Re
 export const silenceOf = (prior: ReviewState | undefined, gateOk: boolean, at: string): ReviewState =>
   hasJudgedBaseline(prior) ? { ...prior, at, verdict: "NO VERDICT" } : { at, verdict: "NO VERDICT", gateOk, reviewedSnapshots: {}, findings: [] };
 
-export function finalReport(cwd: string, name: string): string {
+export function finalReport(cwd: string, name: string, session: string | undefined): string {
   const lock = readLock(cwd, name);
   if (!lock) return `**pb · ${name}**: its lock is missing.`;
   const gate = readGate(cwd, name);
@@ -129,7 +130,8 @@ export function finalReport(cwd: string, name: string): string {
   if (gate.assumed?.length) lines.push("", `The builder assumed: ${gate.assumed.map(safeLine).join("; ")}.`);
   if (contract.length)
     lines.push("", `Your call — ${contract.length === 1 ? "this finding questions" : "these findings question"} the locked contract: ${contract.map((f) => `${f.id} (${safeLine(f.file ?? "")})`).join(", ")}. If you agree, \`/${cmd("build")}\` has the builder propose the change to the locked file with pb_lock_change, and you decide it; if not, the contract stands.`);
-  const next = !gateOk ? `\`/${cmd("build")}\` to go on` : !hasJudgedBaseline(review) ? `\`/${cmd("build")}\` so the builder calls it done again — pb runs the review once more, or \`/${cmd("review")}\` for a pass of your own` : owed.length ? `\`/${cmd("build")} [direction]\` for the ${owed.length} open finding${owed.length === 1 ? "" : "s"}${owed.length > MAX_FINDINGS_FOR_BUILDER ? ` (a pass takes ${MAX_FINDINGS_FOR_BUILDER} at most)` : ""}, or \`/${cmd("commit")}\` anyway` : `\`/${cmd("commit")}\``;
-  lines.push("", `Next: ${next}.`);
+  // The same derivation the footer and /pb:status read, so a report, a status line and the line under your
+  // prompt never disagree about what to do next.
+  lines.push("", `Next: ${nextStep(whereNow(cwd, session))}.`);
   return lines.join("\n");
 }

@@ -2,6 +2,7 @@ import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import type { AgentToolResult, ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
+import { askConfirm, askSelect } from "./ask.ts";
 import { STATE_DIR, readActive } from "./change.ts";
 import { readConfig } from "./config.ts";
 import { EXPLORER_SYSTEM, explorerBrief, trierSystem, tryBrief } from "./prompts.ts";
@@ -233,13 +234,27 @@ function outcome(who: string, r: RunResult, steps: number, timeLimit: string): {
   return { text: sofar };
 }
 
+/** The dialog names the command; the ping carries only pb's reason from the first line. */
+const questionReason = (title: string): string =>
+  title
+    .split("\n")[0]
+    .replace(/^pb_try wants to run\s+/, "")
+    .replace(/:\s*$/, "") || "a question";
+
 /** One dialog at a time: parallel experiments must not stack questions over each other in the human's UI. */
 let dialogs: Promise<unknown> = Promise.resolve();
 
 /** An experiment's question, put to the human in the session that asked; with no UI there, nobody approves it. */
 function askHuman(ctx: ExtensionContext, dialog: Dialog): Promise<string | boolean | undefined> {
   if (!ctx.hasUI) return Promise.resolve(undefined);
-  const next = dialogs.then(async (): Promise<string | boolean | undefined> => (dialog.method === "select" ? ctx.ui.select(dialog.title, dialog.options) : ctx.ui.confirm(dialog.title, dialog.message)));
+  const next = dialogs.then(async (): Promise<string | boolean | undefined> => {
+    // The guard is silent on the other side of RPC: this is where the question reaches the human, so this is
+    // where it is pinged. Only pb's own title reaches the notification, never the command text in the dialog.
+    const body = `asks you about ${questionReason(dialog.title)}`;
+    return dialog.method === "select"
+      ? askSelect(ctx, { title: dialog.title, options: dialog.options, body })
+      : askConfirm(ctx, { title: dialog.title, message: dialog.message, body });
+  });
   dialogs = next.catch(() => undefined);
   return next;
 }

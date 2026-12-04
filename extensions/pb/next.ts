@@ -1,0 +1,125 @@
+/**
+ * Where pb stands and what the human does next: the one derivation every place that says "next" reads — the
+ * footer line, the terminal title, `/pb:status`, `finalReport`'s Next line and the alt+n shortcut — so all of
+ * them say the same thing. It is computed from the change's own records on disk and never stored, so it cannot
+ * go stale, and every stage names the rule the gate, the review and `pb_done` already use (`roleOf`,
+ * `liveElsewhere`, `hasJudgedBaseline`, `sentOpen`, `openBlocking`, `currentVerdict`, `humanOnly`,
+ * `lockedFileOf`) rather than a second copy of one.
+ *
+ * `report.ts` reads this module for the report's Next line and this one reads its verdict rules: the two call
+ * each other only while they run, never while they load.
+ */
+import { type Active, type Lock, type ReviewState, STATE_DIR, activeUnreadable, liveElsewhere, lockedFileOf, readActive, readGate, readLock, readReview } from "./change.ts";
+import { readConfig } from "./config.ts";
+import { type GateResult, humanOnly } from "./gate.ts";
+import { currentVerdict, hasJudgedBaseline, openBlocking, sentOpen } from "./report.ts";
+import { cmd, roleOf } from "./session.ts";
+
+export interface Where {
+  /** the active change, when there is one */
+  change?: string;
+  /** where things stand, a few words: "building", "PASS", "paused: the gate is red after 3 attempts" */
+  state: string;
+  /** the human's next step, in words — short enough to read on one line */
+  next: string;
+  /** the command that takes that step, ready for the editor; absent when the next step isn't a command */
+  command?: string;
+  /** one generic example of the command in use, for the places with room for it (never the footer) */
+  example?: string;
+}
+
+/** The examples stay generic on purpose: pb doesn't know what the project is for. */
+const PLAN_EXAMPLE = `/${cmd("plan")} add rate limiting to the login endpoint`;
+const BUILD_EXAMPLE = `/${cmd("build")} fix 1 and 3, leave 2`;
+const REVIEW_EXAMPLE = `/${cmd("review")} focus on the rollback path`;
+
+const NO_CHANGE: Where = { state: "no change", next: `/${cmd("plan")} <what> starts one`, example: PLAN_EXAMPLE };
+const UNREADABLE: Where = { state: "pb's state can't be read", next: `fix or remove ${STATE_DIR}/active.json — pb will not guess which files are the change` };
+
+/** Findings still standing in the way, worded the same way in every stage. */
+const openWords = (n: number) => `${n} finding${n === 1 ? "" : "s"} open`;
+const openNouns = (n: number) => `${n} open finding${n === 1 ? "" : "s"}`;
+
+/**
+ * Where this project stands and what the human does next, for the session asking. `session` is that session's own
+ * file: it decides whether the plan is this session's or another one's, and whether a live session elsewhere holds
+ * the change — where a command would only be refused.
+ */
+export function whereNow(cwd: string, session: string | undefined): Where {
+  if (activeUnreadable(cwd)) return UNREADABLE;
+  const active = readActive(cwd);
+  if (!active) return NO_CHANGE;
+  if (!active.name) return wherePlanning(active, session);
+
+  const name = active.name;
+  // One read of each file, so no state can be half-new between two looks at it: a change whose lock can't be read
+  // has no state at all (`changeState` is undefined in exactly this case).
+  const lock = readLock(cwd, name);
+  if (!lock) return { change: name, state: "its lock can't be read", next: `fix or remove ${STATE_DIR}/changes/${name}/lock.json, or /${cmd("plan")} <what> starts again`, example: PLAN_EXAMPLE };
+  const held = liveElsewhere(active, session);
+  const gate = readGate(cwd, name);
+  const review = readReview(cwd, name);
+  const gateOk = !!gate.last?.ok;
+  // The verdict now, not the one recorded: a gate that went red again makes a past PASS unverified, and a review
+  // taken against a red gate is still unverified once the gate went green.
+  if (review && currentVerdict(review, gateOk, lock) === "UNVERIFIED")
+    return gateOk
+      ? step(name, "UNVERIFIED: its review stood on a red gate", `/${cmd("build")} has the builder call it done again, or /${cmd("review")} for a pass of your own`, cmd("build"), BUILD_EXAMPLE, held)
+      : step(name, "UNVERIFIED: the gate is red", `/${cmd("build")} fixes the gate — a green one buys the review again`, cmd("build"), BUILD_EXAMPLE, held);
+  if (!gate.last) return step(name, "locked, the gate hasn't run", `/${cmd("build")} builds it`, cmd("build"), undefined, held);
+  if (!gateOk) return whereGateRed(name, gate.last, gate.attempts, readConfig(cwd).config.maxAttempts, held);
+  return whereGreen(name, review, lock, held);
+}
+
+/** Planning: there is no change to name yet, and only the session that plans can answer the plan's questions. */
+function wherePlanning(active: Active, session: string | undefined): Where {
+  if (roleOf(active, session) === "planning") return { state: "planning", next: "answer what the plan asks; agreeing it locks the tests and builds" };
+  return { state: "planning in another session", next: `answer it there, or /${cmd("plan")} <what> starts one here`, example: PLAN_EXAMPLE };
+}
+
+/** A red gate: only the human can settle what `humanOnly` names; then the attempts cap says whether the build went on. */
+function whereGateRed(name: string, last: GateResult, attempts: number, maxAttempts: number, held: boolean): Where {
+  if (humanOnly(last).length)
+    return step(name, "paused: the gate needs you", `put back what changed outside the change, then /${cmd("build")}`, cmd("build"), BUILD_EXAMPLE, held);
+  if (attempts >= maxAttempts)
+    return step(name, `paused: the gate is red after ${attempts} attempt${attempts === 1 ? "" : "s"}`, `/${cmd("check")} to see it, /${cmd("build")} to go on`, cmd("build"), BUILD_EXAMPLE, held);
+  return step(name, "building", "the builder fixes the gate and calls pb_done again", cmd("build"), undefined, held);
+}
+
+/** A green gate: the review owed, what the last one asked for, or a verdict for the human to ship. */
+function whereGreen(name: string, review: ReviewState | undefined, lock: Lock, held: boolean): Where {
+  const open = review ? openBlocking(review.findings, lock) : [];
+  const verdict = review ? currentVerdict(review, true, lock) : undefined;
+  // A review that judged nothing — none ran, or its reviewer said nothing — leaves the change owing one, and what
+  // the last judged pass left open travels with it: the human is told what is still owed.
+  if (!review || !hasJudgedBaseline(review) || verdict === "NO VERDICT") {
+    if (!review) return step(name, "built: a review is owed", `/${cmd("review")} now, or /${cmd("build")} for pb's own review at the next pb_done`, cmd("review"), REVIEW_EXAMPLE, held);
+    const owed = open.length ? `/${cmd("build")} for the ${openNouns(open.length)} and the review it owes` : `/${cmd("build")} has the builder call it done again`;
+    return step(name, `no verdict: the reviewer said nothing${open.length ? `: ${openWords(open.length)} still open` : ""}`, `${owed}, or /${cmd("review")} for a pass of your own`, cmd("build"), BUILD_EXAMPLE, held);
+  }
+
+  if (verdict === "PASS") {
+    const questions = review.findings.filter((f) => f.status === "open" && lockedFileOf(f, lock)).length;
+    const polish = review.findings.filter((f) => f.status === "open" && f.priority === "P2").length;
+    const note = questions ? `: ${questions} question${questions === 1 ? "" : "s"} about the contract` : polish ? ` (${polish} P2 open)` : "";
+    return step(name, `PASS${note}`, `/${cmd("commit")} ships it, /${cmd("undo")} puts it back`, cmd("commit"), undefined, held);
+  }
+  // CHANGES NEEDED: whose hands the work is in changes only the words — the human's next command is the same.
+  if (review.followUp)
+    return step(name, `CHANGES NEEDED after a fix pass: ${openWords(open.length)}`, `/${cmd("build")} [direction] for one more pass, /${cmd("undo")} puts it back, or /${cmd("commit")} anyway`, cmd("build"), BUILD_EXAMPLE, held);
+  if (sentOpen(review, lock).length)
+    return step(name, `fixing: ${openWords(open.length)}`, `/${cmd("build")} [direction] sends them again, or /${cmd("commit")} anyway`, cmd("build"), BUILD_EXAMPLE, held);
+  return step(name, `CHANGES NEEDED: ${openWords(open.length)}`, `/${cmd("build")} sends them to the builder, or /${cmd("commit")} anyway`, cmd("build"), BUILD_EXAMPLE, held);
+}
+
+/** One step. Where a live session elsewhere holds the change, the next move is not yours to type. */
+function step(change: string, state: string, next: string, command: string | undefined, example: string | undefined, held: boolean): Where {
+  if (held) return { change, state: `${state} in another session`, next: "it will ask you when it needs you" };
+  return { change, state, next, ...(command ? { command: `/${command}` } : {}), ...(example ? { example } : {}) };
+}
+
+/** The footer line: one short line, the command rather than a sentence about it. */
+export const statusLine = (w: Where): string => `pb${w.change ? ` · ${w.change}` : ""} · ${w.state} · next: ${w.command ?? w.next}`;
+
+/** The next step with its example, for the places with room for one: `/pb:status`, the report, the shortcut's note. */
+export const nextStep = (w: Where): string => w.next + (w.example ? ` — e.g. ${w.example}` : "");

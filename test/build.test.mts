@@ -343,7 +343,7 @@ test("build: a green gate runs the review inside pb_done, and a PASS ends the bu
   assert.match(replies[0].text, /left nothing for you to fix/);
   assert.equal(replies[0].terminate, true, "the tool result ends the builder's turn by itself: there is nothing left to do");
   assert.match(t.lastPost(), /order-cancel — PASS/);
-  assert.match(t.lastPost(), /Next: `\/pb:commit`\./);
+  assert.match(t.lastPost(), /Next: \/pb:commit ships it, \/pb:undo puts it back\./);
 });
 
 test("build: the review's P0 and P1 findings come back as the tool result; a P2 stays in the human's reading", async () => {
@@ -413,7 +413,7 @@ test("build: a finding still open after the follow-up review reads CHANGES NEEDE
   assert.match(replies[2].text, /already reviewed: pb's report stands/);
   assert.equal(replies[2].terminate, true);
   assert.equal(reviews(t), 2, "a third pb_done on the same tree starts no review of its own");
-  assert.match(t.lastPost(), /CHANGES NEEDED[\s\S]*Next: `\/pb:build \[direction\]` for the 1 open finding, or `\/pb:commit` anyway/);
+  assert.match(t.lastPost(), /CHANGES NEEDED[\s\S]*Next: \/pb:build \[direction\] for one more pass, \/pb:undo puts it back, or \/pb:commit anyway/);
 });
 
 test("build: a full review that never reported leaves the change owing one: the next pb_done reviews again", async () => {
@@ -430,8 +430,8 @@ test("build: a full review that never reported leaves the change owing one: the 
   // What the human is told matches what pb will do: nothing here reads as a finished review.
   await t.run("status");
   assert.match(t.lastPost(), /NO VERDICT/);
-  assert.match(t.lastPost(), /`pb_done` runs the review on the next green gate/);
-  assert.match(t.posts.at(-2) ?? "", /Next: `\/pb:build` so the builder calls it done again/, "the posted report says the same");
+  assert.match(t.lastPost(), /Next: \/pb:build has the builder call it done again, or \/pb:review for a pass of your own/);
+  assert.match(t.posts.at(-2) ?? "", /Next: \/pb:build has the builder call it done again, or \/pb:review for a pass of your own/, "the posted report says the same");
 
   process.env.MOCK_REVIEW = "[]";
   process.env.MOCK_BRIEF_OUT = path.join(t.workspace, "second-brief.txt");
@@ -596,7 +596,7 @@ test("build: Esc mid-review keeps the green gate, writes no review, and the next
   assert.equal(gate.last.ok, true, "the green gate it finished with stands");
   await t.run("status");
   assert.match(t.lastPost(), /pb · order-cancel\*\* — built/, "the change reads as built, not as reviewed");
-  assert.match(t.lastPost(), /`pb_done` runs the review on the next green gate/);
+  assert.match(t.lastPost(), /Next: \/pb:review now, or \/pb:build for pb's own review at the next pb_done/);
   const second = await t.tool("pb_done", {});
   assert.match(second.text, /left nothing for you to fix/);
   assert.equal(t.state("order-cancel", "findings.json").verdict, "PASS", "the next pb_done reviews the same tree again");
@@ -619,7 +619,7 @@ test("status: a build paused by the follow-up review says so and names /pb:build
   assert.match(t.lastPost(), /pb · order-cancel\*\* — reviewed · CHANGES NEEDED/);
   assert.match(t.lastPost(), /^Gate: GREEN/m);
   assert.match(t.lastPost(), /Findings: 1 \(1 open\)/);
-  assert.match(t.lastPost(), /Next: `\/pb:build \[direction\]` for the 1 open finding, or `\/pb:commit` anyway\./);
+  assert.match(t.lastPost(), /Next: \/pb:build \[direction\] for one more pass, \/pb:undo puts it back, or \/pb:commit anyway — e\.g\. \/pb:build fix 1 and 3, leave 2\./, "with one generic example of what to type");
 });
 
 test("build: Esc mid-follow-up advances nothing, so the retry still checks the fix it was shown", async () => {
@@ -679,7 +679,7 @@ test("build: a pass the human asked for that says nothing keeps the review that 
   assert.deepEqual(after.sent, before.sent, "and still the one it was sent");
   assert.deepEqual(after.reviewedSnapshots, before.reviewedSnapshots, "and the tree it was judged at");
   await t.run("status");
-  assert.match(t.lastPost(), /`\/pb:build \[direction\]` for the 1 open finding/, "what the human is told is what is still owed");
+  assert.match(t.lastPost(), /Next: \/pb:build for the 1 open finding and the review it owes/, "what the human is told is what is still owed");
 
   process.env.MOCK_FOLLOW_UP = JSON.stringify({ results: [{ id: 1, fixed: true, why: "guarded" }], findings: [] });
   process.env.MOCK_BRIEF_OUT = path.join(t.workspace, "follow-up.txt");

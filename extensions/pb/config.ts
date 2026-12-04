@@ -39,6 +39,8 @@ export interface Config {
   maxReviewSteps: number;
   /** the sibling repositories (`"../<name>"`) pb measures as part of the workspace */
   workspace: string[];
+  /** notify the human when pb asks a question */
+  notify: boolean;
   reviewer: RoleModel;
   planner: RoleModel;
   /** pb_explore and pb_try */
@@ -59,6 +61,7 @@ export const DEFAULT_CONFIG: Config = {
   maxResearchSteps: 40,
   maxReviewSteps: 60,
   workspace: [],
+  notify: true,
   reviewer: {},
   planner: {},
   explorer: {},
@@ -161,6 +164,7 @@ export function readConfig(cwd: string): { config: Config; notes: string[] } {
     }
   }
   const lock = r.lock === undefined ? "auto" : r.lock === "auto" || r.lock === "confirm" ? r.lock : (notes.push('lock must be "auto" or "confirm"'), "auto");
+  const notify = r.notify === undefined || typeof r.notify === "boolean" ? (r.notify ?? true) : (notes.push("notify must be true or false"), true);
   const count = (key: "maxAttempts" | "maxResearchSteps" | "maxReviewSteps", min: number, max = 50) => {
     const v = r[key];
     if (v === undefined) return DEFAULT_CONFIG[key];
@@ -198,6 +202,7 @@ export function readConfig(cwd: string): { config: Config; notes: string[] } {
       maxResearchSteps: count("maxResearchSteps", 1, 500),
       maxReviewSteps: count("maxReviewSteps", 10, 200),
       workspace: workspace(r.workspace),
+      notify,
       reviewer: roleModel(r.reviewer, "reviewer", notes),
       planner: roleModel(r.planner, "planner", notes),
       explorer: roleModel(r.explorer, "explorer", notes),

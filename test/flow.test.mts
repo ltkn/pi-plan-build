@@ -4,7 +4,9 @@ import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import { test } from "node:test";
+import { forgetLiveSession, markLiveSession } from "../extensions/pb/change.ts";
 import { gateReport } from "../extensions/pb/gate.ts";
+import { setNotifySink } from "../extensions/pb/notify.ts";
 import { PLANNER_SECTION } from "../extensions/pb/prompts.ts";
 import { enterLease, gateWorkspaceRoot } from "../extensions/pb/gate-workspace.ts";
 import { CANCEL_IMPLEMENTATION, LOCK, ORDER_TEST, type Agent, planAndLock, setup, sh } from "./harness.mts";
@@ -28,7 +30,7 @@ test("flow: an agreed plan locks red tests, builds in a fresh session, goes gree
   const review = t.state("order-cancel", "findings.json");
   assert.equal(review.verdict, "PASS");
   assert.match(t.lastPost(), /order-cancel — PASS/);
-  assert.match(t.lastPost(), /Next: `\/pb:commit`/);
+  assert.match(t.lastPost(), /Next: \/pb:commit ships it/);
   assert.equal(t.confirmTitles.length + t.selectTitles.length, 0, "nobody was asked anything");
 });
 
@@ -65,6 +67,62 @@ test("flow: a test that cannot even load is refused at lock, not locked as red, 
   assert.equal(fs.existsSync(path.join(t.repo, "acceptance/kind.mts")), false, "rolled back");
   assert.equal(errors[2], "", "a test that loads and fails on what it asserts still locks");
   assert.equal(t.active().name, "order-cancel");
+});
+
+test("flow: /pb:plan off is plain Pi with the conversation kept, and a bare /pb:plan plans on from where the files stand", async () => {
+  const t = setup();
+  const seen: { blocked?: string; edited?: string; locked?: string } = {};
+  t.agent.script = async (text, tool) => {
+    if (text.startsWith("[pb:plan]")) seen.blocked = (await tool("write", { path: "src/order.mjs", content: "x\n" })).blocked;
+    if (text === "build it") seen.edited = (await tool("write", { path: "src/helper.mjs", content: "export const help = 1;\n" })).blocked ?? "written";
+    if (text === "lock it") seen.locked = (await tool("pb_lock", LOCK())).error ?? "locked";
+  };
+  await t.run("plan", "cancel orders");
+  assert.match(seen.blocked ?? "", /Planning changes no file/);
+  await t.run("plan", "off");
+  assert.equal(t.active(), undefined, "nothing active");
+  t.say("build it");
+  await t.settle();
+  assert.equal(seen.edited, "written", "plain Pi edits again");
+  assert.equal(t.sections.at(-1)?.[PLANNER_SECTION], undefined, "the planner's role is gone");
+  await t.run("plan", "off");
+  assert.match(t.notes.at(-1) ?? "", /Not planning/);
+
+  const prompts = t.instructions.length;
+  await t.run("plan");
+  assert.equal(t.instructions.length, prompts, "no new plan prompt: the conversation goes on");
+  assert.equal(t.active().planning, t.session());
+  await t.run("plan");
+  assert.match(t.notes.at(-1) ?? "", /already planning/);
+  t.say("lock it");
+  await t.settle();
+  assert.ok(t.sections[t.instructions.indexOf("lock it")]?.[PLANNER_SECTION], "the planner's role is back");
+  assert.equal(seen.locked, "locked");
+  assert.deepEqual(t.state("order-cancel", "lock.json").changedWhilePlanning, [], "what plain Pi built is where the plan starts, not a planning write");
+});
+
+test("flow: /pb:plan off leaves a locked change and another live session's plan alone; a dead planner's plan can be turned off", async () => {
+  const t = setup();
+  await t.run("plan", "cancel orders");
+  const other = path.join(t.workspace, "other.jsonl");
+  fs.writeFileSync(other, "{}\n");
+  markLiveSession(other);
+  const planning = { ...t.active(), planning: other, pid: process.pid };
+  fs.writeFileSync(path.join(t.repo, ".pi/pb/active.json"), JSON.stringify(planning));
+  await t.run("plan", "off");
+  assert.match(t.notes.at(-1) ?? "", /another session/);
+  assert.equal(t.active().planning, other, "still planning there");
+  forgetLiveSession(other);
+  fs.writeFileSync(path.join(t.repo, ".pi/pb/active.json"), JSON.stringify({ ...planning, pid: 2 ** 22 + 12345 }));
+  await t.run("plan", "off");
+  assert.equal(t.active(), undefined, "a plan whose Pi is gone is turned off");
+
+  const locked = setup({ ui: false });
+  await planAndLock(locked, async () => {});
+  const before = locked.active();
+  await locked.run("plan", "off");
+  assert.match(locked.notes.at(-1) ?? "", /order-cancel is locked/);
+  assert.deepEqual(locked.active(), before, "the change is untouched");
 });
 
 test("flow: planning has a shell to look and measure; a command that would change the project is asked first, and what one changed is named", async () => {
@@ -326,6 +384,65 @@ test("build: a push from the builder's shell is put to the human, and refused wi
   });
   assert.match(blocked, /did not approve a push/);
   delete process.env.MOCK_REVIEW;
+});
+
+test("notify: one ping for one question, none for a remembered answer, headless or notify:false", async () => {
+  const sent: [string, string][] = [];
+  setNotifySink((title, body) => sent.push([title, body]));
+  process.env.MOCK_REVIEW = "[]";
+  try {
+    const t = setup();
+    t.answers.select.push("Run it");
+    await planAndLock(t, async (text, tool) => {
+      if (!text.startsWith("[pb:build")) return;
+      await tool("bash", { command: "git push origin main" });
+      await tool("bash", { command: "git push origin main" });
+    });
+    assert.equal(t.selectTitles.length, 1, "the question was shown");
+    assert.deepEqual(sent, [["pb · order-cancel", "wants to run a command: a push"]], "one question, one ping, no command text");
+
+    const headless = setup({ ui: false });
+    await planAndLock(headless, async (text, tool) => {
+      if (!text.startsWith("[pb:build")) return;
+      await tool("bash", { command: "git push origin main" });
+    });
+    assert.equal(sent.length, 1, "with no UI nobody is asked and nobody is pinged");
+
+    const silent = setup({ config: { notify: false } });
+    silent.answers.select.push("Run it");
+    await planAndLock(silent, async (text, tool) => {
+      if (!text.startsWith("[pb:build")) return;
+      await tool("bash", { command: "git push origin main" });
+    });
+    assert.equal(silent.selectTitles.length, 1, "notify:false still shows the dialog");
+    assert.equal(sent.length, 1, "notify:false sends no ping");
+  } finally {
+    delete process.env.MOCK_REVIEW;
+    setNotifySink(undefined);
+  }
+});
+
+test("notify: the commit editor stays quiet, because the human opened /pb:commit themselves", async () => {
+  const sent: [string, string][] = [];
+  setNotifySink((title, body) => sent.push([title, body]));
+  try {
+    const t = setup();
+    t.write("src/order.mjs", "export const cancel = () => 'cancelled';\n");
+    sh(t.repo, "git add -A && git commit -qm base");
+    const base = sh(t.repo, "git rev-parse HEAD").trim();
+    t.write("src/order.mjs", "export const cancel = () => 'gone';\n");
+    const dir = path.join(t.repo, ".pi/pb/changes/order-cancel");
+    fs.mkdirSync(dir, { recursive: true });
+    fs.writeFileSync(path.join(dir, "lock.json"), JSON.stringify({ name: "order-cancel", title: "t", repos: [{ name: ".", base }] }));
+    fs.writeFileSync(path.join(dir, "gate.json"), JSON.stringify({ attempts: 0, last: { at: "now", ok: true, checks: [], weakening: [], blocking: [], notes: [], unattributed: [], snapshots: {} }, greens: [] }));
+    fs.writeFileSync(path.join(t.repo, ".pi/pb/active.json"), JSON.stringify({ name: "order-cancel", pid: process.pid, since: "now" }));
+    t.answers.editor.push((prefill) => prefill);
+    await t.run("commit");
+    assert.equal(t.editorTexts.length, 1, "the editor was shown");
+    assert.deepEqual(sent, [], "a ping for a dialog the human opened themselves says nothing they don't know");
+  } finally {
+    setNotifySink(undefined);
+  }
 });
 
 test("flow: headless, a test file named like a DB client is not refused as a remote write", async () => {

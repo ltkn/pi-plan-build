@@ -7,6 +7,7 @@ import * as path from "node:path";
 import { afterEach, test } from "node:test";
 import { copyBudget, copyRepositoryFiles, privateWorkspace } from "../extensions/pb/research.ts";
 import { runFresh } from "../extensions/pb/runner.ts";
+import { setNotifySink } from "../extensions/pb/notify.ts";
 import { sandboxCommand } from "../extensions/pb/shell-rules.ts";
 import tryGuard, { REFUSE, RUN, RUN_WITH_LOGINS, TRY_GUARD_ENV, TRY_GUARD_EXTENSION, trySandboxRoots, tryWritableRoots, workingSandbox } from "../extensions/pb/try-guard.ts";
 import { realLanding, tempRoots, writableIn } from "../extensions/pb/workspace.ts";
@@ -278,22 +279,36 @@ test("try guard: a risky step is put to the human; with nobody to answer it is r
 });
 
 test("try: a question from the experiment reaches the human in the session that asked, and their answer goes back", async () => {
-  const t = setup();
-  process.env.MOCK_TRY_ASK = JSON.stringify({ method: "select", title: "pb_try wants to run a push:\n\ngit push", options: [RUN_WITH_LOGINS, REFUSE] });
-  process.env.MOCK_ASK_OUT = path.join(t.workspace, "answer.json");
-  t.answers.select.push(REFUSE);
-  const r = await t.tool("pb_try", { goal: "does the push hook run?" });
-  assert.match(r.text, /It works/);
-  assert.ok(t.selectTitles.some((title) => /pb_try wants to run a push/.test(title)), "the human saw it");
-  assert.deepEqual(JSON.parse(fs.readFileSync(process.env.MOCK_ASK_OUT, "utf8")), { type: "extension_ui_response", id: "ask-1", value: REFUSE });
+  const sent: [string, string][] = [];
+  setNotifySink((title, body) => sent.push([title, body]));
+  try {
+    const t = setup();
+    process.env.MOCK_TRY_ASK = JSON.stringify({ method: "select", title: "pb_try wants to run a push:\n\ngit push", options: [RUN_WITH_LOGINS, REFUSE] });
+    process.env.MOCK_ASK_OUT = path.join(t.workspace, "answer.json");
+    t.answers.select.push(REFUSE);
+    const r = await t.tool("pb_try", { goal: "does the push hook run?" });
+    assert.match(r.text, /It works/);
+    assert.ok(t.selectTitles.some((title) => /pb_try wants to run a push/.test(title)), "the human saw it");
+    assert.deepEqual(sent, [["pb", "asks you about a push"]], "one ping, with pb's reason and not the command text");
+    assert.deepEqual(JSON.parse(fs.readFileSync(process.env.MOCK_ASK_OUT, "utf8")), { type: "extension_ui_response", id: "ask-1", value: REFUSE });
+  } finally {
+    setNotifySink(undefined);
+  }
 });
 
 test("try: with no UI in the session that asked, the experiment's question is cancelled, never approved", async () => {
-  const t = setup({ ui: false });
-  process.env.MOCK_TRY_ASK = JSON.stringify({ method: "select", title: "pb_try wants to run a push", options: [RUN_WITH_LOGINS, REFUSE] });
-  process.env.MOCK_ASK_OUT = path.join(t.workspace, "answer.json");
-  await t.tool("pb_try", { goal: "does the push hook run?" });
-  assert.deepEqual(JSON.parse(fs.readFileSync(process.env.MOCK_ASK_OUT, "utf8")), { type: "extension_ui_response", id: "ask-1", cancelled: true });
+  const sent: [string, string][] = [];
+  setNotifySink((title, body) => sent.push([title, body]));
+  try {
+    const t = setup({ ui: false });
+    process.env.MOCK_TRY_ASK = JSON.stringify({ method: "select", title: "pb_try wants to run a push", options: [RUN_WITH_LOGINS, REFUSE] });
+    process.env.MOCK_ASK_OUT = path.join(t.workspace, "answer.json");
+    await t.tool("pb_try", { goal: "does the push hook run?" });
+    assert.deepEqual(JSON.parse(fs.readFileSync(process.env.MOCK_ASK_OUT, "utf8")), { type: "extension_ui_response", id: "ask-1", cancelled: true });
+    assert.deepEqual(sent, [], "nobody to ask, nobody to ping");
+  } finally {
+    setNotifySink(undefined);
+  }
 });
 
 test("try: an experiment changes only a private copy of the project and its siblings", async () => {

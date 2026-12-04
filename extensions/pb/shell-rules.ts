@@ -23,7 +23,14 @@ export const hasHiddenControl = (text: string): boolean => HIDDEN_CONTROL.test(t
 interface ShellCommand {
   words: string[];
   substitution: boolean;
+  /** where the part's text begins and ends in the command, to place it in the command's layout */
+  start: number;
+  end: number;
 }
+
+/** A redirection operator that continues with `&` or `|` (`2>&1`, `>&-`, `>|file`) rather than ending the command there. */
+const continuesRedirect = (command: string, at: number, afterRedirect: boolean): boolean =>
+  (command[at] === "&" && (afterRedirect || command[at + 1] === ">")) || (command[at] === "|" && afterRedirect && command[at - 1] === ">");
 
 function shellCommands(command: string): ShellCommand[] {
   const out: ShellCommand[] = [];
@@ -32,6 +39,8 @@ function shellCommands(command: string): ShellCommand[] {
   let hasWord = false;
   let quote: string | undefined;
   let substitution = false;
+  let start: number | undefined;
+  let afterRedirect = false;
   const endWord = () => {
     if (hasWord) {
       current.push(word);
@@ -39,16 +48,20 @@ function shellCommands(command: string): ShellCommand[] {
       hasWord = false;
     }
   };
-  const endCommand = () => {
+  const endCommand = (at: number) => {
     endWord();
     if (current.length) {
-      out.push({ words: current, substitution });
+      out.push({ words: current, substitution, start: start ?? at, end: at });
       current = [];
       substitution = false;
     }
+    start = undefined;
   };
   for (let i = 0; i < command.length; i++) {
     const c = command[i];
+    if (!quote && !/\s/.test(c)) start ??= i;
+    const redirectBefore = afterRedirect;
+    afterRedirect = false;
     if (quote) {
       if (c === "\\" && quote === '"' && i + 1 < command.length) {
         word += command[++i];
@@ -70,19 +83,21 @@ function shellCommands(command: string): ShellCommand[] {
     } else if (c === "$" && command[i + 1] === "(") substitution = true;
     else if (c === "`") {
       substitution = true;
-      endCommand();
-    } else if (c === "(" || c === ")") endCommand();
+      endCommand(i);
+    } else if (c === "(" || c === ")") endCommand(i);
     else if (c === "<" || c === ">") {
       endWord();
       current.push(c);
-    } else if (";|&\n".includes(c)) endCommand();
+      afterRedirect = true;
+    } else if (continuesRedirect(command, i, redirectBefore)) continue;
+    else if (";|&\n".includes(c)) endCommand(i);
     else if (/\s/.test(c)) endWord();
     else {
       word += c;
       hasWord = true;
     }
   }
-  endCommand();
+  endCommand(command.length);
   return out;
 }
 
@@ -391,6 +406,12 @@ export const outsideRisk = (target: string): Risk => ({ reason: `a change to ${s
 
 const NAME = "[A-Za-z_][A-Za-z0-9_]*";
 const PLAIN_VARIABLE = new RegExp(`\\$(?:(${NAME})|\\{(${NAME})\\})`, "g");
+/**
+ * Builtins that run text as shell code later or elsewhere (`trap 'D=/etc' DEBUG`, `eval`, a sourced file, an alias):
+ * with one anywhere in the command, any variable may hold anything. Matched as any word, not only a command's
+ * first: `command eval …` and `builtin eval …` reach it too.
+ */
+const RUNS_TEXT = new Set(["eval", "trap", "source", "alias", "builtin", "enable"]);
 /** Builtins that give a variable a value the environment doesn't hold: its first operand(s) are names. */
 const SETS_NAMES = new Set(["read", "for", "select", "getopts", "mapfile", "readarray", "unset", "let", "export", "local", "readonly", "declare", "typeset"]);
 
@@ -401,12 +422,14 @@ const SETS_NAMES = new Set(["read", "for", "select", "getopts", "mapfile", "read
  */
 function setInCommand(parts: ShellCommand[], command: string): Set<string> | "all" {
   if (/\$\{(?![A-Za-z_][A-Za-z0-9_]*\})/.test(command)) return "all";
+  // IFS decides where an unquoted expansion splits, so with it in play no value names the words a write lands on.
+  if (/(?<![A-Za-z0-9_])IFS(?![A-Za-z0-9_])/.test(command)) return "all";
   const names = new Set<string>();
   for (const part of parts) {
     const { words, assigned } = withoutAssignments(part.words);
     for (const n of assigned) names.add(n);
     const exe = exeOf(words);
-    if (exe === "source" || exe === ".") return "all";
+    if (exe === "." || words.some((w) => RUNS_TEXT.has(w))) return "all";
     if (SETS_NAMES.has(exe)) for (const w of words.slice(1)) {
       const m = new RegExp(`^(${NAME})(?:\\+?=|$)`).exec(w);
       if (m) names.add(m[1]);
@@ -415,6 +438,9 @@ function setInCommand(parts: ShellCommand[], command: string): Set<string> | "al
   return names;
 }
 
+const SPLITS_OR_GLOBS = /[\s*?[\]]/;
+const BRACE_EXPANSION = /\{[^{}]*(?:,|\.\.)[^{}]*\}/;
+
 /** A word with each plain `$NAME`/`${NAME}` replaced by its known value, or undefined when any can't be known. */
 function expandKnown(word: string, env: RiskContext["env"], set: Set<string> | "all"): string | undefined {
   if (word.includes("`")) return undefined;
@@ -422,7 +448,8 @@ function expandKnown(word: string, env: RiskContext["env"], set: Set<string> | "
   const out = word.replace(PLAIN_VARIABLE, (_, a: string | undefined, b: string | undefined) => {
     const name = (a ?? b)!;
     const value = set === "all" || set.has(name) ? undefined : env[name];
-    if (!value) unknown = true;
+    // Unquoted, a value with a blank or a glob character becomes other words or other paths than it reads as.
+    if (!value || SPLITS_OR_GLOBS.test(value)) unknown = true;
     return value ?? "";
   });
   return unknown || out.includes("$") ? undefined : out;
@@ -468,7 +495,11 @@ function directoryMovedTo(args: string[], o: { cwd: string | undefined; home: st
   if (operand === undefined) return o.home ?? o.cwd; // `cd` alone goes home; with no HOME in the environment bash refuses and the command stays.
   if (STACK_ENTRY.test(operand)) return undefined;
   const known = expandKnown(operand, o.env, o.set);
-  return known === undefined ? undefined : resolveFrom(o.cwd, known, o.home);
+  if (known === undefined) return undefined;
+  // With CDPATH set, bash looks a relative name up in its directories first; only `/`, `.` and `..` skip that search.
+  const cdpath = o.set === "all" || o.set.has("CDPATH") || !!o.env.CDPATH;
+  if (cdpath && !/^(?:[/~]|\.\.?(?:\/|$))/.test(known)) return undefined;
+  return resolveFrom(o.cwd, known, o.home);
 }
 
 /**
@@ -505,6 +536,157 @@ const rawAbsoluteFrom = (cwd: string | undefined, p: string, home: string | unde
   return cwd === undefined ? undefined : `${cwd}/${expanded}`;
 };
 
+/** What joins one top-level command to the one before it. */
+type Connector = "start" | ";" | "&&" | "||" | "|" | "&";
+
+/** A command at the top level of the line, between connectors; `nested` when it holds a subshell or a substitution. */
+interface Unit {
+  start: number;
+  before: Connector;
+  nested: boolean;
+}
+
+/**
+ * The line's top-level commands as bash groups them: quotes, `$(…)` and `( … )` nest, and only a connector outside
+ * all of them separates two. undefined when the line has anything this reading doesn't model — a backtick, a
+ * comment, an unbalanced quote or parenthesis — and then no assignment is taken as run. (`$'…'` is refused by the caller.)
+ */
+function topLevelUnits(command: string): Unit[] | undefined {
+  const units: Unit[] = [{ start: 0, before: "start", nested: false }];
+  const open: ("sub" | "dq")[] = [];
+  let wordStart = true;
+  let afterRedirect = false;
+  for (let i = 0; i < command.length; i++) {
+    const c = command[i];
+    const redirectBefore = afterRedirect;
+    afterRedirect = false;
+    const startsWord = wordStart;
+    wordStart = /\s/.test(c) || ";&|()".includes(c);
+    if (c === "\\") {
+      i++;
+      continue;
+    }
+    if (open.at(-1) === "dq") {
+      if (c === '"') open.pop();
+      else if (c === "`") return undefined;
+      else if (c === "$" && command[i + 1] === "(") {
+        open.push("sub");
+        units[units.length - 1].nested = true;
+        i++;
+      }
+      continue;
+    }
+    if (c === "'") {
+      const end = command.indexOf("'", i + 1);
+      if (end < 0) return undefined;
+      i = end;
+      continue;
+    }
+    if (c === "`" || (c === "#" && startsWord)) return undefined;
+    if (c === '"') open.push("dq");
+    else if (c === "(") {
+      open.push("sub");
+      units[units.length - 1].nested = true;
+    } else if (c === ")") {
+      if (open.pop() !== "sub") return undefined;
+    } else if (c === "<" || c === ">") afterRedirect = true;
+    else if (!open.length && ";\n&|".includes(c) && !continuesRedirect(command, i, redirectBefore)) {
+      const doubled = (c === "&" || c === "|") && command[i + 1] === c;
+      const before: Connector = c === "\n" || c === ";" ? ";" : doubled ? (c === "&" ? "&&" : "||") : c === "|" ? "|" : "&";
+      if (doubled || (c === "|" && command[i + 1] === "&")) i++;
+      units.push({ start: i + 1, before, nested: false });
+    }
+  }
+  return open.length ? undefined : units;
+}
+
+/** Words that open or close a compound command: an assignment inside one may not run at all. */
+const RESERVED = new Set(["if", "then", "elif", "else", "fi", "case", "esac", "for", "select", "while", "until", "do", "done", "function", "{", "}", "[[", "]]", "!", "time", "coproc"]);
+
+/** Variables bash reads, sets or refuses to assign itself: their value is never taken from the command's text. */
+const SHELL_OWNED = /^(?:BASH\w*|UID|EUID|PPID|SHELLOPTS|PWD|OLDPWD|HOME|IFS|CDPATH|PATH|ENV|RANDOM|SRANDOM|SECONDS|LINENO|GROUPS|FUNCNAME|EPOCHSECONDS|EPOCHREALTIME|OPTIND|OPTARG|REPLY|HISTCMD|DIRSTACK|PIPESTATUS|SHLVL|_)$/;
+
+/** The plain assignments of one command line, placed in its layout. */
+interface Assignments {
+  /** each part's top-level command */
+  unitOf: number[];
+  units: Unit[];
+  /** the names a part sets, in order, for the parts that are a plain assignment and nothing else; "" for a name pb can't trust */
+  sets: Map<number, string[]>;
+}
+
+/**
+ * The variables a command sets for itself in plain words (`D=/tmp/x && touch $D/y`), where bash surely ran the
+ * assignment before a later command reads it, so a write target spelled with one is judged by its value. An
+ * assignment counts only on its own at the top level — not in a pipeline, a subshell, a compound command or a
+ * background list — and only where nothing else in the line can give the name another value: it is never spelled
+ * anywhere but its plain assignments and `$NAME` reads, so `read`, `export`, `printf -v`, `unset` and the like leave
+ * it unknown. undefined when the line can't be laid out, or holds a heredoc, whose body looks like commands.
+ */
+function plainAssignments(command: string, parts: ShellCommand[], set: Set<string> | "all"): Assignments | undefined {
+  // `$'…'` escapes its own quotes (`\'`), which neither reading pairs as bash does.
+  if (set === "all" || command.includes("<<") || command.includes("$'")) return undefined;
+  const units = topLevelUnits(command);
+  if (!units) return undefined;
+  const unitAt = (offset: number) => {
+    let at = 0;
+    while (at + 1 < units.length && units[at + 1].start <= offset) at++;
+    return at;
+  };
+  const unitOf = parts.map((p) => unitAt(p.start));
+  // A part the plain reading saw across two commands means the two readings disagree: trust neither.
+  if (parts.some((p, at) => unitAt(Math.max(p.start, p.end - 1)) !== unitOf[at])) return undefined;
+  if (parts.some((p) => RESERVED.has(withoutAssignments(p.words).words[0] ?? "") || RESERVED.has(p.words[0] ?? ""))) return undefined;
+  const sets = new Map<number, string[]>();
+  parts.forEach((part, at) => {
+    const unit = unitOf[at];
+    const alone = unitOf.filter((u) => u === unit).length === 1;
+    const piped = units[unit].before === "|" || units[unit + 1]?.before === "|";
+    if (!alone || piped || units[unit].nested || part.substitution || !part.words.every((w) => /^[A-Za-z_][A-Za-z0-9_]*=/.test(w))) return;
+    sets.set(at, part.words.map((w) => w.slice(0, w.indexOf("="))));
+  });
+  // A name is its plain assignments and its reads, or it is unknown wherever it is read.
+  const counts = new Map<string, number>();
+  for (const names of sets.values()) for (const n of names) counts.set(n, (counts.get(n) ?? 0) + 1);
+  for (const [at, names] of sets) {
+    const trusted = names.filter((n) => !SHELL_OWNED.test(n) && [...command.matchAll(new RegExp(`(?<!\\$\\{?)${n}(?![A-Za-z0-9_])`, "g"))].length === counts.get(n));
+    if (trusted.length === names.length) continue;
+    sets.set(at, names.map((n) => (trusted.includes(n) ? n : "")));
+  }
+  return { unitOf, units, sets };
+}
+
+/**
+ * Whether the assignment in top-level command `from` has surely run whenever command `to` runs. One that opens its
+ * and-or list always runs; one further in runs only if everything before it succeeded, so it counts only for a
+ * command later in the same list joined to it by `&&` all the way. A list sent to the background (`… &`) runs in a
+ * subshell of its own: its assignments reach the rest of that list, never the commands after it.
+ */
+function surelyRan(units: Unit[], from: number, to: number): boolean {
+  if (to <= from) return false;
+  const ends = (k: number) => units[k].before === ";" || units[k].before === "&";
+  let first = from;
+  while (first > 0 && !ends(first)) first--;
+  let next = from + 1;
+  while (next < units.length && !ends(next)) next++;
+  if (to >= next) return first === from && !(next < units.length && units[next].before === "&");
+  if (first === from) return true;
+  for (let k = first + 1; k <= to; k++) if (units[k].before !== "&&") return false;
+  return true;
+}
+
+/** The plain assignments a part can rely on: for each name, its latest assignment before the part, if that surely ran. */
+function knownAt(plain: Assignments, values: Map<number, Map<string, string | undefined>>, part: number): Map<string, string> {
+  const latest = new Map<string, number>();
+  for (const [at, names] of plain.sets) if (at < part) for (const n of names) if (n) latest.set(n, at);
+  const known = new Map<string, string>();
+  for (const [name, at] of latest) {
+    const value = values.get(at)?.get(name);
+    if (value !== undefined && surelyRan(plain.units, plain.unitOf[at], plain.unitOf[part])) known.set(name, value);
+  }
+  return known;
+}
+
 /**
  * Whether a shell command must be put to the human before it runs, and why; undefined runs it. Most commands run:
  * pipes, `&&`, heredocs, interpreters and the project's own scripts. The human is asked before a write to a system
@@ -517,15 +699,36 @@ export function commandRisk(command: string, o: RiskContext): Risk | undefined {
   const remote = remoteWrite(command);
   if (remote) return { reason: remote, needsLogins: true };
   const parts = shellCommands(command);
-  const set = setInCommand(parts, command);
+  const assignedAnywhere = setInCommand(parts, command);
+  const plain = plainAssignments(command, parts, assignedAnywhere);
+  /** Each plain assignment's value as it was given, by part; undefined where pb couldn't read it. */
+  const values = new Map<number, Map<string, string | undefined>>();
   // An unknown directory: set once a `cd` goes where pb can't follow, so every relative target after it is a question.
   let cwd: string | undefined = o.cwd;
-  // An empty HOME names no home: bash opens the password database's entry, or the filesystem root for `~/x`.
-  const home = o.env.HOME || undefined;
-  for (const part of parts) {
+  // An empty HOME names no home: bash opens the password database's entry, or the filesystem root for `~/x`. One
+  // the command gives HOME itself is a home pb can't know.
+  const home = assignedAnywhere === "all" || assignedAnywhere.has("HOME") ? undefined : o.env.HOME || undefined;
+  for (const [index, part] of parts.entries()) {
     const { words, assigned } = withoutAssignments(part.words);
     // Git reads its config, credentials and target repository from these: what it then does can't be read here.
     if (assigned.some((n) => /^(?:GIT_(?:CONFIG|DIR|WORK_TREE|SSH|ASKPASS|EXEC_PATH|PROXY)|SSH_ASKPASS)/.test(n))) return { reason: "git configured from the environment", needsLogins: true };
+    // What this part can read: the environment, with the plain assignments surely run before it on top.
+    const known = plain ? knownAt(plain, values, index) : new Map<string, string>();
+    const set = assignedAnywhere === "all" ? "all" : new Set([...assignedAnywhere].filter((n) => !known.has(n)));
+    const names = plain?.sets.get(index);
+    if (names) {
+      // Assignments on one line run left to right, so each may read the ones before it.
+      const given = new Map<string, string | undefined>();
+      part.words.forEach((w, at) => {
+        const readable = new Map([...known, ...[...given].flatMap(([n, v]) => (v === undefined ? [] : [[n, v] as const]))]);
+        const env: RiskContext["env"] = { ...o.env, ...Object.fromEntries(readable), PWD: cwd };
+        const value = expandKnown(w.slice(w.indexOf("=") + 1), env, set === "all" ? set : new Set([...set].filter((n) => !readable.has(n))));
+        // A `~` is expanded in an assignment only when unquoted, which the words no longer say: a value with one is unknown.
+        if (names[at]) given.set(names[at], value === undefined || value.includes("~") ? undefined : value);
+      });
+      values.set(index, given);
+      continue;
+    }
     const peeled = unwrap(words, 0);
     if (ELEVATE.has(exeOf(words))) return { reason: "a command run with elevated privileges", needsLogins: false };
     for (const leafWords of peeled.leaves) {
@@ -533,7 +736,7 @@ export function commandRisk(command: string, o: RiskContext): Risk | undefined {
       const { exe, args } = leaf;
       // A plain `$NAME` is read from this: the directory reached so far is where `$PWD` stands, and unknown where
       // a `cd` took the command somewhere pb can't name.
-      const env: RiskContext["env"] = { ...o.env, PWD: cwd };
+      const env: RiskContext["env"] = { ...o.env, ...Object.fromEntries(known), PWD: cwd };
       if (/[$`]/.test(leaf.rawExe)) return { reason: "a command whose name pb can't read from its text", needsLogins: false };
       if (exe === "cd" || exe === "pushd") {
         // Where the command stands afterwards. A directory pb can't know leaves `cwd` unknown, and then every
@@ -572,7 +775,7 @@ export function commandRisk(command: string, o: RiskContext): Risk | undefined {
       targets.push(...(inPlaceFiles(exe, leafWords.slice(1)) ?? []));
       // Output redirection: the word after `>` is a file the command writes.
       leafWords.forEach((w, at) => {
-        if (w === ">" && leafWords[at + 1] && leafWords[at + 1] !== ">" && !/^\d*$/.test(leafWords[at + 1])) targets.push(leafWords[at + 1]);
+        if (w === ">" && leafWords[at + 1] && leafWords[at + 1] !== ">" && !/^\d*-?$/.test(leafWords[at + 1])) targets.push(leafWords[at + 1]);
       });
       // A target spelled with a variable or a substitution (`rm -rf "$HOME/x"`, `cp a $(pwd)/../b`) is not the
       // relative path it looks like; an unquoted substitution even splits the operand away from its command.
@@ -580,7 +783,8 @@ export function commandRisk(command: string, o: RiskContext): Risk | undefined {
       const expanded = targets.map((t) => (/[$`]/.test(t) ? expandKnown(t, env, set) : t));
       // Where each target really lands, and undefined where the target names a place pb can't read: a home the
       // environment doesn't give, or a relative path after a `cd` pb couldn't follow.
-      const landings = expanded.map((t) => (t === undefined ? undefined : rawAbsoluteFrom(cwd, t, home)));
+      // Brace expansion makes one word several paths (`{/tmp/a,/home/u}`), none of them the word as written.
+      const landings = expanded.map((t) => (t === undefined || BRACE_EXPANSION.test(t) ? undefined : rawAbsoluteFrom(cwd, t, home)));
       const unreadable = landings.includes(undefined) || (part.substitution && (writes !== undefined || targets.length > 0 || leafWords.at(-1) === ">"));
       if (unreadable) return { reason: "a change to a path pb can't read from the command's text", needsLogins: false };
       const outside = targets[landings.findIndex((l) => !o.writable(l!))];

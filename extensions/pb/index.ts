@@ -17,14 +17,19 @@
  *   findings go back to the builder, and the next green gate buys a follow-up review of the fixes — then the
  *   report, and the human commits.
  *
+ *   Under the prompt, one line says which phase pb is in and what to do next (the terminal title too); alt+n puts
+ *   that command in the editor.
+ *
  *   research.ts pb_explore and pb_try (try-guard.ts guards pb_try's shell) · plan.ts planning and pb_lock ·
  *   build.ts the build session, pb_done and its review loop · gate.ts the gate · review.ts the reviewer run
- *   (full and follow-up) and /pb:review · workspace.ts every git operation · change.ts the change's state on disk
+ *   (full and follow-up) and /pb:review · next.ts where the change stands and what's next · footer.ts that line,
+ *   the terminal title and alt+n · workspace.ts every git operation · change.ts the change's state on disk
  */
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { registerBuild } from "./build.ts";
 import { registerCommit } from "./commit.ts";
 import { forgetLiveSession, markLiveSession, readActive } from "./change.ts";
+import { registerFooter } from "./footer.ts";
 import { recoverPendingLock, registerPlan } from "./plan.ts";
 import { removeStaleGateWorkspaces } from "./gate-workspace.ts";
 import { registerResearch } from "./research.ts";
@@ -35,6 +40,8 @@ import { registerUndo } from "./undo.ts";
 import { dropPrivateIndexes } from "./workspace.ts";
 
 export default function pb(pi: ExtensionAPI) {
+  // First, because it wraps `registerCommand` so every pb command redraws the footer on its way out.
+  registerFooter(pi);
   registerResearch(pi);
   registerPlan(pi);
   registerBuild(pi);

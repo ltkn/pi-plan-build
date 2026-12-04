@@ -86,6 +86,10 @@ export function setup(o: { config?: Record<string, unknown>; sibling?: boolean; 
   const confirmBodies: string[] = [];
   const selectTitles: string[] = [];
   const editorTexts: string[] = [];
+  // What pb draws: the footer line per key, the terminal title, and what a shortcut put into the prompt editor.
+  const statuses: Record<string, string | undefined> = {};
+  const titles: string[] = [];
+  const editorSet: string[] = [];
   const blocked: string[] = [];
   const sections: Record<string, string>[] = [];
   const answers = { confirm: [] as boolean[], select: [] as string[], editor: [] as ((prefill: string) => string | undefined)[] };
@@ -107,7 +111,7 @@ export function setup(o: { config?: Record<string, unknown>; sibling?: boolean; 
     while (draining) await draining;
   };
 
-  type Runtime = { file: string; cmds: Record<string, any>; tools: Record<string, any>; handlers: Record<string, ((e: any, ctx: any) => unknown)[]>; pi: any; ctx: any; stale: boolean; thinking: string };
+  type Runtime = { file: string; cmds: Record<string, any>; tools: Record<string, any>; handlers: Record<string, ((e: any, ctx: any) => unknown)[]>; shortcuts: Record<string, (ctx: any) => unknown>; pi: any; ctx: any; stale: boolean; thinking: string };
   let rt: Runtime;
   const guard = <T extends object>(r: () => Runtime, target: T): T =>
     new Proxy(target, {
@@ -133,7 +137,13 @@ export function setup(o: { config?: Record<string, unknown>; sibling?: boolean; 
     if (r.tools[name]) {
       try {
         const out = await r.tools[name].execute("call", params, signal, undefined, r.ctx);
-        return { text: out.content.map((c: { text: string }) => c.text).join(""), terminate: out.terminate };
+        // Like Pi, a tool's result goes through the tool_result handlers before the model sees it.
+        let content = [{ type: "text" as const, text: out.content.map((c: { text: string }) => c.text).join("") }];
+        for (const h of r.handlers.tool_result ?? []) {
+          const patch = (await h({ type: "tool_result", toolCallId: "call", toolName: name, input: params, content, isError: false }, r.ctx)) as { content?: typeof content } | undefined;
+          if (patch?.content) content = patch.content;
+        }
+        return { text: content.map((c) => c.text).join(""), terminate: out.terminate };
       } catch (e) {
         return { text: "", error: (e as Error).message };
       }
@@ -181,15 +191,20 @@ export function setup(o: { config?: Record<string, unknown>; sibling?: boolean; 
       } finally {
         turnActive = false;
       }
-      if (!r.stale) await fire("agent_settled", { aborted: false }, r);
+      if (!r.stale) {
+        // Pi fires both of these: turn_end when the turn is over, agent_settled when nothing more will run.
+        await fire("turn_end", { turnIndex: 0, message: { role: "assistant", content: [] }, toolResults: [] }, r);
+        await fire("agent_settled", { aborted: false }, r);
+      }
     });
 
   const makeRuntime = (file: string): Runtime => {
-    const self = { file, cmds: {}, tools: {}, handlers: {}, stale: false, thinking: "off" } as Runtime;
+    const self = { file, cmds: {}, tools: {}, handlers: {}, shortcuts: {}, stale: false, thinking: "off" } as Runtime;
     const me = () => self;
     self.pi = guard(me, {
       registerCommand: (n: string, opts: object) => (self.cmds[n] = opts),
       registerTool: (t: { name: string }) => (self.tools[t.name] = t),
+      registerShortcut: (key: string, opts: { handler: (ctx: any) => unknown }) => (self.shortcuts[key] = opts.handler),
       on: (e: string, h: (e: object, ctx: object) => unknown) => (self.handlers[e] ??= []).push(h),
       sendMessage: (m: { content: string; display?: boolean }) => void (m.display && posts.push(m.content)),
       sendUserMessage: (text: string, opts?: { expandPromptTemplates?: boolean }) => {
@@ -216,10 +231,12 @@ export function setup(o: { config?: Record<string, unknown>; sibling?: boolean; 
       modelRegistry: { find: () => undefined },
       signal: undefined,
       isIdle: () => !turnActive,
-      sessionManager: { getSessionFile: () => file },
+      sessionManager: { getSessionFile: () => file, getSessionName: () => undefined },
       ui: {
         notify: (m: string) => notes.push(m),
-        setStatus: () => {},
+        setStatus: (key: string, text: string | undefined) => (statuses[key] = text),
+        setTitle: (t: string) => void titles.push(t),
+        setEditorText: (t: string) => void editorSet.push(t),
         confirm: async (title: string, body: string) => {
           confirmTitles.push(title);
           confirmBodies.push(body);
@@ -281,6 +298,9 @@ export function setup(o: { config?: Record<string, unknown>; sibling?: boolean; 
     confirmBodies,
     selectTitles,
     editorTexts,
+    statuses,
+    titles,
+    editorSet,
     blocked,
     sections,
     answers,
@@ -295,6 +315,9 @@ export function setup(o: { config?: Record<string, unknown>; sibling?: boolean; 
     tool: (name: string, params: Record<string, unknown>, signal?: AbortSignal) => callTool(rt)(name, params, signal),
     compact: async () => (await fire("session_before_compact", { preparation: { firstKeptEntryId: "e1", tokensBefore: 1000 }, branchEntries: [], reason: "threshold", willRetry: false })) as { compaction?: { summary: string } }[],
     sessionStart: () => fire("session_start", { reason: "startup" }),
+    say: (text: string) => void rt.pi.sendUserMessage(text),
+    ctx: () => rt.ctx,
+    press: (key: string) => rt.shortcuts[key]?.(rt.ctx),
     setUI: (v: boolean) => (withUI = v),
     lastPost: () => posts[posts.length - 1] ?? "",
   };

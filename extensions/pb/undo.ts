@@ -4,6 +4,7 @@
  * survive an undo to the base, since they are the agreed contract, not the build's work.
  */
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
+import { askConfirm } from "./ask.ts";
 import { appendLog, readGate } from "./change.ts";
 import { removeGateWorkspace } from "./gate-workspace.ts";
 import { activeChange, changeRepos, cmd, post } from "./session.ts";
@@ -33,7 +34,7 @@ export function registerUndo(pi: ExtensionAPI) {
       const all = plan.flatMap((p) => p.files.map((f) => shownPath(p.repo.name, f)));
       if (!all.length) return ctx.ui.notify(`Nothing to undo: the files already match ${label}.`, "info");
       const shown = all.slice(0, LIST_CAP).map((f) => `- ${f}`).concat(all.length > LIST_CAP ? [`- … and ${all.length - LIST_CAP} more`] : []);
-      if (ctx.hasUI && !(await ctx.ui.confirm(`Restore ${all.length} file${all.length === 1 ? "" : "s"} to ${label}?`, `Every one of these goes back, your own edits since then included:\n${shown.join("\n")}`))) return;
+      if (ctx.hasUI && !(await askConfirm(ctx, { title: `Restore ${all.length} file${all.length === 1 ? "" : "s"} to ${label}?`, message: `Every one of these goes back, your own edits since then included:\n${shown.join("\n")}`, body: `asks to restore files to ${label}`, change: change.name }))) return;
       const restored = plan.flatMap((p) => restoreTo(p.repo, p.current, p.target, p.files).map((f) => shownPath(p.repo.name, f)));
       // Back to the base is where the change ends and another begins, so its build output is no longer pb's to keep.
       if (toBase) removeGateWorkspace(ctx.cwd, change.name);

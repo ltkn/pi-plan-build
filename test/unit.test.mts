@@ -9,7 +9,9 @@ import { gateWorkspaceRoot } from "../extensions/pb/gate-workspace.ts";
 import { argvCommand, runCommand, shellCommand } from "../extensions/pb/command.ts";
 import { commitMessageFor, readCommitEditor, commitEditorText, FILES_MARKER } from "../extensions/pb/commit.ts";
 import { readConfig } from "../extensions/pb/config.ts";
+import { askConfirm, askEditor, askInput, askSelect } from "../extensions/pb/ask.ts";
 import { safeBlock, safeLine, scrubSecrets } from "../extensions/pb/markdown.ts";
+import { channelFor, clean, setNotifySink } from "../extensions/pb/notify.ts";
 import { describeLockedTest, lockedTestCommand, testTitles, testTitlesOf } from "../extensions/pb/test-spec.ts";
 import { currentVerdict, findingsForBuilder, verdictOf } from "../extensions/pb/report.ts";
 import { parseFindings } from "../extensions/pb/review.ts";
@@ -19,6 +21,7 @@ import { Decisions, commandCap, commandRisk, sandboxCommand, scrubPrefix, scrubb
 import { cannotLoad, expectsReport, failureLines, parseJUnitXml, parseVitestJson } from "../extensions/pb/test-reports.ts";
 import { hasRole, requireRole } from "../extensions/pb/session.ts";
 import { changedLines, diffText, head, locate, modelPath, parseShownPath, projectRepo, realLanding, resolveToolPath, siblingRepo, tempRoots } from "../extensions/pb/workspace.ts";
+import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
 import type { Finding, Lock, ReviewState, Verdict } from "../extensions/pb/change.ts";
 import { setup, sh } from "./harness.mts";
 import { tempDir } from "./temp.mts";
@@ -31,6 +34,14 @@ const workspace = () => {
   }
   return { ws, app: path.join(ws, "app") };
 };
+
+/** Every source file pb ships, keyed by its name: a rule about the extension's own text reads all of it. */
+function extensionSources(): Map<string, string> {
+  const dir = path.join(path.dirname(new URL(import.meta.url).pathname), "../extensions/pb");
+  const found = (d: string, depth: number): string[] =>
+    depth < 0 ? [] : fs.readdirSync(d, { withFileTypes: true }).flatMap((e) => (e.isDirectory() ? found(path.join(d, e.name), depth - 1) : e.name.endsWith(".ts") ? [path.join(d, e.name)] : []));
+  return new Map(found(dir, 4).map((f) => [path.relative(dir, f), fs.readFileSync(f, "utf8")]));
+}
 
 test("paths: a model-written path stays inside a workspace repository, whatever it tries", () => {
   const { ws, app } = workspace();
@@ -289,18 +300,68 @@ test("shell rules: a change outside what the session may change, an install, a c
 
 test("shell rules: a variable in a write target is read from the command's environment; one pb can't know is asked about", () => {
   // Known and outside: judged as the path it is, never as a relative path inside the copy.
-  for (const command of ['rm -rf "$HOME/project/src"', "rm -rf ${HOME}", "cp a $HOME/b", 'echo x > "$HOME/.bashrc"'])
+  for (const command of ['rm -rf "$HOME/project/src"', "rm -rf ${HOME}", "cp a $HOME/b", 'echo x > "$HOME/.bashrc"', "OUT=/home/u; rm -rf $OUT"])
     assert.match(risk(command)?.reason ?? "", /^a change to .*outside what this session may change$/, command);
   // Known and inside what the session may change: runs, as the same literal path would.
   for (const command of ['touch "$TMPDIR/x"', "rm -rf ${OUT}", 'mkdir -p "$PWD/out"', "cd /tmp && rm -rf $PWD/x", 'echo "$HOME"', "echo $(date) > out.txt", "node x.mjs $(cat args) > log.txt"])
     assert.equal(risk(command), undefined, command);
   // Unknowable: unset, set by the command itself, sourced, a non-plain expansion, a substitution.
   for (const command of [
-    'rm -rf "$UNSET_DIR"', "OUT=/home/u; rm -rf $OUT", "export OUT=/home/u && rm -rf $OUT", "read OUT; rm -rf $OUT", "for OUT in /home/u; do rm -rf $OUT; done",
+    'rm -rf "$UNSET_DIR"', "export OUT=/home/u && rm -rf $OUT", "read OUT; rm -rf $OUT", "for OUT in /home/u; do rm -rf $OUT; done",
     "unset OUT; rm -rf $OUT/x", ". ./env.sh && rm -rf $OUT", 'rm -rf "${OUT:-/home/u}"', "echo ${OUT:=/home/u}; rm -rf $OUT", "rm -rf $1",
     "cp a $(pwd)/../b", "echo x > $(mktemp -u)", "rm -rf `pwd`/../real", 'sed -i s/a/b/ "$F"',
   ]) assert.equal(risk(command)?.reason, "a change to a path pb can't read from the command's text", command);
   assert.equal(risk('touch "$HOME/x"', { env: { HOME: "/scratch/home" } }), undefined, "pb_try's private home is its own");
+});
+
+test("shell rules: a variable the command sets in plain words is judged by its value where bash surely ran the assignment", () => {
+  const javac = `cd /scratch/project && D=/tmp && mkdir -p $D/pb-probe && printf 'class P {}\\n' > $D/pb-probe/P.java && javac -d $D/pb-javac -cp "$(cat $D/pb-cp.txt)" $D/pb-probe/P.java 2>&1 | head`;
+  for (const command of [
+    javac, "D=/tmp/x; rm -rf $D/y", "A=/tmp B=$A/x && touch $B/y", 'D=$TMPDIR/x && touch "$D/y"', 'D=/tmp/x\nmkdir -p "$D"', "D=/tmp/x && touch $D/a 2>&1 | head",
+    "D=/home/u; D=/tmp/x; rm -rf $D", "D=/tmp/x; true || false; rm -rf ${D}/y", "D=/tmp/x && node x.mjs > $D/log 2>&1 &",
+  ]) assert.equal(risk(command), undefined, command);
+  assert.match(risk("D=/home/u && rm -rf $D/x")?.reason ?? "", /^a change to \$D\/x, outside/, "a known value outside is judged where it lands");
+});
+
+test("shell rules: an assignment that may not have run, or that something else can change, leaves its variable unknown", () => {
+  const unknown = "a change to a path pb can't read from the command's text";
+  for (const command of [
+    // Not surely run before the write: skipped by a failure, in a pipeline, a subshell, a compound command or the background.
+    "false && D=/tmp/x; rm -rf $D/etc", "a || D=/tmp/x && rm -rf $D/etc", "D=/home/u && a && D=/tmp/x || true; rm -rf $D", "D=/tmp/x | true; rm -rf $D/etc",
+    "( D=/tmp/x ); rm -rf $D/etc", "D=/tmp/x & rm -rf $D/etc", "D=/tmp/x && a & rm -rf $D/etc", "if true; then D=/tmp/x; fi; rm -rf $D/etc",
+    "{ D=/tmp/x; }; rm -rf $D/etc", "f() { D=/tmp/x; }; f; rm -rf $D/etc", 'echo "$(echo "a"; D=/tmp/x)"; rm -rf $D/etc',
+    "if false; then :; D=/tmp/x; fi; rm -rf $D/etc", "while false; do :; D=/tmp/x; done; rm -rf $D/etc",
+    // Quoted inside a substitution inside quotes: a string, not an assignment, however a flat reading pairs the quotes.
+    'echo "$(echo "a ; D=/tmp/x ; echo b")"; rm -rf $D/etc',
+    // Given another value by something other than a plain assignment.
+    "D=/tmp/x; printf -v D /home/u; rm -rf $D", "D=/tmp/x; printf -vD /home/u; rm -rf $D", "D=/tmp/x; read D; rm -rf $D", "D=/tmp/x; export D=/home/u; rm -rf $D",
+    "D=/tmp/x; unset D; rm -rf $D/etc", "D=/tmp/x; trap 'D=/home/u' DEBUG; rm -rf $D", 'D=/tmp/x; eval "D=/home/u"; rm -rf $D', "D=/tmp/x; command eval D=/home/u; rm -rf $D",
+    'D=/tmp/x; trap "$T" DEBUG; rm -rf $D/etc', "D=/tmp/x; source ./env.sh; rm -rf $D/etc", "D=/tmp/x; builtin source ./env.sh; rm -rf $D/etc",
+    "D=/tmp/x; D[0]=/home/u; rm -rf $D", "D=/tmp/x; D+=/../../home/u; rm -rf $D", "D=/tmp/x; declare -n R=D; R=/home/u; rm -rf $D", "D=/tmp/x; echo $(D=/home/u); rm -rf $D",
+    // Text that only looks like an assignment: a comment, a heredoc's body.
+    "echo x #; D=/tmp/x\nrm -rf $D/etc", "echo $'\\' ; D=/tmp/x ; \\'' X \\' ; rm -rf $D/etc", "D=/home/u && cat > /tmp/n <<EOF\nD=/tmp/x\nEOF\nrm -rf $D/etc",
+    // A value that splits, globs, holds a `~` or a substitution, or a name bash owns.
+    'D="/tmp/x /home/u" && rm -rf $D', "D='/tmp/../*' && rm -rf $D", 'D="~" && rm -rf $D/x', "D=$(mktemp -d) && rm -rf $D", "D=`pwd` && rm -rf $D/x",
+    "UID=/tmp/x || rm -rf $UID/y", "PWD=/tmp/x; rm -rf $PWD/y",
+  ]) assert.equal(risk(command)?.reason, unknown, command);
+});
+
+test("shell rules: IFS, HOME and CDPATH, set or inherited, leave the paths they shape unknown; a value that splits is never read", () => {
+  const unknown = "a change to a path pb can't read from the command's text";
+  assert.equal(risk("IFS=m; rm -rf $TMPDIR/x")?.reason, unknown, "IFS re-splits every expansion");
+  assert.equal(risk("HOME=/home/u && rm -rf ~/x", { env: { HOME: "/scratch/home" } })?.reason, unknown, "a HOME the command sets is not pb_try's private one");
+  assert.equal(risk("cd project && rm -rf x", { env: { CDPATH: "/home/u" } })?.reason, unknown, "an inherited CDPATH can send a relative cd anywhere");
+  assert.equal(risk("CDPATH=/home/u; cd project && rm -rf x")?.reason, unknown);
+  assert.equal(risk("cd ./out && rm -rf x", { env: { CDPATH: "/home/u" } }), undefined, "a ./ name skips CDPATH");
+  assert.equal(risk("rm -rf $SPACEY", { env: { SPACEY: "/tmp/a /home/u" } })?.reason, unknown, "unquoted, it is two paths");
+  for (const command of ["rm -rf {/tmp/a,/home/u}", "rm -rf x{,/../../../home/u}", "touch /tmp/{a..c}/../../home/u"]) assert.equal(risk(command)?.reason, unknown, `brace expansion: ${command}`);
+});
+
+test("shell rules: a redirection spelled with & or | writes where it points, and a descriptor is not a file", () => {
+  for (const command of ["echo x >&/home/u/f", "echo x &>/home/u/f", "echo x >| /home/u/f", "echo x &>> /home/u/f"])
+    assert.match(risk(command)?.reason ?? "", /^a change to \/home\/u\/f, outside/, command);
+  const planning = (command: string) => commandRisk(command, { cwd: "/home/u/project", writable: writableIn(["/tmp"]), installs: true, credentials: false, env: { HOME: "/home/u" } });
+  for (const command of ["node x.mjs 2>&1 | head", "echo x >&2", "echo x 2>&-", "echo x 3>&2-", "node x.mjs > /tmp/log 2>&1", "node x.mjs |& head"]) assert.equal(planning(command), undefined, command);
 });
 
 test("shell rules: git verbs that discard work and in-place editors are asked about where the session may not write", () => {
@@ -354,6 +415,103 @@ test("sandbox: a protected path wins over a writable one, and paths can't break 
   const bwrap = sandboxCommand("echo 'x'", { kind: "bwrap", writable: ["/tmp"], protect: ["/tmp/real"] });
   assert.ok(bwrap.indexOf("'--ro-bind' '/tmp/real' '/tmp/real'") > bwrap.indexOf("'--bind' '/tmp' '/tmp'"), "mounted read-only over the writable one");
   assert.ok(bwrap.endsWith(`'--' '/bin/bash' '-c' 'echo '\\''x'\\'''`));
+});
+
+test("notify: the channel fits the terminal, and never an osascript notification", () => {
+  assert.equal(channelFor({ TERM_PROGRAM: "Apple_Terminal" }, "darwin"), "bell");
+  assert.equal(channelFor({}, "darwin"), "bell", "an unset TERM_PROGRAM on macOS gets the bell");
+  assert.equal(channelFor({ TERM_PROGRAM: "Ghostty" }, "darwin"), "osc777");
+  assert.equal(channelFor({ TERM_PROGRAM: "iTerm.app" }, "darwin"), "osc777");
+  assert.equal(channelFor({ TERM_PROGRAM: "WezTerm" }, "darwin"), "osc777");
+  assert.equal(channelFor({ KITTY_WINDOW_ID: "1" }, "darwin"), "kitty");
+  assert.equal(channelFor({}, "linux"), "osc777");
+  assert.equal(channelFor({ WT_SESSION: "x" }, "linux"), "windows");
+  assert.equal(channelFor({}, "win32"), "windows");
+});
+
+test("notify: no source names osascript as a notifier, so a click opens the terminal, not Script Editor", () => {
+  for (const [file, source] of extensionSources()) {
+    // The word may be written in a comment to explain the rule; only a string literal hands it to the shell.
+    assert.doesNotMatch(source, /(["'`])osascript\1/, `${file} would send a notification that opens Script Editor when clicked`);
+  }
+});
+
+test("notify: what reaches a terminal is one short line with no escape or separator in it", () => {
+  assert.equal(clean("Mail\nor event;\x07 now?", 200), "Mail or event now?");
+  assert.equal(clean("  a\t b  ", 200), "a b");
+  assert.equal(clean("😀😀😀", 2), "😀😀", "a cap never cuts a surrogate pair");
+  assert.equal(clean("x".repeat(500), 200).length, 200);
+});
+
+test("notify: every dialog in the extension is shown in the one helper", () => {
+  const sources = extensionSources();
+  const helper = sources.get("ask.ts")!;
+  for (const method of ["select", "confirm", "input", "editor"]) assert.ok(helper.includes(`ctx.ui.${method}(`), `the helper shows ${method}`);
+  for (const [file, source] of sources) {
+    if (file === "ask.ts") continue;
+    // Any receiver's name, a call or a bare reference: what matters is a dialog that skips the helper that pings.
+    assert.doesNotMatch(source, /\bui\.(?:select|confirm|input|editor)\b/, `${file} reaches a dialog without the helper that notifies`);
+    assert.doesNotMatch(source, /(?:const|let)\s*\{[^}]*\}\s*=\s*\w*\.?ui\b/, `${file} takes the dialogs out of the UI, past the helper that notifies`);
+  }
+});
+
+/** A UI that records the calls it receives, so a test can see the order of ping and dialog. */
+function fakeCtx(o: { hasUI: boolean; cwd: string; seen: string[] }): ExtensionContext {
+  const shown = (kind: string) => async (title: string) => {
+    o.seen.push(`${kind} ${title}`);
+    return kind === "confirm" ? true : kind === "select" ? "Run it" : kind === "editor" ? "edited" : "typed";
+  };
+  return {
+    hasUI: o.hasUI,
+    cwd: o.cwd,
+    ui: { notify: () => {}, select: shown("select"), confirm: shown("confirm"), input: shown("input"), editor: shown("editor") },
+  } as unknown as ExtensionContext;
+}
+
+test("ask: the helper pings before the dialog, and opens nothing where nobody can answer", async () => {
+  const sent: [string, string][] = [];
+  const seen: string[] = [];
+  setNotifySink((title, body) => {
+    sent.push([title, body]);
+    seen.push("ping");
+  });
+  try {
+    const { app } = workspace();
+    const ctx = fakeCtx({ hasUI: true, cwd: app, seen });
+    assert.equal(await askSelect(ctx, { title: "Run a push?", options: ["Run it"], body: "wants to run a command: a push", change: "order-cancel" }), "Run it");
+    assert.deepEqual(seen, ["ping", "select Run a push?"], "the ping comes before the dialog");
+    assert.deepEqual(sent, [["pb · order-cancel", "wants to run a command: a push"]]);
+
+    // Text pb did not write reaches the terminal on one line, with nothing that would end the escape early.
+    seen.length = 0;
+    sent.length = 0;
+    await askConfirm(ctx, { title: "Sure?", message: "m", body: "asks about\nsrc/\x07x; ls", change: "a\n;b" });
+    assert.deepEqual(sent, [["pb · a b", "asks about src/ x ls"]]);
+
+    // A silent question is one the human opened themselves: the dialog stays, the ping goes.
+    seen.length = 0;
+    sent.length = 0;
+    assert.equal(await askEditor(ctx, { title: "Commit", prefill: "", body: "b", silent: true }), "edited");
+    assert.deepEqual([seen, sent], [["editor Commit"], []]);
+
+    seen.length = 0;
+    fs.mkdirSync(path.join(app, ".pi/pb"), { recursive: true });
+    fs.writeFileSync(path.join(app, ".pi/pb/config.json"), JSON.stringify({ notify: false }));
+    assert.equal(await askConfirm(ctx, { title: "Restore?", message: "m", body: "b" }), true, "notify:false still asks");
+    assert.deepEqual([seen, sent], [["confirm Restore?"], []], "notify:false sends no ping");
+
+    // With no UI nobody is asked, so there is nothing to announce and no yes to hand back.
+    fs.rmSync(path.join(app, ".pi/pb/config.json"));
+    const headless = fakeCtx({ hasUI: false, cwd: app, seen });
+    seen.length = 0;
+    assert.equal(await askSelect(headless, { title: "Run a push?", options: ["Run it"], body: "b" }), undefined);
+    assert.equal(await askConfirm(headless, { title: "Restore?", message: "m", body: "b" }), false, "a question nobody was asked is not a yes");
+    assert.equal(await askInput(headless, { title: "Name?", body: "b" }), undefined);
+    assert.equal(await askEditor(headless, { title: "Commit", body: "b" }), undefined);
+    assert.deepEqual([seen, sent], [[], []], "no UI: no dialog and no ping");
+  } finally {
+    setNotifySink(undefined);
+  }
 });
 
 test("shell rules: a gate command gets the gate's limit, a chained one the shell's; the scrub keeps ordinary variables", () => {
@@ -428,6 +586,20 @@ test("pb_try: a private home redirects file-backed logins, not just environment 
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }
+});
+
+test("config: notify pings by default, false turns the ping off, a wrong type is named", () => {
+  const { app } = workspace();
+  const read = (notify: unknown) => {
+    fs.mkdirSync(path.join(app, ".pi/pb"), { recursive: true });
+    fs.writeFileSync(path.join(app, ".pi/pb/config.json"), JSON.stringify({ notify }));
+    return readConfig(app);
+  };
+  assert.equal(read(undefined).config.notify, true, "the default is to tell the human");
+  assert.equal(read(false).config.notify, false);
+  const wrong = read("no");
+  assert.equal(wrong.config.notify, true);
+  assert.ok(wrong.notes.some((n) => n.includes("notify must be true or false")), wrong.notes.join("|"));
 });
 
 test("config: an unknown key or a wrong type is named, never silently obeyed", () => {

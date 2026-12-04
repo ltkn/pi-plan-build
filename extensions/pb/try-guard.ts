@@ -13,6 +13,7 @@ import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
+import { askSelect } from "./ask.ts";
 import { type Risk, type Sandbox, TIMED_OUT, Decisions, commandRisk, sandboxCommand, scrubPrefix, scrubbedEnv } from "./shell-rules.ts";
 import { resolveToolPath, tempRoots, writableIn } from "./workspace.ts";
 
@@ -101,7 +102,8 @@ export default function tryGuard(pi: ExtensionAPI) {
     if (!ctx?.hasUI) return REFUSE;
     const options = risk.needsLogins ? [RUN_WITH_LOGINS, REFUSE] : [RUN, REFUSE];
     const askedAt = Date.now();
-    const choice = await decisions.decide("", risk, what, () => ctx.ui.select(`pb_try wants to run ${risk.reason}:\n\n${JSON.stringify(what)}`, options));
+    // This dialog is relayed to the session that asked, where the notification is sent; pinging here too would ask twice.
+    const choice = await decisions.decide("", risk, what, () => askSelect(ctx, { title: `pb_try wants to run ${risk.reason}:\n\n${JSON.stringify(what)}`, options, body: `wants to run a command: ${risk.reason}`, silent: true }));
     waited += Date.now() - askedAt;
     return choice ?? REFUSE;
   };

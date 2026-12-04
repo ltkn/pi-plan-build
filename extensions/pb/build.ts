@@ -8,9 +8,11 @@ import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import type { AgentToolResult, ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
+import { askConfirm, askSelect } from "./ask.ts";
 import { type Lock, type ReviewState, MAX_REQUEST_CHARS, appendLog, buildAuthority, changeDir, humanAuthority, liveElsewhere, markLiveSession, now, readActive, readGate, readLock, readReview, sha256, writeActive, writeGate, writeLock, writeReview } from "./change.ts";
 import { type Config, readConfig } from "./config.ts";
 import { type GateResult, changedCommandInputs, gateJudgesTree, gateReport, humanOnly, runGate } from "./gate.ts";
+import { progressOrWhere, refreshWhere } from "./footer.ts";
 import { capText, safeLine } from "./markdown.ts";
 import { type BuildStage, builderPrompt, compactionSummary, findingsTask } from "./prompts.ts";
 import { finalReport, findingsForBuilder, hasJudgedBaseline, openBlocking, reviewJudged, sentOpen, silenceOf, verdictOf } from "./report.ts";
@@ -133,6 +135,9 @@ export function registerBuild(pi: ExtensionAPI) {
           }
           markLiveSession(buildSession);
           writeActive(next.cwd, { ...current, build: buildSession, pid: process.pid }, humanAuthority(buildSession));
+          // Its own footer, from the state written here: the session start drew it a moment before this session
+          // owned the change, so it said another session held it.
+          refreshWhere(next);
           await next.sendUserMessage(prompt);
         },
       });
@@ -166,7 +171,7 @@ export function registerBuild(pi: ExtensionAPI) {
     // One answer per reason and target for this session; a dialog nobody answered is asked again, and with no UI
     // to ask there is no answer, so the human did not approve it.
     const decide = (risk: Risk, key: string, dialog: string) =>
-      ctx.hasUI ? decisions.decide(`${sessionOf(ctx) ?? ""}\0${lock.name}`, risk, key, () => ctx.ui.select(dialog, [RUN_IT, REFUSE_IT])) : undefined;
+      ctx.hasUI ? decisions.decide(`${sessionOf(ctx) ?? ""}\0${lock.name}`, risk, key, () => askSelect(ctx, { title: dialog, options: [RUN_IT, REFUSE_IT], body: `wants to run a command: ${risk.reason}`, change: lock.name })) : undefined;
     const notApproved = (risk: Risk) => ({ block: true, reason: `The human did not approve ${risk.reason}. Don't look for another way: name what you would run and why when you call pb_done.` });
 
     if (ev.toolName === "write" || ev.toolName === "edit") {
@@ -256,7 +261,9 @@ export function registerBuild(pi: ExtensionAPI) {
         lock = await decideLockChanges(ctx, lock);
         writeLock(ctx.cwd, lock, buildAuthority(ownBuild(ctx).active, sessionOf(ctx)));
       }
-      const gate = (forLock: Lock) => runGate({ cwd: ctx.cwd, config, repos: changeRepos(ctx.cwd, forLock), lock: forLock, brief: change.brief, format: true, signal, onProgress: (t) => ctx.ui.setStatus("pb", `pb · gate · ${t}`) });
+      // The gate's own line while it runs; the where line comes back when it ends.
+      const progress = progressOrWhere(ctx);
+      const gate = (forLock: Lock) => runGate({ cwd: ctx.cwd, config, repos: changeRepos(ctx.cwd, forLock), lock: forLock, brief: change.brief, format: true, signal, onProgress: (t) => progress(`gate · ${t}`) });
       // A green gate that already judged these exact bytes is this tree's gate: pb spends a suite once per tree,
       // so a review the human interrupted costs the review again and not the whole build.
       const recorded = readGate(ctx.cwd, change.name).last;
@@ -274,7 +281,7 @@ export function registerBuild(pi: ExtensionAPI) {
           }
         }
       }
-      ctx.ui.setStatus("pb", undefined);
+      progress();
       const needsHuman = result.ok ? [] : humanOnly(result);
       // Re-read and re-mint after the await: ownership or a concurrent write can have changed while the gate
       // ran. Merge this run's result into the state as it is now, never into the snapshot taken before it.
@@ -358,11 +365,11 @@ async function afterGreenGate(
   // The review that last judged this change, with the tree it judged: it decides which pass this gate owes, what
   // the builder was sent, and where a follow-up's diff starts. A review that said nothing never moves any of that.
   const judged = hasJudgedBaseline(prior) ? prior : undefined;
-  const status = (t?: string) => ctx.ui.setStatus("pb", t === undefined ? undefined : `pb · ${t}`);
+  const status = progressOrWhere(ctx);
   // pb spends a review once per tree: a review that stood on these exact bytes needs no second pass, and one that
   // said nothing stands on nothing, however few bytes have moved since.
   if (reviewJudged(prior) && treesUnchanged(repos.map(({ repo }) => repo), prior.reviewedSnapshots)) {
-    post(pi, finalReport(ctx.cwd, o.name));
+    post(pi, finalReport(ctx.cwd, o.name, session));
     return text("The gate is green and these exact bytes are already reviewed: pb's report stands and pb will not judge them twice. The human decides what is next. Stop here.", true);
   }
   const followUp = !!judged;
@@ -439,7 +446,7 @@ async function afterGreenGate(
   });
   const stillOpen = openBlocking(merged.findings, o.lock);
   if (!followUp && run.reported && open.items.length) return text(findingsTask({ name: o.name, findings: open.items, rest: open.rest }));
-  post(pi, [finalReport(ctx.cwd, o.name), ...(run.missing ? ["", run.missing] : [])].join("\n"));
+  post(pi, [finalReport(ctx.cwd, o.name, session), ...(run.missing ? ["", run.missing] : [])].join("\n"));
   const left = stillOpen.length;
   const pause = `\`/${cmd("build")} [direction]\` sends one more pass, \`/${cmd("undo")}\` puts the change back, \`/${cmd("commit")}\` ships it anyway.`;
   const ending = !run.reported
@@ -471,7 +478,7 @@ async function settleWithHuman(ctx: ExtensionContext, lock: Lock, result: GateRe
     const repo = repoByName(ctx.cwd, name);
     const tree = repo ? treeId(repo) : undefined;
     if (!repo || !tree) continue;
-    const choice = await ctx.ui.select(`${safeLine(name)} changed during the build of ${lock.name}, but it is not part of the change. What should pb do?`, [LEAVE_OUT, ADD_TO_CHANGE, PAUSE]);
+    const choice = await askSelect(ctx, { title: `${safeLine(name)} changed during the build of ${lock.name}, but it is not part of the change. What should pb do?`, options: [LEAVE_OUT, ADD_TO_CHANGE, PAUSE], body: `asks about ${safeLine(name)}: it changed outside the change`, change: lock.name });
     const recorded = next.others.find((o) => o.name === name)?.tree;
     if (choice === LEAVE_OUT) next = { ...next, others: [...next.others.filter((o) => o.name !== name), { name, tree }] };
     else if (choice === ADD_TO_CHANGE) {
@@ -483,7 +490,7 @@ async function settleWithHuman(ctx: ExtensionContext, lock: Lock, result: GateRe
   }
   for (const input of changedCommandInputs(ctx.cwd, next)) {
     if (!input.sha256) continue;
-    const choice = await ctx.ui.select(`${safeLine(input.path)}'s test script changed during the build of ${lock.name}. It decides what the gate's suite runs, so it was locked.`, [ACCEPT_SCRIPT, PAUSE]);
+    const choice = await askSelect(ctx, { title: `${safeLine(input.path)}'s test script changed during the build of ${lock.name}. It decides what the gate's suite runs, so it was locked.`, options: [ACCEPT_SCRIPT, PAUSE], body: `asks about a changed test script in ${lock.name}`, change: lock.name });
     if (choice === ACCEPT_SCRIPT) next = { ...next, commandInputs: next.commandInputs.map((f) => (f.path === input.path ? { ...f, sha256: input.sha256! } : f)) };
   }
   return next;
@@ -500,7 +507,7 @@ async function decideLockChanges(ctx: ExtensionContext, lock: Lock): Promise<Loc
   let tests = [...lock.tests];
   let fixtureFiles = [...lock.fixtureFiles];
   for (const r of requests.filter((x) => x.status === "pending")) {
-    const ok = await ctx.ui.confirm(`Change the locked file ${safeLine(r.path)}?`, `The builder says: ${safeLine(r.reason)}\n\nIts new content (${r.content.length} characters, ${sha256(r.content)}):\n${r.content}`);
+    const ok = await askConfirm(ctx, { title: `Change the locked file ${safeLine(r.path)}?`, message: `The builder says: ${safeLine(r.reason)}\n\nIts new content (${r.content.length} characters, ${sha256(r.content)}):\n${r.content}`, body: `asks to change the locked file ${safeLine(r.path)}`, change: lock.name });
     if (!ok) { r.status = "refused"; continue; }
     // `lockedPaths` membership is re-checked on the write path, not only at `pb_lock_change` time.
     if (!lockedPaths(lock).has(r.path)) { r.status = "refused"; continue; }

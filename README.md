@@ -61,12 +61,20 @@ attacks it.
 | Command | What it does |
 |---|---|
 | `/pb:plan <what>` | plan a change; the workspace stays untouched until the plan is locked |
+| `/pb:plan off` | leave planning before the lock: plain Pi again, with the conversation kept; a bare `/pb:plan` plans on from there |
 | `/pb:build [direction]` | build the locked change in a fresh session (`--here`: in this one); with findings open it sends the builder one more pass, and your words after the flags direct that pass |
 | `/pb:check` | run the gate now, on the change or on any uncommitted change |
 | `/pb:review [intent]` | the adversarial review, of the change or of any uncommitted change |
 | `/pb:undo [base]` | the change's files back to the last green gate (`base`: to before the build) |
 | `/pb:commit` | commit the change, per repository, after you confirm in an editor |
 | `/pb:status` | where the change stands, and what's next |
+
+pb keeps you current without asking: one line under Pi's prompt says `pb · <change> · <state> · next: <command>`,
+and the terminal title carries the change and its state. It refreshes at session start, after every pb command and
+pb tool, and at the end of every turn, so it shows the phase pb is actually in — planning, building, paused for
+you, fixing what the review found, PASS. **alt+n** puts that next command into the editor, so Enter runs it; where
+the next step isn't a single command, it tells you the step instead. `/pb:status` and pb's final report give the
+same next step with one short example of what to type.
 
 In any session, two tools answer questions from a fresh context, so the session that asked stays lean:
 **`pb_explore`** reads the code (no shell), **`pb_try`** runs code to settle a question: it writes and runs
@@ -99,6 +107,7 @@ though each side's own tests pass.
 | `commands` | `{}` | per repository (`"."`, `"../web"`): `format`, `build`, `test`, `lint` (`"auto"` detects, `null` disables, else the command) and `analyzers` (`"auto"` or a list) |
 | `workspace` | `[]` | the sibling repositories (`"../web"`) pb measures as part of the workspace; an entry that isn't a repository beside the project is named and dropped |
 | `lock` | `"auto"` | `"confirm"` shows the tests for approval before the build |
+| `notify` | `true` | ping the terminal (or ring the bell) when pb asks you a question; `false` leaves you to notice the dialog |
 | `maxAttempts` | 3 | red gates in a row before the build pauses |
 | `commandTimeoutSec` · `gateTimeoutSec` | 1800 · 1800 | one shell command, one gate command (0 = no limit) |
 | `maxResearchSteps` | 40 | the tool calls one `pb_explore` or `pb_try` run may make; at the limit it answers with what it has |

@@ -26,7 +26,7 @@ const scratchHint = (temp: string | undefined, whom: string): string => {
   // The literal is only a hint while it is the directory the guard reads as temp: a path shown as anything other
   // than what was given, or one the guard does not free, would promise a write the human is then asked about.
   const where = temp !== undefined && safeLine(temp) === temp ? `at a fixed path under ${temp}` : "in the system temp directory";
-  return `Write scratch files ${where}, and give commands literal arguments: pb reads what a command will change from the command's own text, so a path or revision the command builds as it runs (\`mktemp\`, \`$(…)\`, a variable it sets) is something it can't read and asks ${whom} about.`;
+  return `Write scratch files ${where}, and give commands literal arguments: pb reads what a command will change from the command's own text, so a path or revision the command builds as it runs (\`mktemp\`, \`$(…)\`, a variable set from either, or set inside \`if\`, a pipe or a subshell) is something it can't read and asks ${whom} about.`;
 };
 
 /* ================================== planning ================================== */

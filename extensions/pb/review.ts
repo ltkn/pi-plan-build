@@ -16,6 +16,7 @@ import { fileURLToPath } from "node:url";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { type Finding, type FollowUpResult, type ReviewState, STATE_DIR, appendLog, buildAuthority, changeDir, humanAuthority, now, readActive, readGate, readReview, writeGate, writeReview } from "./change.ts";
 import { type Config, readConfig } from "./config.ts";
+import { progressOrWhere } from "./footer.ts";
 import { type GateRepo, type GateResult, gateJudgesTree, gateReport, runGate } from "./gate.ts";
 import { capText, safeLine, scrubSecrets } from "./markdown.ts";
 import { FOLLOW_UP_SYSTEM, REVIEW_PROMPT, REVIEWER_SYSTEM, followUpBrief, reviewBrief, reviewFinalTurn } from "./prompts.ts";
@@ -259,7 +260,7 @@ export function registerReview(pi: ExtensionAPI) {
       const { config } = readConfig(ctx.cwd);
       const change = activeChange(ctx.cwd);
       const session = sessionOf(ctx);
-      const status = (t?: string) => ctx.ui.setStatus("pb", t === undefined ? undefined : `pb · ${t}`);
+      const status = progressOrWhere(ctx);
       let repos: GateRepo[];
       let gate: GateResult;
       if (change) {
@@ -326,7 +327,7 @@ export function registerReview(pi: ExtensionAPI) {
       // What the builder would be sent next, by the same rule the report and a resumed build read: a finding about
       // the locked contract is the human's question, not a task.
       const open = openBlocking(state.findings, change.lock).length;
-      post(pi, [finalReport(ctx.cwd, change.name), ...(run.missing ? ["", run.missing] : []), "", open ? `Nothing is fixed by this command: \`/${cmd("build")}\` sends the ${open} open finding${open === 1 ? "" : "s"} to the builder, with your own direction after it.` : "Nothing is open, so there is nothing for the builder to fix."].join("\n"));
+      post(pi, [finalReport(ctx.cwd, change.name, session), ...(run.missing ? ["", run.missing] : []), "", open ? `Nothing is fixed by this command: \`/${cmd("build")}\` sends the ${open} open finding${open === 1 ? "" : "s"} to the builder, with your own direction after it.` : "Nothing is open, so there is nothing for the builder to fix."].join("\n"));
     },
   });
 }

@@ -7,7 +7,8 @@ import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
-import { type Active, type LockedFile, STATE_DIR, appendLog, changeDir, clearActive, humanAuthority, isLiveSession, liveElsewhere, markLiveSession, now, planningAuthority, processAlive, readActive, readLock, sha256, writeActive, writeBrief, writeJson, writeLock } from "./change.ts";
+import { askConfirm, askSelect } from "./ask.ts";
+import { type Active, type LockedFile, STATE_DIR, activeUnreadable, appendLog, changeDir, clearActive, humanAuthority, isLiveSession, liveElsewhere, markLiveSession, now, planningAuthority, processAlive, readActive, readLock, sha256, writeActive, writeBrief, writeJson, writeLock } from "./change.ts";
 import { argvCommand, runCommand, shellCommand } from "./command.ts";
 import { readConfig } from "./config.ts";
 import { isTestPath } from "./diff-checks.ts";
@@ -244,20 +245,37 @@ interface LockFile {
   content: string;
 }
 
+/**
+ * `/pb:plan off`: this session goes back to plain Pi before anything is locked, keeping the conversation. Only the
+ * planning session, or any session once that one is gone, may end it; a locked change belongs to its build.
+ */
+function stopPlanning(ctx: ExtensionContext) {
+  if (!ctx.isIdle()) return ctx.ui.notify("Pi is busy: wait for the current turn to finish.", "warning");
+  if (activeUnreadable(ctx.cwd)) return ctx.ui.notify(`pb's state can't be read: fix or remove ${STATE_DIR}/active.json.`, "warning");
+  const active = readActive(ctx.cwd);
+  if (!active?.planning && !active?.name) return ctx.ui.notify("Not planning: there is nothing to turn off.", "info");
+  if (active.name) return ctx.ui.notify(`${active.name} is locked, so its plan is over: /${cmd("build")} builds it, /${cmd("commit")} ends it, or /${cmd("plan")} <what> starts another.`, "warning");
+  if (liveElsewhere(active, sessionOf(ctx))) return ctx.ui.notify("The plan is being worked on in another session: turn it off there.", "warning");
+  clearActive(ctx.cwd);
+  appendLog(ctx.cwd, { type: "plan-off" });
+  ctx.ui.notify(`Planning is off: this is plain Pi, with the conversation as it is. /${cmd("plan")} plans again from here.`, "info");
+}
+
 export function registerPlan(pi: ExtensionAPI) {
   pi.registerCommand(cmd("plan"), {
-    description: "Plan a change with Pi. The project's files stay untouched; agreeing the plan locks its acceptance tests and starts the build.",
+    description: `Plan a change with Pi. The project's files stay untouched; agreeing the plan locks its acceptance tests and starts the build. "off" leaves planning; no argument plans on in this conversation.`,
     handler: async (args, ctx) => {
       const what = args.trim();
-      if (!what) return ctx.ui.notify(`What do you want to change? /${cmd("plan")} <what>`, "warning");
+      if (what === "off") return stopPlanning(ctx);
       if (!ctx.isIdle()) return ctx.ui.notify("Pi is busy: wait for the current turn to finish.", "warning");
       const session = sessionOf(ctx);
       if (!session) return ctx.ui.notify("pb needs a saved session to plan in.", "warning");
       const active = readActive(ctx.cwd);
       if (active && liveElsewhere(active, session)) return ctx.ui.notify(`Another session is working on ${active.name ?? "a plan"} in this project.`, "warning");
+      if (!what && hasRole(active, session, "planning")) return ctx.ui.notify(`This session is already planning: /${cmd("plan")} off leaves it.`, "info");
       if (active?.name) {
         if (!ctx.hasUI) return ctx.ui.notify(`${active.name} is still active: commit it with /${cmd("commit")} first.`, "warning");
-        const ok = await ctx.ui.confirm(`Start a new plan?`, `${active.name} is still active. A new plan leaves its files as they are, and pb stops tracking it.`);
+        const ok = await askConfirm(ctx, { title: `Start a new plan?`, message: `${active.name} is still active. A new plan leaves its files as they are, and pb stops tracking it.`, body: "asks whether to start a new plan", change: active.name });
         if (!ok) return;
         // The abandoned change keeps its files and its warm gate copy has no build left to speed up.
         removeGateWorkspace(ctx.cwd, active.name);
@@ -273,7 +291,9 @@ export function registerPlan(pi: ExtensionAPI) {
       markLiveSession(session);
       writeActive(ctx.cwd, { planning: session, pid: process.pid, since: now(), ...(planningSnapshot ? { planningSnapshot } : {}), planningTrees, lockRounds: 0 }, humanAuthority(session));
       await applyPlannerModel(pi, ctx, config.planner);
-      pi.sendUserMessage(planPrompt(what));
+      // With no argument the conversation so far is the plan's start: the planner's role joins the next turn.
+      if (what) pi.sendUserMessage(planPrompt(what));
+      else ctx.ui.notify("Planning in this conversation: the project's files stay untouched until the plan is locked. Say what's next.", "info");
     },
   });
 
@@ -306,7 +326,7 @@ export function registerPlan(pi: ExtensionAPI) {
     const command = String(ev.input.command ?? "");
     const risk = commandRisk(command, { cwd: ctx.cwd, writable: writableIn(tempRoots(), [projectRepo(ctx.cwd), ...workspaceSiblings(ctx.cwd)].map((r) => r.root)), installs: true, credentials: false, env: process.env });
     if (risk) {
-      const choice = ctx.hasUI ? await decisions.decide(sessionOf(ctx) ?? "", risk, command, () => ctx.ui.select(`While planning, Pi wants to run ${risk.reason}:\n\n${JSON.stringify(command)}`, [RUN_IT, REFUSE_IT])) : undefined;
+      const choice = ctx.hasUI ? await decisions.decide(sessionOf(ctx) ?? "", risk, command, () => askSelect(ctx, { title: `While planning, Pi wants to run ${risk.reason}:\n\n${JSON.stringify(command)}`, options: [RUN_IT, REFUSE_IT], body: `wants to run a command: ${risk.reason}` })) : undefined;
       if (choice !== RUN_IT) return { block: true, reason: `The human did not approve ${risk.reason}. Planning looks and measures; say what you would run and why, or put it in a pb_try experiment.` };
     }
     const { config } = readConfig(ctx.cwd);
@@ -446,7 +466,7 @@ export function registerPlan(pi: ExtensionAPI) {
         if (config.lock === "confirm" && ctx.hasUI) {
           const LOCK = "Lock and build";
           const BACK = "Back to planning";
-          const choice = await ctx.ui.select(`Lock ${name}? ${tests.length} acceptance test file${tests.length === 1 ? "" : "s"}: ${tests.map((t) => t.shown).join(", ")}${passing.length ? ` (still passing: ${passing.join(", ")})` : ""}`, [LOCK, BACK, "Stop"]);
+          const choice = await askSelect(ctx, { title: `Lock ${name}? ${tests.length} acceptance test file${tests.length === 1 ? "" : "s"}: ${tests.map((t) => t.shown).join(", ")}${passing.length ? ` (still passing: ${passing.join(", ")})` : ""}`, options: [LOCK, BACK, "Stop"], body: `asks to lock ${name}`, change: name });
           if (choice === BACK) throw new Error("Not locked: the human wants to keep planning. Ask what they want changed.");
           if (choice !== LOCK) {
             written.rollback();
