@@ -69,6 +69,8 @@ function buildSandbox(cwd: string, lock: Lock): Sandbox | undefined {
   return workingSandbox([...roots, ...cacheDirs()], [...forbidden, ...repos.map((r) => path.join(r.root, ".git"))]);
 }
 
+/** The longest direction `/pb:build` passes to the builder; past it the human is asked to shorten it, never cut. */
+const MAX_DIRECTION_CHARS = 20_000;
 const GREENS_KEPT = 20;
 const RUN_IT = "Run it";
 const REFUSE_IT = "Refuse";
@@ -121,7 +123,10 @@ export function registerBuild(pi: ExtensionAPI) {
       if (!lock) return ctx.ui.notify(`${active.name}'s lock is missing or broken (.pi/pb/changes/${active.name}/lock.json).`, "error");
       // Everything the human typed after the flags directs this pass; `pb_lock` dispatches `/pb:build <name>`,
       // so a leading word that is the change's own name is the name, not a direction.
-      const direction = safeLine(capText(said.slice(said[0] === active.name ? 1 : 0).join(" "), 2000)) || undefined;
+      const direction = safeLine(said.slice(said[0] === active.name ? 1 : 0).join(" ")) || undefined;
+      // The human's own words are never cut: one longer than the builder's prompt should carry is refused, whole.
+      if (direction && direction.length > MAX_DIRECTION_CHARS)
+        return ctx.ui.notify(`Your direction is ${direction.length} characters; pb takes up to ${MAX_DIRECTION_CHARS}. Shorten it, or point the builder at a file that holds the rest.`, "warning");
       const session = sessionOf(ctx);
       if (liveElsewhere(active, session)) return ctx.ui.notify(`${active.name} is being worked on in another session.`, "warning");
       if (here && !session) return ctx.ui.notify("pb needs a saved session to build in this one.", "warning");

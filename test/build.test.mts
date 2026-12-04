@@ -591,6 +591,15 @@ test("build: /pb:build 'keep the API' starts one more pass whose first instructi
   assert.match(resume, /The human's direction for this pass, which wins over the reviewer's wording where they differ: keep the API \[--\] and no new dependency/, "one line, whatever the human typed");
   assert.doesNotMatch(resume, /<!---->/, "the human's own words are sanitized like anyone else's");
   assert.doesNotMatch(t.lastPost(), /is still building: start it with `\/pb:build`\./, "an open finding means the build resumes, not that it is over");
+
+  // A long direction reaches the builder whole; one past the bound is refused, never cut.
+  const long = `${"keep the API stable, ".repeat(150)}and the last word is here`;
+  await t.run("build", long);
+  await until(() => turns.length === 3);
+  assert.ok(turns[2].includes("and the last word is here"), "the end of a 3,000-character direction is not cut");
+  await t.run("build", "x".repeat(20_001));
+  assert.match(t.notes.at(-1) ?? "", /Your direction is 20001 characters; pb takes up to 20000\. Shorten it/);
+  assert.equal(turns.length, 3, "nothing was sent");
 });
 
 test("build: a follow-up report naming an unknown id, a P2 id or an id it never got changes nothing about them", async () => {
