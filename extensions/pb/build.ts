@@ -9,9 +9,9 @@ import * as os from "node:os";
 import * as path from "node:path";
 import type { AgentToolResult, ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { askEditor, askSelect } from "./ask.ts";
-import { type Lock, type LockChangeRequest, type ReviewState, TEXT_LIMITS, appendLog, buildAuthority, changeDir, humanAuthority, liveElsewhere, markLiveSession, now, readActive, readGate, readLock, readReview, sha256, writeActive, writeGate, writeLock, writeReview } from "./change.ts";
+import { type Finding, type Lock, type LockChangeRequest, type ReviewState, TEXT_LIMITS, appendLog, buildAuthority, changeDir, humanAuthority, liveElsewhere, markLiveSession, now, readActive, readGate, readLock, readReview, sha256, writeActive, writeGate, writeLock, writeReview } from "./change.ts";
 import { type Config, readConfig } from "./config.ts";
-import { type GateResult, changedCommandInputs, gateJudgesTree, gateReport, humanOnly, runGate } from "./gate.ts";
+import { type GateResult, changedCommandInputs, gateJudgesTree, gatePaused, gateProgress, gateReport, gotFurther, humanOnly, runGate } from "./gate.ts";
 import { progressOrWhere, refreshWhere } from "./footer.ts";
 import { capText, safeBlock, safeLine } from "./markdown.ts";
 import { type BuildStage, builderPrompt, compactionSummary, findingsTask } from "./prompts.ts";
@@ -20,6 +20,7 @@ import { mergeFollowUp, runReviewer } from "./review.ts";
 import { Type } from "./schema.ts";
 import { activeChange, changeRepos, cmd, hasRole, post, requireRole, sessionOf, workspaceSiblings } from "./session.ts";
 import { nativeRunLine } from "./locked-tests.ts";
+import { mechanicallyWeakens, runReferee } from "./referee.ts";
 import { cacheDirs, workingSandbox } from "./sandbox.ts";
 import { type Risk, type Sandbox, Decisions, EXECUTION_TOOLS, commandCap, commandRisk, hasHiddenControl, outsideRisk, sandboxCommand } from "./shell-rules.ts";
 import { stackCommands } from "./stack.ts";
@@ -146,7 +147,8 @@ export function registerBuild(pi: ExtensionAPI) {
       const gate = readGate(ctx.cwd, active.name);
       // A resumed build starts its attempts afresh: the human has looked at why it paused. Its direction stands
       // until the next one, so a compaction can still hand the builder the human's own words.
-      writeGate(ctx.cwd, active.name, { ...gate, attempts: 0, ...(direction ? { direction } : {}) }, humanAuthority(session));
+      const { best: _staleBest, ...kept } = gate;
+      writeGate(ctx.cwd, active.name, { ...kept, attempts: 0, reds: 0, ...(direction ? { direction } : {}) }, humanAuthority(session));
       const brief = activeChange(ctx.cwd)?.brief ?? "";
       // The findings are part of the first message, not something the builder has to remember: a fix pass often
       // runs in a session that never saw the one that earned them.
@@ -154,8 +156,9 @@ export function registerBuild(pi: ExtensionAPI) {
       const open = hasJudgedBaseline(review) ? findingsForBuilder(review.findings, lock) : { items: [], rest: 0 };
       // This pass is now the one that was sent these findings: the follow-up review, the compaction summary and
       // the report all read that fact back from the review, so it is written here rather than recomputed.
-      if (hasJudgedBaseline(review) && open.items.length && (review.sent ?? []).join() !== open.items.map((f) => f.id).join())
-        writeReview(ctx.cwd, active.name, { ...review, sent: open.items.map((f) => f.id) }, humanAuthority(session));
+      // The human acted, so pb's own passes count afresh from here.
+      if (hasJudgedBaseline(review) && open.items.length && ((review.sent ?? []).join() !== open.items.map((f) => f.id).join() || review.autoPasses))
+        writeReview(ctx.cwd, active.name, { ...review, sent: open.items.map((f) => f.id), autoPasses: 0 }, humanAuthority(session));
       const prompt = builderPrompt({
         lock,
         brief,
@@ -260,7 +263,7 @@ export function registerBuild(pi: ExtensionAPI) {
   pi.registerTool({
     name: "pb_lock_change",
     label: "Ask to change a locked test",
-    description: "In a pb build: a locked acceptance test (or contract fixture) you believe is wrong. pb records the request and the human decides when you call pb_done; carry on with the rest meanwhile.",
+    description: "In a pb build: a locked acceptance test (or contract fixture) you believe is wrong. pb records the request and decides it when you call pb_done: a fresh referee grants a repair to how the test runs, and a change to what it checks goes to the human; carry on with the rest meanwhile.",
     parameters: Type.Object({
       path: Type.String({ description: "the locked file, as the build's prompt lists it" }),
       content: Type.String({ minLength: 1, maxLength: TEXT_LIMITS.lockedFile, description: `its whole new content, at most ${TEXT_LIMITS.lockedFile} characters` }),
@@ -287,7 +290,7 @@ export function registerBuild(pi: ExtensionAPI) {
       const requests = [...lock.requests.filter((r) => !replaced.includes(r.id)), { id, path: shown, reason, content: params.content, status: "pending" as const, at: now() }];
       writeLock(ctx.cwd, { ...lock, requests }, buildAuthority(change.active, sessionOf(ctx)));
       appendLog(ctx.cwd, { type: "lock-change", change: lock.name, path: shown, ...(replaced.length ? { replaced } : {}) });
-      return text(`Recorded request ${id} for ${shown}${replaced.length ? `, replacing request ${replaced.join(", ")}` : ""}. The human decides when you call pb_done; carry on with the rest.`);
+      return text(`Recorded request ${id} for ${shown}${replaced.length ? `, replacing request ${replaced.join(", ")}` : ""}. pb decides it when you call pb_done — a repair to how the test runs without the human, a change to what it checks with them; carry on with the rest.`);
     },
   });
 
@@ -303,8 +306,8 @@ export function registerBuild(pi: ExtensionAPI) {
       const { config } = readConfig(ctx.cwd);
       let lock = change.lock;
       const pending = lock.requests.filter((r) => r.status === "pending");
-      if (pending.length && ctx.hasUI) {
-        lock = await decideLockChanges(ctx, lock);
+      if (pending.length) {
+        lock = await decideLockChanges(ctx, lock, { brief: change.brief, config, thinking: pi.getThinkingLevel(), signal });
         writeLock(ctx.cwd, lock, buildAuthority(ownBuild(ctx).active, sessionOf(ctx)));
       }
       // The gate's own line while it runs; the where line comes back when it ends.
@@ -341,12 +344,22 @@ export function registerBuild(pi: ExtensionAPI) {
       // Re-read and re-mint after the await: ownership or a concurrent write can have changed while the gate
       // ran. Merge this run's result into the state as it is now, never into the snapshot taken before it.
       const fresh = readGate(ctx.cwd, change.name);
-      // A failure the builder can't act on never spends one of its attempts.
-      const attempts = result.ok ? 0 : needsHuman.length ? fresh.attempts : fresh.attempts + 1;
+      // A red gate spends an attempt only when it got no further than the best red gate before it: a build that
+      // keeps getting further never stops for the human, one that stalls does. A failure the builder can't act on
+      // never counts at all.
+      const counts = !result.ok && !needsHuman.length;
+      const reached = gateProgress(result);
+      const further = counts && gotFurther(reached, fresh.best);
+      const attempts = result.ok ? 0 : counts && !further ? fresh.attempts + 1 : fresh.attempts;
+      const reds = result.ok ? 0 : (fresh.reds ?? 0) + (counts ? 1 : 0);
+      const best = result.ok ? undefined : further ? reached : fresh.best;
       const assumed = params.assumed ? safeLine(params.assumed) : "";
+      const { best: _previousBest, ...rest } = fresh;
       writeGate(ctx.cwd, change.name, {
-        ...fresh,
+        ...rest,
         attempts,
+        reds,
+        ...(best ? { best } : {}),
         last: result,
         ...(result.ok && !reused ? { greens: [...fresh.greens, { at: result.at, snapshots: result.snapshots }].slice(-GREENS_KEPT) } : {}),
         ...(assumed ? { assumed: [...(fresh.assumed ?? []), assumed] } : {}),
@@ -358,9 +371,10 @@ export function registerBuild(pi: ExtensionAPI) {
         return text(`${report}\n\nThe gate needs the human for something the build can't change: the build pauses. Stop here.`, true);
       }
       if (!result.ok) {
-        if (attempts >= config.maxAttempts) {
-          post(pi, `**pb · ${change.name}: the gate is still red after ${attempts} attempts.** The build pauses for you.\n\n${report}\n\nNext: look at it, then \`/${cmd("build")}\` to go on, or \`/${cmd("undo")}\`.`);
-          return text(`The gate is still red after ${attempts} attempts: the build pauses for the human. Stop here.`, true);
+        if (gatePaused({ attempts, reds }, config.maxAttempts)) {
+          const why = attempts >= config.maxAttempts ? `${attempts} gates in a row got no further` : `the gate has been red ${reds} times in a row`;
+          post(pi, `**pb · ${change.name}: ${why}.** The build pauses for you.\n\n${report}\n\nNext: look at it, then \`/${cmd("build")}\` to go on, or \`/${cmd("undo")}\`.`);
+          return text(`${why[0].toUpperCase()}${why.slice(1)}: the build pauses for the human. Stop here.`, true);
         }
         return text(`${report}\n\nFix everything above, then call pb_done again.`);
       }
@@ -454,10 +468,12 @@ async function afterGreenGate(
     return text("The human stopped the review. pb kept the green gate and recorded nothing — call pb_done again only when asked to. Stop here.", true);
   }
   const merged = judged ? mergeFollowUp(judged.findings, handed, run) : { findings: run.findings, results: run.results };
-  // The full review's findings go back to the builder now; a follow-up review's do not, so one `/pb:build` means
-  // one fix pass and the human is the one who decides whether to go again.
+  // The full review's findings go back to the builder now. After a follow-up review, another pass goes back on
+  // pb's own only while the passes make progress (`anotherPass`); otherwise the human decides whether to go again.
   const open = followUp ? { items: handed.filter((f) => merged.findings.some((m) => m.id === f.id && m.status === "open")), rest: 0 } : findingsForBuilder(merged.findings, o.lock);
-  const sent = judged ? judged.sent ?? [] : open.items.map((f) => f.id);
+  const passes = judged?.autoPasses ?? 0;
+  const again = followUp && run.reported ? anotherPass(judged!.findings, merged.findings, o.lock, passes) : undefined;
+  const sent = again ? again.items.map((f) => f.id) : judged ? judged.sent ?? [] : open.items.map((f) => f.id);
   // A reviewer that never reported judged nothing, and that must not become the baseline: what is left behind is
   // the rule in `silenceOf` — the last review that judged keeps its findings, its hand-off and the tree it judged,
   // so a fix pass can never be checked past a review that said nothing.
@@ -470,6 +486,7 @@ async function afterGreenGate(
         findings: merged.findings,
         ...(sent.length ? { sent } : {}),
         ...(judged ? { followUp: { at: now(), results: merged.results } } : {}),
+        ...(followUp ? { autoPasses: again ? passes + 1 : passes } : {}),
       }
     : silenceOf(prior, true, now());
   // What is on disk now is what this state was merged from: if a review was recorded while the reviewer worked —
@@ -502,6 +519,10 @@ async function afterGreenGate(
   });
   const stillOpen = openBlocking(merged.findings, o.lock);
   if (!followUp && run.reported && open.items.length) return text(findingsTask({ name: o.name, findings: open.items, rest: open.rest }));
+  if (again) {
+    const before = openBlocking(judged!.findings, o.lock).length;
+    return text(findingsTask({ name: o.name, findings: again.items, rest: again.rest, progress: { before, after: stillOpen.length } }));
+  }
   post(pi, [finalReport(ctx.cwd, o.name, session), ...(run.missing ? ["", run.missing] : [])].join("\n"));
   const left = stillOpen.length;
   const pause = `\`/${cmd("build")} [direction]\` sends one more pass, \`/${cmd("undo")}\` puts the change back, \`/${cmd("commit")}\` ships it anyway.`;
@@ -515,6 +536,22 @@ async function afterGreenGate(
         : `The gate is green, the follow-up review found nothing still open, and pb posted the report for the human. Stop here.`
       : `The gate is green and the review left nothing for you to fix: pb posted the report for the human. Stop here.`;
   return text(ending, true);
+}
+
+/** Fix passes pb sends on its own in a row: progress is the rule, this only bounds a count that falls by one a pass. */
+const MAX_AUTO_FIX_PASSES = 3;
+
+/**
+ * Whether a follow-up review earns another fix pass without the human, and what it sends: only when open P0/P1
+ * findings remain and there are strictly fewer than before the pass — new ones the fixes caused included — so
+ * every pass pb sends on its own closes more than it opens, and passes can't go on forever. A pass that made no
+ * progress is the one the human should see.
+ */
+export function anotherPass(before: Finding[], after: Finding[], lock: Lock, passes: number): { items: Finding[]; rest: number } | undefined {
+  const left = openBlocking(after, lock).length;
+  if (!left || left >= openBlocking(before, lock).length || passes >= MAX_AUTO_FIX_PASSES) return undefined;
+  const next = findingsForBuilder(after, lock);
+  return next.items.length ? next : undefined;
 }
 
 const LEAVE_OUT = "Leave it out of the change: accept its new state";
@@ -565,7 +602,7 @@ const DIALOG_REASON_CHARS = 400;
  * diff, the new file whole with its hash — is in the editor behind "Show the whole change", so a grant is never of
  * bytes the human could not read. The locked file is the agreed contract, so the diff from it is the change asked for.
  */
-async function askLockChange(ctx: ExtensionContext, lock: Lock, r: LockChangeRequest): Promise<string | undefined> {
+async function askLockChange(ctx: ExtensionContext, lock: Lock, r: LockChangeRequest, escalated: string): Promise<string | undefined> {
   const at = modelPath(ctx.cwd, r.path);
   let locked = "";
   try {
@@ -579,6 +616,7 @@ async function askLockChange(ctx: ExtensionContext, lock: Lock, r: LockChangeReq
   const hidden = diff.length - DIALOG_DIFF_LINES;
   const title = [
     `Change the locked file ${safeLine(r.path)}? The builder says: ${shortReason}`,
+    safeLine(escalated),
     "",
     ...diff.slice(0, DIALOG_DIFF_LINES),
     ...(hidden > 0 || shortReason !== reason ? ["", `… ${hidden > 0 ? `${hidden} more diff line${hidden === 1 ? "" : "s"}` : "the rest of the reason"}: "${SHOW_WHOLE}" shows everything`] : []),
@@ -603,12 +641,43 @@ async function askLockChange(ctx: ExtensionContext, lock: Lock, r: LockChangeReq
  * is resolved with `modelPath` (no symlink), the file must still be exactly the locked bytes pb recorded, and
  * the write is atomic (temp + rename onto a re-resolved real path) so nothing can swap it for a link meanwhile.
  */
-async function decideLockChanges(ctx: ExtensionContext, lock: Lock): Promise<Lock> {
+async function decideLockChanges(ctx: ExtensionContext, lock: Lock, o: { brief: string; config: Config; thinking: string; signal?: AbortSignal }): Promise<Lock> {
   const requests = [...lock.requests];
   let tests = [...lock.tests];
   let fixtureFiles = [...lock.fixtureFiles];
   for (const r of requests.filter((x) => x.status === "pending")) {
-    if ((await askLockChange(ctx, lock, r)) !== GRANT) { r.status = "refused"; continue; }
+    // The referee rules first: a repair to how the test runs is granted without the human. A change to what it
+    // checks, one that mechanically drops a case or an assertion, or a referee that never ruled, is the human's.
+    const at = modelPath(ctx.cwd, r.path);
+    let locked = "";
+    try {
+      locked = at ? fs.readFileSync(absolutePath(at), "utf8") : "";
+    } catch {
+      // gone: the referee sees the whole proposal as new
+    }
+    const weakens = mechanicallyWeakens(locked, r.content);
+    const ruling = weakens
+      ? undefined
+      : await runReferee({
+          cwd: ctx.cwd,
+          model: o.config.reviewer.model ?? (ctx.model ? `${ctx.model.provider}/${ctx.model.id}` : undefined),
+          thinking: o.config.reviewer.thinking ?? o.thinking,
+          brief: o.brief,
+          path: r.path,
+          locked,
+          proposed: r.content,
+          reason: r.reason,
+          sessionDir: path.join(changeDir(ctx.cwd, lock.name), "sessions"),
+          signal: o.signal,
+        });
+    if (ruling) r.ruling = ruling.why;
+    if (ruling?.repair) r.decidedBy = "referee";
+    else if (!ctx.hasUI) continue;
+    else {
+      r.decidedBy = "human";
+      const escalated = weakens ? `pb sends this to you because ${weakens}.` : ruling ? `pb's referee judged it a change to the contract: ${ruling.why}` : "pb's referee gave no ruling, so this is yours.";
+      if ((await askLockChange(ctx, lock, r, escalated)) !== GRANT) { r.status = "refused"; continue; }
+    }
     // `lockedPaths` membership is re-checked on the write path, not only at `pb_lock_change` time.
     if (!lockedPaths(lock).has(r.path)) { r.status = "refused"; continue; }
     const fixture = lock.fixtures.find((f) => f.source === r.path || f.copies.includes(r.path));
@@ -638,7 +707,7 @@ async function decideLockChanges(ctx: ExtensionContext, lock: Lock): Promise<Loc
     }
     // A grant is recorded only when every target was actually written: no "granted" that changed no bytes.
     r.status = applicable.length > 0 && applied === applicable.length ? "granted" : "refused";
-    if (r.status === "granted") appendLog(ctx.cwd, { type: "lock-change-granted", change: lock.name, path: r.path, repo: repoOfShown(r.path) });
+    if (r.status === "granted") appendLog(ctx.cwd, { type: "lock-change-granted", change: lock.name, path: r.path, repo: repoOfShown(r.path), by: r.decidedBy });
   }
   return { ...lock, requests, tests, fixtureFiles };
 }

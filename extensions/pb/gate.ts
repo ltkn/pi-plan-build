@@ -7,7 +7,7 @@
  */
 import * as fs from "node:fs";
 import * as path from "node:path";
-import { type Lock, sha256, now } from "./change.ts";
+import { type GateProgress, type Lock, sha256, now } from "./change.ts";
 import { type CommandInput, type CommandResult, argvCommand, commandText, outcomeOf, outputSummary, runCommand, shellCommand } from "./command.ts";
 import type { Config } from "./config.ts";
 import { type Hygiene, hygiene, weakening } from "./diff-checks.ts";
@@ -302,11 +302,35 @@ export async function runGate(input: GateInput): Promise<GateResult> {
 
 const repoLabel = (name: string) => (name === "." ? "" : `[${name}] `);
 
+/**
+ * How far a red gate got, for the progress rule: the checks a failing build skipped (it hides every later check,
+ * so it is not "fewer problems"), then the problems themselves — each failing test, not each failing check.
+ */
+export function gateProgress(r: GateResult): GateProgress {
+  return {
+    skipped: r.checks.filter((c) => c.status === "skipped").length,
+    problems: r.checks.filter((c) => c.status === "failed").reduce((n, c) => n + Math.max(1, c.failures?.length ?? 0), 0) + r.weakening.length + r.blocking.length,
+  };
+}
+
+/** Whether a red gate got further than the best before it: a builder that breaks the build to look better gets less far. */
+export const gotFurther = (now: GateProgress, best: GateProgress | undefined): boolean =>
+  !best || now.skipped < best.skipped || (now.skipped === best.skipped && now.problems < best.problems);
+
+/**
+ * Red gates in a row, progress or not, after which the build pauses whatever the counts say: progress is the rule,
+ * this only bounds a count that falls by one a gate.
+ */
+export const RED_GATES_CAP = 15;
+
+/** Whether the build pauses for the human: it stopped getting further, or it has been red too long in a row. */
+export const gatePaused = (g: { attempts: number; reds?: number }, maxAttempts: number): boolean => g.attempts >= maxAttempts || (g.reds ?? 0) >= RED_GATES_CAP;
+
 /** The gate as the builder and the human read it: every failure at once, then the notes. */
 export function gateReport(r: GateResult, o: { attempt?: number; maxAttempts?: number } = {}): string {
   const failed = r.checks.filter((c) => c.status === "failed");
   const problems = failed.length + r.weakening.length + r.blocking.length;
-  const attempt = o.attempt && o.maxAttempts ? ` (attempt ${o.attempt} of ${o.maxAttempts})` : "";
+  const attempt = o.attempt && o.maxAttempts ? ` (${o.attempt} of ${o.maxAttempts} gates without progress)` : "";
   const lines = [r.ok ? "Gate: GREEN" : `Gate: RED — ${problems} problem${problems === 1 ? "" : "s"}${attempt}`];
   for (const c of failed) lines.push(`- ${safeLine(repoLabel(c.repo))}${safeLine(c.check)}${c.command ? ` \`${safeLine(c.command)}\`` : ""}: ${safeBlock(c.detail ?? "failed")}`);
   for (const w of r.weakening) lines.push(`- weakened test: ${safeLine(w)}`);

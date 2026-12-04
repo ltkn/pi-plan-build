@@ -13,6 +13,7 @@ import { StringEnum, Type } from "./schema.ts";
 
 export const REPORT_TOOL = "report_findings";
 export const FOLLOW_UP_TOOL = "report_follow_up";
+export const REFEREE_TOOL = "report_ruling";
 
 const findingSchema = Type.Object({
   priority: StringEnum(["P0", "P1", "P2"]),
@@ -38,7 +39,22 @@ export const followUpSchema = Type.Object({
   findings: Type.Array(findingSchema, { description: "only NEW P0/P1 problems the fixes themselves introduced; empty when there are none" }),
 });
 
+export const rulingSchema = Type.Object({
+  ruling: StringEnum(["repair", "contract"], { description: "repair: only how the test runs changes, and every behaviour it checked is still checked with the same expected outcome · contract: anything else" }),
+  why: Type.String({ maxLength: TEXT_LIMITS.refereeWhy, description: "one or two lines: the evidence in the diff" }),
+});
+
 export default function reviewTools(pi: ExtensionAPI) {
+  pi.registerTool({
+    name: REFEREE_TOOL,
+    label: "Rule on a locked-test change",
+    description: "Rule once on the requested change to a locked test: repair or contract.",
+    parameters: rulingSchema,
+    async execute(_id, params) {
+      return { content: [{ type: "text", text: `Ruled: ${params.ruling}.` }], details: undefined };
+    },
+  });
+
   pi.registerTool({
     name: REPORT_TOOL,
     label: "Report findings",

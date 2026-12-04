@@ -27,15 +27,17 @@ between the agent and "done":
    adds a regression test with each fix, then calls it done again.
 5. **Check the fixes.** The next green gate earns a *follow-up review*: a second fresh reviewer reads the fix
    diff and says, finding by finding, whether it is actually fixed, and reports anything the fixes broke. A
-   fix counts on that answer, never on the builder's word. Anything still open means `CHANGES NEEDED` and the
+   fix counts on that answer, never on the builder's word. While each pass leaves fewer open P0/P1 findings than
+   it started with, pb sends the next pass itself; a pass that makes no progress means `CHANGES NEEDED` and the
    build pauses for you: `/pb:build your direction` sends one more pass. A review counts only when its report
    reaches pb and every entry of it reads — a reviewer that says nothing pb can read leaves `NO VERDICT` and the change still owes that
    review, so nothing passes on a review that never happened.
 6. **Commit.** You see the files and the message; pb commits only after you confirm.
 
 You plan and you commit. Nothing in between waits for you, except a command that would write beyond this
-machine, use your logins or change files it shouldn't (pb asks first), a request to change a locked test, or a
-gate still red after `maxAttempts`.
+machine or use your logins (pb asks first), a request to change what a locked test checks (a repair to how it
+runs is judged by a fresh referee and named in the report), or a build that stopped making progress: red gates
+that get no further, or a fix pass that closes nothing. A build that keeps getting further never stops for you.
 
 ## Install
 
@@ -110,7 +112,7 @@ though each side's own tests pass.
 | `workspace` | `[]` | the sibling repositories (`"../web"`) pb measures as part of the workspace; an entry that isn't a repository beside the project is named and dropped |
 | `lock` | `"auto"` | `"confirm"` shows the tests for approval before the build |
 | `notify` | `true` | ping the terminal (or ring the bell) when pb asks you a question; `false` leaves you to notice the dialog |
-| `maxAttempts` | 3 | red gates in a row before the build pauses |
+| `maxAttempts` | 3 | red gates in a row that get no further before the build pauses (one that reaches later checks or has fewer problems is progress) |
 | `commandTimeoutSec` · `gateTimeoutSec` | 1800 · 1800 | one shell command, one gate command (0 = no limit) |
 | `maxResearchSteps` | 40 | the tool calls one `pb_explore` or `pb_try` run may make; at the limit it answers with what it has |
 | `maxReviewSteps` | 60 | the tool calls one review may make; when they run out pb tells the reviewer to report, then stops it. A follow-up review gets its own smaller budget for a smaller question |

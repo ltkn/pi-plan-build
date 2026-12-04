@@ -59,7 +59,7 @@ test("next: nothing active, and planning — in this session and in another", as
   assert.equal(locked.statuses.pb, "pb · order-cancel · locked, the gate hasn't run · next: /pb:build");
 });
 
-test("next: locked, then building on a red gate, then paused when the attempts run out", async () => {
+test("next: locked, then building on a red gate, then paused when red gates stop getting further", async () => {
   const t = setup();
   await planAndLock(t, async () => {});
   assert.deepEqual(here(t), { change: "order-cancel", state: "locked, the gate hasn't run", next: "/pb:build builds it", command: "/pb:build" }, "nothing has run yet");
@@ -69,14 +69,21 @@ test("next: locked, then building on a red gate, then paused when the attempts r
   assert.equal(here(t).state, "building", "one red gate is the builder's work, not a pause");
   await t.tool("pb_done", {});
   await t.tool("pb_done", {});
-  assert.equal(t.state("order-cancel", "gate.json").attempts, 3);
+  await t.tool("pb_done", {});
+  assert.equal(t.state("order-cancel", "gate.json").attempts, 3, "the same red gate four times: the first had nothing to beat, three got no further");
   assert.deepEqual(here(t), {
     change: "order-cancel",
-    state: "paused: the gate is red after 3 attempts",
+    state: "paused: 3 red gates got no further",
     next: "/pb:check to see it, /pb:build to go on",
     command: "/pb:build",
     example: "/pb:build fix 1 and 3, leave 2",
   });
+
+  // The human looked and resumed: what the build reached before is not the bar the next try must beat.
+  await t.run("build");
+  await t.tool("pb_done", {});
+  assert.equal(t.state("order-cancel", "gate.json").attempts, 0, "the first red gate after a resume is a first try");
+  assert.equal(here(t).state, "building");
 });
 
 test("next: a gate only the human can settle says so, and unreadable state is named, not guessed", async () => {

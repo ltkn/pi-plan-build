@@ -8,6 +8,9 @@
 // MOCK_FOLLOW_UP (the follow-up reviewer): a JSON object { results: [{ id, fixed, why }], findings: [...] } to
 // report through report_follow_up. Unset reports no results and no new findings; "silent" reports nothing at all.
 // Each variable silences only the reviewer it names: MOCK_REVIEW="silent" leaves a follow-up reviewer reporting.
+// MOCK_REFEREE (the referee): a JSON { ruling, why } to report through report_ruling; "silent" rules nothing. Unset
+// rules "contract", so a lock-change request reaches the human unless a test says otherwise. MOCK_REFEREE_BRIEF_OUT
+// receives the referee's brief.
 // MOCK_REVIEW_HOLD_MS: a reviewer that stays busy this long before reporting, so a test can act mid-review.
 // MOCK_REVIEW_STEPS (the reviewer): how many read calls it makes before reporting; over RPC it then waits for pb's
 // steering message (MOCK_STEER_OUT receives it) and reports only after that, as a run that is told to wrap up does.
@@ -171,7 +174,11 @@ const declared = toolsAt >= 0 ? new Set(argv[toolsAt + 1].split(",")) : new Set(
 // A reviewer still working is how a test gets to press Esc or take the build over while pb waits for it.
 if (process.env.MOCK_REVIEW_HOLD_MS) await wait(Number(process.env.MOCK_REVIEW_HOLD_MS));
 const followUp = process.env.MOCK_FOLLOW_UP;
-if (followUp !== "silent" && declared.has("report_follow_up")) {
+const referee = process.env.MOCK_REFEREE;
+if (declared.has("report_ruling")) {
+  if (process.env.MOCK_REFEREE_BRIEF_OUT) fs.writeFileSync(process.env.MOCK_REFEREE_BRIEF_OUT, brief);
+  if (referee !== "silent") say([{ type: "toolCall", id: "call-1", name: "report_ruling", arguments: referee ? JSON.parse(referee) : { ruling: "contract", why: "the mock referee rules contract unless told otherwise" } }]);
+} else if (followUp !== "silent" && declared.has("report_follow_up")) {
   say([{ type: "toolCall", id: "call-1", name: "report_follow_up", arguments: followUp ? JSON.parse(followUp) : { results: [], findings: [] } }]);
 } else if (mode !== "silent" && declared.has("report_findings")) {
   say([{ type: "toolCall", id: "call-1", name: "report_findings", arguments: { findings: mode ? JSON.parse(mode) : [] } }]);

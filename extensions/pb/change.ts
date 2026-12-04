@@ -51,6 +51,10 @@ export interface LockChangeRequest {
   content: string;
   status: "pending" | "granted" | "refused";
   at: string;
+  /** who decided it: the human, or the referee for a repair that leaves what the test checks as it was */
+  decidedBy?: "human" | "referee";
+  /** the referee's reason, when it ruled */
+  ruling?: string;
 }
 
 export interface Lock {
@@ -74,8 +78,19 @@ export interface Lock {
   requests: LockChangeRequest[];
 }
 
+/** How far a red gate got: fewer checks skipped behind a failure is further, then fewer problems. */
+export interface GateProgress {
+  skipped: number;
+  problems: number;
+}
+
 export interface GateState {
+  /** red gates since the last green one, or the human's resume, that got no further than the best before them */
   attempts: number;
+  /** the furthest any of those red gates got: one that gets further is progress, and spends no attempt */
+  best?: GateProgress;
+  /** red gates in a row, progress or not: a safety net under the progress rule (`gatePaused`) */
+  reds?: number;
   last?: GateResult;
   greens: { at: string; snapshots: Record<string, string> }[];
   /** what the builder said it assumed where the brief was silent */
@@ -137,6 +152,11 @@ export interface ReviewState {
   sent?: number[];
   /** the follow-up review's own report, kept as the evidence behind each finding's status */
   followUp?: { at: string; results: FollowUpResult[] };
+  /**
+   * Fix passes pb sent on its own since the full review or the human's last `/pb:build`: each one followed a
+   * follow-up review that left fewer open P0/P1 findings than before it (`anotherPass`, build.ts).
+   */
+  autoPasses?: number;
 }
 
 export interface Active {
@@ -257,6 +277,8 @@ export const TEXT_LIMITS = {
   findingFile: 300,
   /** a follow-up review's reason for its answer on one finding */
   followUpWhy: 1_000,
+  /** the referee's reason for its ruling on a lock-change request */
+  refereeWhy: 1_000,
 } as const;
 
 const decodeRequest = (x: unknown): LockChangeRequest | undefined => {
@@ -266,7 +288,9 @@ const decodeRequest = (x: unknown): LockChangeRequest | undefined => {
   if (x.content.length > TEXT_LIMITS.lockedFile || hasHiddenControl(x.content)) return undefined;
   const status = x.status;
   if (status !== "pending" && status !== "granted" && status !== "refused") return undefined;
-  return { id: x.id, path: x.path, reason: x.reason, content: x.content, status, at: x.at };
+  if (x.decidedBy !== undefined && x.decidedBy !== "human" && x.decidedBy !== "referee") return undefined;
+  if (x.ruling !== undefined && !(isString(x.ruling) && x.ruling.length <= TEXT_LIMITS.refereeWhy && !hasHiddenControl(x.ruling))) return undefined;
+  return { id: x.id, path: x.path, reason: x.reason, content: x.content, status, at: x.at, ...(x.decidedBy ? { decidedBy: x.decidedBy } : {}), ...(isString(x.ruling) ? { ruling: x.ruling } : {}) };
 };
 
 /** Decode a lock from any source: the one validation rule shared by read-back and writes. */
@@ -357,8 +381,12 @@ export function readGate(cwd: string, name: string): GateState {
     const snapshots = recordOf(g.snapshots, (v) => (isCommit(v) ? v : undefined));
     return snapshots === undefined ? undefined : { at: g.at, snapshots };
   });
+  const count = (v: unknown): number | undefined => (typeof v === "number" && Number.isInteger(v) && v >= 0 ? v : undefined);
+  const best = isRecord(raw.best) && count(raw.best.skipped) !== undefined && count(raw.best.problems) !== undefined ? { skipped: count(raw.best.skipped)!, problems: count(raw.best.problems)! } : undefined;
   return {
     attempts: typeof raw.attempts === "number" && raw.attempts >= 0 ? Math.floor(raw.attempts) : 0,
+    ...(best ? { best } : {}),
+    ...(count(raw.reds) !== undefined ? { reds: count(raw.reds)! } : {}),
     last: raw.last === undefined ? undefined : decodeGateResult(raw.last),
     greens: greens ?? [],
     assumed: arrayOf(raw.assumed, (s) => (isString(s) ? s : undefined)) ?? [],
@@ -462,7 +490,8 @@ export function decodeReview(raw: unknown): ReviewState | undefined {
   if (raw.sent !== undefined && (!sent || new Set(sent).size !== sent.length)) return undefined;
   const followUp = raw.followUp === undefined ? undefined : decodeFollowUp(raw.followUp);
   if (raw.followUp !== undefined && !followUp) return undefined;
-  return { at: raw.at, verdict: raw.verdict, gateOk: raw.gateOk, reviewedSnapshots, findings, ...(sent ? { sent } : {}), ...(followUp ? { followUp } : {}) };
+  if (raw.autoPasses !== undefined && !(typeof raw.autoPasses === "number" && Number.isInteger(raw.autoPasses) && raw.autoPasses >= 0)) return undefined;
+  return { at: raw.at, verdict: raw.verdict, gateOk: raw.gateOk, reviewedSnapshots, findings, ...(sent ? { sent } : {}), ...(followUp ? { followUp } : {}), ...(typeof raw.autoPasses === "number" ? { autoPasses: raw.autoPasses } : {}) };
 }
 
 /** A review read back, or undefined when missing or broken. */

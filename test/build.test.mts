@@ -5,8 +5,10 @@ import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import { afterEach, test } from "node:test";
-import { type Finding, TEXT_LIMITS, markLiveSession, forgetLiveSession } from "../extensions/pb/change.ts";
+import { type Finding, type Lock, TEXT_LIMITS, markLiveSession, forgetLiveSession } from "../extensions/pb/change.ts";
 import { CANCEL_IMPLEMENTATION, LOCK, ORDER_TEST, planAndLock, setup, sh, type ToolResult, withoutSandbox } from "./harness.mts";
+import { anotherPass } from "../extensions/pb/build.ts";
+import { mechanicallyWeakens } from "../extensions/pb/referee.ts";
 
 afterEach(() => delete process.env.MOCK_REVIEW);
 
@@ -142,6 +144,81 @@ test("build: a newer request for the same locked file replaces the one still wai
   assert.equal(t.selectTitles.filter((title) => title.startsWith("Change the locked file")).length, 1);
   assert.deepEqual(t.state("order-cancel", "lock.json").requests.map((r: { id: number; status: string }) => [r.id, r.status]), [[2, "granted"]]);
   assert.equal(t.read("acceptance/order.mjs"), fixedTest);
+});
+
+const ASSERTING_TEST = `import assert from "node:assert/strict";
+import { cancel } from "../src/order.mjs";
+assert.equal(cancel({ status: "PENDING" }).status, "CANCELLED");
+assert.throws(() => cancel({ status: "SHIPPED" }));
+`;
+/** How the test runs changes, not what it checks: the module is found from the test's own location. */
+const REPAIRED_TEST = ASSERTING_TEST.replace('import { cancel } from "../src/order.mjs";', 'const { cancel } = await import(new URL("../src/order.mjs", import.meta.url).href);');
+/** One check gone: no referee can call that a repair. */
+const WEAKENED_TEST = ASSERTING_TEST.replace('assert.throws(() => cancel({ status: "SHIPPED" }));\n', "");
+
+/** A build whose builder asks to change the locked test, then makes the change pass. */
+async function requestChange(o: { content: string; ui?: boolean; select?: string[]; referee?: string }) {
+  process.env.MOCK_REVIEW = "[]";
+  if (o.referee === undefined) delete process.env.MOCK_REFEREE;
+  else process.env.MOCK_REFEREE = o.referee;
+  const t = setup({ ui: o.ui ?? true });
+  t.answers.select.push(...(o.select ?? []));
+  const briefOut = path.join(t.workspace, "referee-brief.md");
+  process.env.MOCK_REFEREE_BRIEF_OUT = briefOut;
+  await planAndLock(t, async (text, tool) => {
+    if (!text.startsWith("[pb:build")) return;
+    await tool("pb_lock_change", { path: "acceptance/order.mjs", content: o.content, reason: "trust me, this is only a repair" });
+    await tool("write", { path: "src/order.mjs", content: CANCEL_IMPLEMENTATION });
+    await tool("pb_done", {});
+  }, LOCK({ tests: [{ path: "acceptance/order.mjs", content: ASSERTING_TEST }] }));
+  delete process.env.MOCK_REFEREE;
+  delete process.env.MOCK_REFEREE_BRIEF_OUT;
+  delete process.env.MOCK_REVIEW;
+  const request = t.state("order-cancel", "lock.json").requests[0];
+  return { t, request, refereeBrief: fs.existsSync(briefOut) ? fs.readFileSync(briefOut, "utf8") : undefined };
+}
+
+test("referee: a repair to how a locked test runs is granted without stopping the human, and named in the report", async () => {
+  const { t, request, refereeBrief } = await requestChange({ content: REPAIRED_TEST, referee: JSON.stringify({ ruling: "repair", why: "only how the module is imported changes; both checks stay" }) });
+  assert.equal(t.selectTitles.length, 0, "nobody was asked");
+  assert.deepEqual([request.status, request.decidedBy, request.ruling], ["granted", "referee", "only how the module is imported changes; both checks stay"]);
+  assert.equal(t.read("acceptance/order.mjs"), REPAIRED_TEST);
+  assert.equal(t.state("order-cancel", "gate.json").last.ok, true, "the new hash holds at the gate");
+  assert.match(t.lastPost(), /Changed without you — pb's referee judged this a repair to how a locked test runs, not to what it checks: acceptance\/order\.mjs \(only how the module is imported/);
+  assert.match(t.lastPost(), /1 request to change a locked test \(1 granted, 1 by the referee\)/);
+  assert.match(refereeBrief ?? "", /## The locked test: acceptance\/order\.mjs[\s\S]*assert\.throws[\s\S]*## The change the builder asks for\n```diff\n@@[\s\S]*## The builder's reason \(a claim to check, not evidence\)\ntrust me/, "the brief, the locked test, the diff — and the reason as a claim");
+  assert.doesNotMatch(refereeBrief ?? "", /\[pb:build\]/, "never the builder's conversation");
+});
+
+test("referee: a change to the contract, a silence, or a test that loses a check goes to the human, who is told why", async () => {
+  const contract = await requestChange({ content: REPAIRED_TEST, select: ["Grant"], referee: JSON.stringify({ ruling: "contract", why: "the expected status changed" }) });
+  assert.match(contract.t.selectTitles[0], /\npb's referee judged it a change to the contract: the expected status changed\n/);
+  assert.deepEqual([contract.request.status, contract.request.decidedBy], ["granted", "human"]);
+
+  const silent = await requestChange({ content: REPAIRED_TEST, select: ["Refuse"], referee: "silent" });
+  assert.match(silent.t.selectTitles[0], /pb's referee gave no ruling, so this is yours\./, "a silence is never a grant");
+  assert.equal(silent.request.status, "refused");
+
+  // The referee would call it a repair; it never gets the chance, because a check is gone.
+  const weakened = await requestChange({ content: WEAKENED_TEST, select: ["Refuse"], referee: JSON.stringify({ ruling: "repair", why: "fine" }) });
+  assert.match(weakened.t.selectTitles[0], /pb sends this to you because it removes an assertion\./);
+  assert.equal(weakened.refereeBrief, undefined, "no referee ran");
+  assert.equal(weakened.t.read("acceptance/order.mjs"), ASSERTING_TEST);
+});
+
+test("referee: with nobody to ask, a repair is still granted and anything else waits for the human", async () => {
+  const repair = await requestChange({ content: REPAIRED_TEST, ui: false, referee: JSON.stringify({ ruling: "repair", why: "harness only" }) });
+  assert.deepEqual([repair.request.status, repair.request.decidedBy], ["granted", "referee"]);
+  const contract = await requestChange({ content: REPAIRED_TEST, ui: false, referee: JSON.stringify({ ruling: "contract", why: "changes what it checks" }) });
+  assert.equal(contract.request.status, "pending");
+  assert.equal(contract.t.read("acceptance/order.mjs"), ASSERTING_TEST);
+});
+
+test("referee: what no ruling can grant is read from the text — a dropped case, a removed assertion, a skip", () => {
+  assert.equal(mechanicallyWeakens(ASSERTING_TEST, REPAIRED_TEST), undefined);
+  assert.equal(mechanicallyWeakens(ASSERTING_TEST, WEAKENED_TEST), "it removes an assertion");
+  assert.equal(mechanicallyWeakens('test("a", () => {});\ntest("b", () => {});\n', 'test("a", () => {});\n'), "it drops a test case");
+  assert.equal(mechanicallyWeakens('test("a", () => { assert.ok(1); });\n', 'test.skip("a", () => { assert.ok(1); });\n'), "it skips a case");
 });
 
 test("build: pb_lock_change states the bounds its storage enforces, so the model sees them before it writes", () => {
@@ -642,7 +719,7 @@ test("build: a contract finding is listed for the human, never sent to the build
   assert.match(t.lastPost(), /Your call — this finding questions the locked contract: 1 \(acceptance\/order\.mjs\)/);
 });
 
-test("build: a fix pass is sent ten findings at most, most severe first, and the report names the rest", async () => {
+test("build: a fix pass is sent ten findings at most, most severe first; pb sends the rest on its own while passes make progress, and pauses when one doesn't", async () => {
   process.env.MOCK_REVIEW = JSON.stringify(Array.from({ length: 15 }, (_unused, i) => ({ priority: i === 0 ? "P0" : "P1", kind: "bug", file: "src/order.mjs", line: 2, title: `order breaks when ${i}`, detail: `fix the ${i}th hole` })));
   process.env.MOCK_FOLLOW_UP = JSON.stringify({ results: Array.from({ length: 10 }, (_unused, i) => ({ id: i + 1, fixed: true, why: "guarded" })), findings: [] });
   const t = setup();
@@ -653,13 +730,32 @@ test("build: a fix pass is sent ten findings at most, most severe first, and the
     replies.push(await tool("pb_done", {}));
     await tool("edit", { path: "src/order.mjs", edits: [{ oldText: "  const next", newText: "  // ten holes guarded\n  const next" }] });
     replies.push(await tool("pb_done", {}));
+    // This pass closes nothing: the follow-up review answers only for the first ten.
+    await tool("edit", { path: "src/order.mjs", edits: [{ oldText: "  // ten holes guarded", newText: "  // ten holes guarded, five tried" }] });
+    replies.push(await tool("pb_done", {}));
   });
   assert.equal(replies[0].text.match(/The reviewer:/g)?.length, 10, "ten findings, and no more");
   assert.match(replies[0].text, /1\. \[P0 bug\][\s\S]*2\. \[P1 bug\]/, "most severe first");
   assert.match(replies[0].text, /5 more open P0\/P1 findings are in pb's report and were not sent to you/);
   assert.doesNotMatch(replies[0].text, /order breaks when 1[0-4]/, "the rest are not this pass's task");
-  assert.match(replies[1].text, /left 5 P0\/P1 findings open/);
-  assert.match(t.lastPost(), /5 open P0\/P1 findings were not sent to the builder/);
+  assert.match(replies[1].text, /found your fixes made progress: 5 of the 15 open P0\/P1 findings are left[\s\S]*pb sends this pass on its own/, "15 open became 5: progress, so no pause");
+  assert.match(replies[1].text, /11\. \[P1 bug\][\s\S]*15\. \[P1 bug\]/, "the five not yet sent");
+  assert.equal(replies[1].terminate, undefined, "the builder carries on");
+  assert.match(replies[2].text, /left 5 P0\/P1 findings open, so the verdict is CHANGES NEEDED and the build pauses for the human/, "5 open became 5: no progress, so the human decides");
+  assert.equal(t.state("order-cancel", "findings.json").autoPasses, 1);
+  await t.run("build");
+  assert.equal(t.state("order-cancel", "findings.json").autoPasses, 0, "the human sent this pass: pb's own passes count afresh");
+});
+
+test("build: pb sends passes on its own only while open P0/P1 findings strictly fall, and never more than its cap in a row", () => {
+  const lock = { tests: [], fixtureFiles: [] } as unknown as Lock;
+  const finding = (id: number, status: "open" | "fixed", priority: "P1" | "P2" = "P1"): Finding => ({ id, priority, kind: "bug", file: "src/a.ts", title: `t${id}`, detail: "d", status });
+  const before = [finding(1, "open"), finding(2, "open"), finding(3, "open")];
+  assert.deepEqual(anotherPass(before, [finding(1, "fixed"), finding(2, "fixed"), finding(3, "open")], lock, 0)?.items.map((f) => f.id), [3], "3 open became 1");
+  assert.equal(anotherPass(before, [finding(1, "fixed"), finding(2, "open"), finding(3, "open"), finding(4, "open")], lock, 0), undefined, "one fixed, one caused: no fewer");
+  assert.equal(anotherPass(before, [finding(1, "fixed"), finding(2, "fixed"), finding(3, "fixed")], lock, 0), undefined, "nothing left: the report, not a pass");
+  assert.equal(anotherPass(before, [finding(1, "fixed"), finding(2, "fixed"), finding(3, "open", "P2")], lock, 0), undefined, "a P2 is not sent");
+  assert.equal(anotherPass(before, [finding(1, "fixed"), finding(2, "fixed"), finding(3, "open")], lock, 3), undefined, "progress or not, three passes in a row is the cap");
 });
 
 test("build: Esc mid-review keeps the green gate, writes no review, and the next pb_done reruns only the review", async () => {

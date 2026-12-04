@@ -395,24 +395,45 @@ test("flow: the locked command selects the locked tests, and its package script 
   assert.match(t.lastPost(), /changed or missing: package.json/);
 });
 
-test("flow: a red gate goes back to the builder with every failure, and pauses after maxAttempts", async () => {
+test("flow: a red gate goes back to the builder with every failure, and the build pauses once maxAttempts gates get no further", async () => {
   const t = setup({ config: { maxAttempts: 2, commands: { ".": { format: null, build: null, test: "node -e \"process.exit(3)\"", lint: null, analyzers: [] } } } });
   const replies: string[] = [];
   await planAndLock(t, async (text, tool) => {
     if (!text.startsWith("[pb:build")) return;
-    for (let i = 0; i < 3; i++) {
+    for (let i = 0; i < 4; i++) {
       const r = await tool("pb_done", {});
       replies.push(r.text);
       if (r.terminate) break;
     }
   });
-  assert.match(replies[0], /Gate: RED — 2 problems \(attempt 1 of 2\)/);
+  assert.match(replies[0], /Gate: RED — 2 problems\n/, "the first red gate is the builder's first try: nothing to compare it with");
   assert.match(replies[0], /locked tests `node acceptance\/order.mjs`/);
   assert.match(replies[0], /tests `node -e "process.exit\(3\)"`/);
-  assert.match(replies[1], /still red after 2 attempts/);
-  assert.equal(replies.length, 2, "the second red stopped the run");
+  assert.match(replies[1], /Gate: RED — 2 problems \(1 of 2 gates without progress\)/);
+  assert.match(replies[2], /2 gates in a row got no further: the build pauses for the human/);
+  assert.equal(replies.length, 3, "the second gate without progress stopped the run");
   assert.match(t.lastPost(), /The build pauses for you/);
   assert.equal(t.instructions.filter((i) => i.startsWith("/pb:review")).length, 0);
+});
+
+test("flow: a build that keeps getting further never pauses for the human, however many red gates it takes", async () => {
+  process.env.MOCK_REVIEW = "[]";
+  const build = `node -e "process.exit(require('fs').existsSync('built.txt') ? 0 : 1)"`;
+  const t = setup({ config: { maxAttempts: 1, commands: { ".": { format: null, build, test: null, lint: null, analyzers: [] } } } });
+  const replies: string[] = [];
+  await planAndLock(t, async (text, tool) => {
+    if (!text.startsWith("[pb:build")) return;
+    replies.push((await tool("pb_done", {})).text); // the build fails: every later check is skipped
+    await tool("write", { path: "built.txt", content: "ok\n" });
+    replies.push((await tool("pb_done", {})).text); // it builds: the locked test runs and fails — further, not worse
+    await tool("write", { path: "src/order.mjs", content: CANCEL_IMPLEMENTATION });
+    replies.push((await tool("pb_done", {})).text);
+  });
+  assert.match(replies[0], /build `node -e/);
+  assert.match(replies[1], /locked tests `node acceptance\/order\.mjs`: failed/);
+  assert.doesNotMatch(replies.join("\n"), /pauses/, "two red gates with maxAttempts 1, and no pause: each got further");
+  assert.equal(t.state("order-cancel", "gate.json").last.ok, true);
+  delete process.env.MOCK_REVIEW;
 });
 
 test("flow: the planner's role is a system-prompt section while planning, gone in the build session", async () => {

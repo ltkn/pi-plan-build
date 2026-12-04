@@ -1,4 +1,4 @@
-words: 156
+words: 166
 
 The gate is green. The review of order-cancel found problems the tests don't show.
 
@@ -11,4 +11,4 @@ Fix these:
 
 Fix each one: for a bug, add a regression test wherever a test can cover it; for a gap, add the missing test. Never change a locked test to make a finding go away — if one is wrong, call pb_lock_change and carry on.
 
-When they are all handled, call pb_done again: pb runs the gate and a follow-up review of your fixes. One fix pass per build — if a finding is still open after that, pb stops for the human.
+When they are all handled, call pb_done again: pb runs the gate and a follow-up review of your fixes. pb sends another pass on its own while the open P0/P1 findings keep falling; when a pass leaves as many as it started with, pb stops for the human.

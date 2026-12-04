@@ -124,11 +124,12 @@ export function costLine(cwd: string, name: string, lock: Lock, nowMs = Date.now
   const reviews = since.filter((e) => e.type === "review" && e.change === name);
   const answering = asked.reduce((sum, e) => sum + msOf(e), 0);
   const granted = lock.requests.filter((r) => r.status === "granted").length;
+  const byReferee = lock.requests.filter((r) => r.status === "granted" && r.decidedBy === "referee").length;
   const parts = [
     asked.length ? `you were asked ${asked.length} time${asked.length === 1 ? "" : "s"} (${minutes(answering)} answering)` : "you were asked nothing",
     ...(planned >= 0 ? [`planning ${minutes(logTime(log[locked]) - logTime(log[planned]))}`] : []),
     `building ${minutes(nowMs - logTime(log[locked]))}${gates.length || reviews.length ? `, of which ${[gates.length ? `${gates.length} gate run${gates.length === 1 ? "" : "s"} ${minutes(gates.reduce((sum, e) => sum + msOf(e), 0))}` : "", reviews.length ? `${reviews.length} review${reviews.length === 1 ? "" : "s"} ${minutes(reviews.reduce((sum, e) => sum + msOf(e), 0))}` : ""].filter(Boolean).join(" and ")}` : ""}`,
-    ...(lock.requests.length ? [`${lock.requests.length} request${lock.requests.length === 1 ? "" : "s"} to change a locked test (${granted} granted)`] : []),
+    ...(lock.requests.length ? [`${lock.requests.length} request${lock.requests.length === 1 ? "" : "s"} to change a locked test (${granted} granted${byReferee ? `, ${byReferee} by the referee` : ""})`] : []),
   ];
   return `Cost: ${parts.join(" · ")}.`;
 }
@@ -162,6 +163,9 @@ export function finalReport(cwd: string, name: string, session: string | undefin
   if (review) lines.push("", review.findings.length ? `The review (${review.at}):` : "The review found nothing.", ...findingsReport(review.findings, review.followUp));
   if (unsent) lines.push("", `${unsent} open P0/P1 finding${unsent === 1 ? " was" : "s were"} not sent to the builder: \`/${cmd("build")}\` sends the next ones, ${MAX_FINDINGS_FOR_BUILDER} at most in one pass.`);
   if (lock.passingAtLock.length) lines.push("", `Locked while still passing: ${lock.passingAtLock.map(safeLine).join(", ")}.`);
+  const refereed = lock.requests.filter((r) => r.status === "granted" && r.decidedBy === "referee");
+  if (refereed.length)
+    lines.push("", `Changed without you — pb's referee judged ${refereed.length === 1 ? "this" : "each"} a repair to how a locked test runs, not to what it checks: ${refereed.map((r) => `${safeLine(r.path)} (${safeLine(r.ruling ?? "")})`).join("; ")}. The diff is in the change you commit.`);
   if (pending.length) lines.push("", `Lock-change requests nobody decided (no UI): ${pending.map((r) => `${safeLine(r.path)} — ${safeLine(r.reason)}`).join("; ")}. \`/${cmd("build")}\` asks again.`);
   if (gate.assumed?.length) lines.push("", `The builder assumed: ${gate.assumed.map(safeLine).join("; ")}.`);
   if (contract.length)

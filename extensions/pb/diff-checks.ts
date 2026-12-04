@@ -20,6 +20,9 @@ export const countTestCases = (content: string): number => content.match(TEST_CA
 /** Whether a file skips or disables one of its own cases. */
 export const hasSkippedCase = (content: string): boolean => (content.match(SKIP)?.length ?? 0) > 0;
 
+/** How many assertions a file holds, by the same rule. */
+export const countAssertions = (content: string): number => content.match(ASSERT)?.length ?? 0;
+
 const ONLY = /\b(?:it|test|describe)\.only\s*\(|\bf(?:it|describe)\s*\(/g;
 const ASSERT = /\bassert\w*\s*[(.\s]|\bexpect\s*\(|\.should\b|\bverify\s*\(|\bassertThat\s*\(/g;
 

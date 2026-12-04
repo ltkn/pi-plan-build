@@ -11,7 +11,7 @@
  */
 import { type Active, type Lock, type ReviewState, STATE_DIR, activeUnreadable, liveElsewhere, lockedFileOf, readActive, readGate, readLock, readReview } from "./change.ts";
 import { readConfig } from "./config.ts";
-import { type GateResult, humanOnly } from "./gate.ts";
+import { type GateResult, gatePaused, humanOnly } from "./gate.ts";
 import { currentVerdict, hasJudgedBaseline, openBlocking, sentOpen } from "./report.ts";
 import { cmd, roleOf } from "./session.ts";
 
@@ -67,7 +67,7 @@ export function whereNow(cwd: string, session: string | undefined): Where {
       ? step(name, "UNVERIFIED: its review stood on a red gate", `/${cmd("build")} has the builder call it done again, or /${cmd("review")} for a pass of your own`, cmd("build"), BUILD_EXAMPLE, held)
       : step(name, "UNVERIFIED: the gate is red", `/${cmd("build")} fixes the gate — a green one buys the review again`, cmd("build"), BUILD_EXAMPLE, held);
   if (!gate.last) return step(name, "locked, the gate hasn't run", `/${cmd("build")} builds it`, cmd("build"), undefined, held);
-  if (!gateOk) return whereGateRed(name, gate.last, gate.attempts, readConfig(cwd).config.maxAttempts, held);
+  if (!gateOk) return whereGateRed(name, gate.last, gate, readConfig(cwd).config.maxAttempts, held);
   return whereGreen(name, review, lock, held);
 }
 
@@ -78,11 +78,11 @@ function wherePlanning(active: Active, session: string | undefined): Where {
 }
 
 /** A red gate: only the human can settle what `humanOnly` names; then the attempts cap says whether the build went on. */
-function whereGateRed(name: string, last: GateResult, attempts: number, maxAttempts: number, held: boolean): Where {
+function whereGateRed(name: string, last: GateResult, gate: { attempts: number; reds?: number }, maxAttempts: number, held: boolean): Where {
   if (humanOnly(last).length)
     return step(name, "paused: the gate needs you", `put back what changed outside the change, then /${cmd("build")}`, cmd("build"), BUILD_EXAMPLE, held);
-  if (attempts >= maxAttempts)
-    return step(name, `paused: the gate is red after ${attempts} attempt${attempts === 1 ? "" : "s"}`, `/${cmd("check")} to see it, /${cmd("build")} to go on`, cmd("build"), BUILD_EXAMPLE, held);
+  if (gatePaused(gate, maxAttempts))
+    return step(name, gate.attempts >= maxAttempts ? `paused: ${gate.attempts} red gates got no further` : `paused: the gate has been red ${gate.reds} times in a row`, `/${cmd("check")} to see it, /${cmd("build")} to go on`, cmd("build"), BUILD_EXAMPLE, held);
   return step(name, "building", "the builder fixes the gate and calls pb_done again", cmd("build"), undefined, held);
 }
 

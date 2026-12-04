@@ -207,7 +207,7 @@ export function builderPrompt(o: { lock: Lock; brief: string; runs?: Record<stri
       : `- Your shell runs freely inside the change's repositories. pb asks the human before a command that writes to a locked file, pb's state (\`.pi/\`), another repository or a system beyond this machine; when refused, don't look for another way: name it at pb_done. ${scratchHint(o.temp, "the human")}`,
     "- Make the locked tests pass, and keep the project's own build, tests and lint green. Add your own tests where the change needs more than the acceptance tests prove.",
     "- Edit an existing file with `edit`: pb refuses a `write` that rewrites an existing file of more than 200 lines.",
-    "- A locked test you believe is wrong: call pb_lock_change with the test, its new content and why, then carry on with the rest. The human decides when you call pb_done. Never work around a locked test.",
+    "- A locked test you believe is wrong: call pb_lock_change with the test, its new content and why, then carry on with the rest. pb decides it when you call pb_done: a fresh referee grants a repair to how the test runs (a path, an import, a setup step) as long as every check stays, and a change to what it checks goes to the human. Never work around a locked test.",
     "- Don't ask questions: take the sensible reading, and name what you assumed when you call pb_done.",
     "- pb_done is how the whole suite runs: pb formats, builds, runs the locked tests, the project's tests, lint, analyzers and its own checks, and sends every failure back at once. A red gate is an ordinary step, not a mistake to avoid; its attempt limit is only there to stop a build that loops. So call pb_done as soon as you believe the change works, and don't run the full suite yourself first: that only runs it twice. Run a single test yourself when you need its output while you work on it.",
     ...(o.lastGate ? ["", `The last gate, from before this session:\n${o.lastGate}`] : []),
@@ -216,8 +216,18 @@ export function builderPrompt(o: { lock: Lock; brief: string; runs?: Record<stri
 }
 
 /** What pb_done answers with when the review left work for the builder: the hand-off, in the tool result. */
-export function findingsTask(o: { name: string; findings: Finding[]; rest: number }): string {
-  return [`The gate is green. The review of ${o.name} found problems the tests don't show.`, "", findingsList(o.findings, o.rest, "Fix these"), "", FIX_INSTRUCTION, "", "When they are all handled, call pb_done again: pb runs the gate and a follow-up review of your fixes. One fix pass per build — if a finding is still open after that, pb stops for the human."].join("\n");
+export function findingsTask(o: { name: string; findings: Finding[]; rest: number; progress?: { before: number; after: number } }): string {
+  return [
+    o.progress
+      ? `The gate is green, and the follow-up review of ${o.name} found your fixes made progress: ${o.progress.after} of the ${o.progress.before} open P0/P1 findings are left (any the fixes caused included). pb sends this pass on its own.`
+      : `The gate is green. The review of ${o.name} found problems the tests don't show.`,
+    "",
+    findingsList(o.findings, o.rest, "Fix these"),
+    "",
+    FIX_INSTRUCTION,
+    "",
+    "When they are all handled, call pb_done again: pb runs the gate and a follow-up review of your fixes. pb sends another pass on its own while the open P0/P1 findings keep falling; when a pass leaves as many as it started with, pb stops for the human.",
+  ].join("\n");
 }
 
 /** Where the build stands, for a session that has just lost its own history. */
@@ -352,6 +362,38 @@ export function followUpBrief(o: {
     "```",
   ].join("\n");
 }
+
+export const REFEREE_SYSTEM = `You are a REFEREE in a fresh context. The human agreed a contract before the build: a brief and locked acceptance tests. The builder asks to change one locked test, and you rule on that change alone.
+
+It is a REPAIR when it changes only how the test runs — a path, an import, a class path or build flag, how a process is started or a fixture set up, a probe that could not compile, a harness bug — and every behaviour the old test checked is still checked, against the same expected outcome.
+
+It is a CONTRACT change in every other case: an expected value or message changed, an assertion removed, loosened or made conditional, a case dropped or no longer reached, an input changed so a check passes trivially, a behaviour the brief asks for no longer checked, or a new behaviour required. When in doubt, it is a contract change: the human decides those.
+
+The builder's reason is a claim, not evidence: rule on the diff and the brief. Read the code with read, grep, find and ls only when the diff can't be judged without it. Rule once with report_ruling, then stop.`;
+
+export function refereeBrief(o: { brief: string; path: string; locked: string; diff: string; reason: string }): string {
+  return [
+    "## Brief",
+    safeBlock(o.brief).trim(),
+    "",
+    `## The locked test: ${safeLine(o.path)}`,
+    "```",
+    o.locked,
+    "```",
+    "",
+    "## The change the builder asks for",
+    "```diff",
+    o.diff,
+    "```",
+    "",
+    "## The builder's reason (a claim to check, not evidence)",
+    safeBlock(o.reason).trim(),
+  ].join("\n");
+}
+
+export const REFEREE_PROMPT = "Rule on the change in the attached brief with report_ruling.";
+
+export const refereeFinalTurn = `Your step budget is spent. Make no more tool calls: rule now with report_ruling. When you can't tell, the ruling is contract.`;
 
 export const REVIEW_PROMPT = "Review the change in the attached brief, then report with the report tool it names.";
 

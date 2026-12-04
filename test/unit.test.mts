@@ -6,6 +6,7 @@ import * as path from "node:path";
 import { test } from "node:test";
 import { TEXT_LIMITS, buildAuthority, changeDir, forgetLiveSession, humanAuthority, liveElsewhere, markLiveSession, readActive, readGate, readLock, readReview, sha256, writeGate, writeLock, writeReview } from "../extensions/pb/change.ts";
 import { gateWorkspaceRoot } from "../extensions/pb/gate-workspace.ts";
+import { type GateResult, RED_GATES_CAP, gatePaused, gateProgress, gotFurther } from "../extensions/pb/gate.ts";
 import { argvCommand, runCommand, shellCommand } from "../extensions/pb/command.ts";
 import { commitMessageFor, readCommitEditor, commitEditorText, FILES_MARKER } from "../extensions/pb/commit.ts";
 import { readConfig } from "../extensions/pb/config.ts";
@@ -333,6 +334,20 @@ test("review: the report tools state the bounds the review is stored with, and a
 
 test("sandbox: build tools may write their caches, never a catch-all cache folder where other tools keep code they run", () => {
   for (const dir of cacheDirs()) for (const broad of [".cache", "Library/Caches"]) assert.notEqual(dir, path.join(os.homedir(), broad), dir);
+});
+
+test("gate progress: getting further is reaching later checks, then fewer problems; breaking the build is never further", () => {
+  const at = (skipped: number, problems: number) => ({ skipped, problems });
+  assert.equal(gotFurther(at(3, 1), undefined), true, "nothing to beat");
+  assert.equal(gotFurther(at(0, 5), at(3, 1)), true, "the build passes and the tests run: further, though more problems show");
+  assert.equal(gotFurther(at(0, 4), at(0, 5)), true);
+  assert.equal(gotFurther(at(0, 5), at(0, 5)), false, "the same is no progress");
+  assert.equal(gotFurther(at(3, 1), at(0, 5)), false, "a build broken to hide the failing tests gets less far");
+  const red = (checks: { status: string; failures?: unknown[] }[]) => gateProgress({ checks, weakening: ["w"], blocking: [] } as unknown as GateResult);
+  assert.deepEqual(red([{ status: "failed", failures: [1, 2, 3] }, { status: "failed" }, { status: "skipped" }, { status: "passed" }]), at(1, 5), "each failing test counts, each other failed check once, plus weakening");
+  assert.equal(gatePaused({ attempts: 2 }, 3), false);
+  assert.equal(gatePaused({ attempts: 3 }, 3), true);
+  assert.equal(gatePaused({ attempts: 0, reds: RED_GATES_CAP }, 3), true, "the safety net under the progress rule");
 });
 
 test("report: the cost line counts the human's interruptions and where the time went, from pb's own log", () => {
