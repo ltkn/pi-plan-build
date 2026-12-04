@@ -3,7 +3,7 @@
  * what became of each finding, the lock-change requests, and the next step. The verdict is pb's, never a
  * model's: no PASS over a red gate, and no verdict from a review that never reported.
  */
-import { type Finding, type FollowUpResult, type Lock, type ReviewState, type Verdict, lockedFileOf, readGate, readLock, readReview } from "./change.ts";
+import { type Finding, type FollowUpResult, type Lock, type ReviewState, type Verdict, lockedFileOf, readGate, readLock, readLog, readReview } from "./change.ts";
 import { gateReport } from "./gate.ts";
 import { safeLine } from "./markdown.ts";
 import { nextStep, whereNow } from "./next.ts";
@@ -97,6 +97,42 @@ export const hasJudgedBaseline = (review: ReviewState | undefined): review is Re
 export const silenceOf = (prior: ReviewState | undefined, gateOk: boolean, at: string): ReviewState =>
   hasJudgedBaseline(prior) ? { ...prior, at, verdict: "NO VERDICT" } : { at, verdict: "NO VERDICT", gateOk, reviewedSnapshots: {}, findings: [] };
 
+/** A duration as a person reads it. */
+const minutes = (ms: number): string => {
+  const total = Math.round(ms / 60_000);
+  return total < 1 ? "under a minute" : total < 120 ? `${total} min` : `${Math.floor(total / 60)} h ${String(total % 60).padStart(2, "0")} min`;
+};
+
+const logTime = (entry: Record<string, unknown>): number => Date.parse(`${String(entry.at).replace(" ", "T")}Z`);
+const msOf = (entry: Record<string, unknown>): number => (typeof entry.ms === "number" && Number.isFinite(entry.ms) && entry.ms >= 0 ? entry.ms : 0);
+
+/**
+ * What a change cost, from pb's own log: how often the human was interrupted and how long they took to answer
+ * (a dialog they asked for is not an interruption), and where the time went — planning, building, and of the
+ * building the gate's runs and the reviews. Counted from the planning that led to this lock; undefined without one.
+ */
+export function costLine(cwd: string, name: string, lock: Lock, nowMs = Date.now()): string | undefined {
+  const log = readLog(cwd);
+  let locked = log.length - 1;
+  while (locked >= 0 && !(log[locked].type === "lock" && log[locked].change === name)) locked--;
+  if (locked < 0) return undefined;
+  let planned = locked;
+  while (planned >= 0 && log[planned].type !== "plan") planned--;
+  const since = log.slice(planned >= 0 ? planned : locked);
+  const asked = since.filter((e) => e.type === "asked" && e.requested !== true && (e.change === undefined || e.change === name));
+  const gates = since.filter((e) => e.type === "gate" && e.change === name);
+  const reviews = since.filter((e) => e.type === "review" && e.change === name);
+  const answering = asked.reduce((sum, e) => sum + msOf(e), 0);
+  const granted = lock.requests.filter((r) => r.status === "granted").length;
+  const parts = [
+    asked.length ? `you were asked ${asked.length} time${asked.length === 1 ? "" : "s"} (${minutes(answering)} answering)` : "you were asked nothing",
+    ...(planned >= 0 ? [`planning ${minutes(logTime(log[locked]) - logTime(log[planned]))}`] : []),
+    `building ${minutes(nowMs - logTime(log[locked]))}${gates.length || reviews.length ? `, of which ${[gates.length ? `${gates.length} gate run${gates.length === 1 ? "" : "s"} ${minutes(gates.reduce((sum, e) => sum + msOf(e), 0))}` : "", reviews.length ? `${reviews.length} review${reviews.length === 1 ? "" : "s"} ${minutes(reviews.reduce((sum, e) => sum + msOf(e), 0))}` : ""].filter(Boolean).join(" and ")}` : ""}`,
+    ...(lock.requests.length ? [`${lock.requests.length} request${lock.requests.length === 1 ? "" : "s"} to change a locked test (${granted} granted)`] : []),
+  ];
+  return `Cost: ${parts.join(" · ")}.`;
+}
+
 export function finalReport(cwd: string, name: string, session: string | undefined): string {
   const lock = readLock(cwd, name);
   if (!lock) return `**pb · ${name}**: its lock is missing.`;
@@ -130,6 +166,8 @@ export function finalReport(cwd: string, name: string, session: string | undefin
   if (gate.assumed?.length) lines.push("", `The builder assumed: ${gate.assumed.map(safeLine).join("; ")}.`);
   if (contract.length)
     lines.push("", `Your call — ${contract.length === 1 ? "this finding questions" : "these findings question"} the locked contract: ${contract.map((f) => `${f.id} (${safeLine(f.file ?? "")})`).join(", ")}. If you agree, \`/${cmd("build")}\` has the builder propose the change to the locked file with pb_lock_change, and you decide it; if not, the contract stands.`);
+  const cost = costLine(cwd, name, lock);
+  if (cost) lines.push("", cost);
   // The same derivation the footer and /pb:status read, so a report, a status line and the line under your
   // prompt never disagree about what to do next.
   lines.push("", `Next: ${nextStep(whereNow(cwd, session))}.`);

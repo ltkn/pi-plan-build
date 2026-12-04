@@ -334,7 +334,7 @@ export function registerPlan(pi: ExtensionAPI) {
       if (!what && hasRole(active, session, "planning")) return ctx.ui.notify(`This session is already planning: /${cmd("plan")} off leaves it.`, "info");
       if (active?.name) {
         if (!ctx.hasUI) return ctx.ui.notify(`${active.name} is still active: commit it with /${cmd("commit")} first.`, "warning");
-        const ok = await askConfirm(ctx, { title: `Start a new plan?`, message: `${active.name} is still active. A new plan leaves its files as they are, and pb stops tracking it.`, body: "asks whether to start a new plan", change: active.name });
+        const ok = await askConfirm(ctx, { title: `Start a new plan?`, message: `${active.name} is still active. A new plan leaves its files as they are, and pb stops tracking it.`, body: "asks whether to start a new plan", change: active.name, requested: true });
         if (!ok) return;
         // The abandoned change keeps its files and its warm gate copy has no build left to speed up.
         removeGateWorkspace(ctx.cwd, active.name);
@@ -349,6 +349,7 @@ export function registerPlan(pi: ExtensionAPI) {
       }));
       markLiveSession(session);
       discardStagedLock(active?.planning);
+      appendLog(ctx.cwd, { type: "plan", ...(what ? {} : { resumed: true }) });
       writeActive(ctx.cwd, { planning: session, pid: process.pid, since: now(), ...(planningSnapshot ? { planningSnapshot } : {}), planningTrees, lockRounds: 0 }, humanAuthority(session));
       await applyPlannerModel(pi, ctx, config.planner);
       // With no argument the conversation so far is the plan's start: the planner's role joins the next turn.

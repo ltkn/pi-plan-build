@@ -209,7 +209,7 @@ export function builderPrompt(o: { lock: Lock; brief: string; runs?: Record<stri
     "- Edit an existing file with `edit`: pb refuses a `write` that rewrites an existing file of more than 200 lines.",
     "- A locked test you believe is wrong: call pb_lock_change with the test, its new content and why, then carry on with the rest. The human decides when you call pb_done. Never work around a locked test.",
     "- Don't ask questions: take the sensible reading, and name what you assumed when you call pb_done.",
-    "- When you believe it's done, call pb_done. pb formats, builds, runs the tests, lint, analyzers and its own checks, and sends every failure back at once, so don't run the full suite yourself first.",
+    "- pb_done is how the whole suite runs: pb formats, builds, runs the locked tests, the project's tests, lint, analyzers and its own checks, and sends every failure back at once. A red gate is an ordinary step, not a mistake to avoid; its attempt limit is only there to stop a build that loops. So call pb_done as soon as you believe the change works, and don't run the full suite yourself first: that only runs it twice. Run a single test yourself when you need its output while you work on it.",
     ...(o.lastGate ? ["", `The last gate, from before this session:\n${o.lastGate}`] : []),
     ...(o.extra?.trim() ? [extraBlock(o.extra)] : []),
   ].join("\n");

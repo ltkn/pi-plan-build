@@ -85,7 +85,7 @@ export function registerCommit(pi: ExtensionAPI) {
       }
       const nonce = randomUUID();
       // The human opened /pb:commit themselves: no ping for an editor they are already looking at.
-      const edited = await askEditor(ctx, { title: `Commit: edit the message, delete a file's line to leave it out`, prefill: commitEditorText(message, files, nonce), body: "asks you to confirm the commit", change: change?.name, silent: true });
+      const edited = await askEditor(ctx, { title: `Commit: edit the message, delete a file's line to leave it out`, prefill: commitEditorText(message, files, nonce), body: "asks you to confirm the commit", change: change?.name, silent: true, requested: true });
       const chosen = edited === undefined ? undefined : readCommitEditor(edited, files, nonce);
       if (chosen?.invalid) return ctx.ui.notify(chosen.invalid, "warning");
       if (!chosen?.message) return ctx.ui.notify("Not committed.", "info");

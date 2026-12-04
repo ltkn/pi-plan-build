@@ -4,6 +4,7 @@
  * and no ping, and a question answered from `Decisions` memory never reaches this module.
  */
 import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
+import { appendLog } from "./change.ts";
 import { readConfig } from "./config.ts";
 import { notifyDesktop } from "./notify.ts";
 
@@ -14,6 +15,11 @@ interface Question {
   change?: string;
   /** The commit editor is opened by the human's own command: they are already looking. */
   silent?: boolean;
+  /**
+   * The human asked for this dialog (the commit editor, the whole of a change they chose to read, a confirmation of
+   * their own command): it is not an interruption, and the change's cost line doesn't count it as one.
+   */
+  requested?: boolean;
 }
 
 export interface SelectQuestion extends Question {
@@ -49,10 +55,21 @@ async function put(ctx: ExtensionContext, q: Asked): Promise<string | boolean | 
       // A notification that can't be read or sent is not a reason to withhold the question itself.
     }
   }
-  if (q.method === "select") return ctx.ui.select(q.title, q.options);
-  if (q.method === "confirm") return ctx.ui.confirm(q.title, q.message);
-  if (q.method === "input") return ctx.ui.input(q.title, q.placeholder);
-  return ctx.ui.editor(q.title, q.prefill);
+  const started = Date.now();
+  try {
+    if (q.method === "select") return await ctx.ui.select(q.title, q.options);
+    if (q.method === "confirm") return await ctx.ui.confirm(q.title, q.message);
+    if (q.method === "input") return await ctx.ui.input(q.title, q.placeholder);
+    return await ctx.ui.editor(q.title, q.prefill);
+  } finally {
+    // Every time the human was interrupted, and for how long: the change's cost line counts these. pb's reason, never
+    // the dialog's text, which may hold a command.
+    try {
+      appendLog(ctx.cwd, { type: "asked", ...(q.change ? { change: q.change } : {}), body: q.body, ms: Date.now() - started, ...(q.requested ? { requested: true } : {}) });
+    } catch {
+      // A log that can't be written is not a reason to lose the answer.
+    }
+  }
 }
 
 /** A selector, after a notification unless the question is silent. */

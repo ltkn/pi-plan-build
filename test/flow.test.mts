@@ -35,6 +35,30 @@ test("flow: an agreed plan locks red tests, builds in a fresh session, goes gree
   assert.equal(t.confirmTitles.length + t.selectTitles.length, 0, "nobody was asked anything");
 });
 
+test("flow: the final report says what the change cost: each interruption, planning, the gate's runs and the review", withoutSandbox(async () => {
+  process.env.MOCK_REVIEW = "[]";
+  const t = setup();
+  t.answers.select.push("Refuse");
+  t.agent.script = async (text, tool) => {
+    if (text.startsWith("[pb:plan]")) {
+      await tool("bash", { command: "echo x > src/order.mjs" });
+      await lockAndConfirm(tool);
+    }
+    if (text.startsWith("[pb:build")) {
+      await tool("write", { path: "src/order.mjs", content: CANCEL_IMPLEMENTATION });
+      await tool("pb_done", {});
+    }
+  };
+  await t.run("plan", "cancel orders");
+  assert.match(t.lastPost(), /\nCost: you were asked 1 time \(under a minute answering\) · planning under a minute · building under a minute, of which 1 gate run under a minute and 1 review under a minute\.\n/);
+  const asked = fs.readFileSync(path.join(t.repo, ".pi/pb/log.jsonl"), "utf8").split("\n").filter((l) => l.includes('"asked"'));
+  assert.equal(asked.length, 1);
+  assert.doesNotMatch(asked[0], /echo x/, "the log holds pb's reason, never the command's text");
+  const gate = JSON.parse(fs.readFileSync(path.join(t.repo, ".pi/pb/log.jsonl"), "utf8").split("\n").find((l) => l.includes('"type":"gate"'))!);
+  assert.ok(typeof gate.ms === "number" && gate.ms > 0, "the gate's own time is recorded");
+  delete process.env.MOCK_REVIEW;
+}));
+
 test("flow: a test that already passes goes back to the planner, and nothing it wrote stays", async () => {
   const t = setup();
   const passing = LOCK({ tests: [{ path: "acceptance/order.mjs", content: "console.log('ok');\n" }] });

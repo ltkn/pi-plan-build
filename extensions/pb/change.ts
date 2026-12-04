@@ -542,6 +542,37 @@ export function liveElsewhere(active: Active, session: string | undefined): bool
   return fs.existsSync(file) && processAlive(active.pid);
 }
 
+/** How much of the log is read back: the end of it, where the current change's entries are. */
+const LOG_TAIL_BYTES = 4 * 1024 * 1024;
+
+/** The log's entries, oldest first, from its last few megabytes; a line that isn't a JSON object is skipped. */
+export function readLog(cwd: string): Record<string, unknown>[] {
+  const file = path.join(stateDir(cwd), "log.jsonl");
+  let text: string;
+  try {
+    const size = fs.statSync(file).size;
+    const fd = fs.openSync(file, "r");
+    try {
+      const length = Math.min(size, LOG_TAIL_BYTES);
+      const buffer = Buffer.alloc(length);
+      fs.readSync(fd, buffer, 0, length, size - length);
+      text = buffer.toString("utf8");
+    } finally {
+      fs.closeSync(fd);
+    }
+  } catch {
+    return [];
+  }
+  return text.split("\n").flatMap((line) => {
+    try {
+      const entry: unknown = JSON.parse(line);
+      return isRecord(entry) && isString(entry.at) ? [entry] : [];
+    } catch {
+      return [];
+    }
+  });
+}
+
 export function appendLog(cwd: string, entry: Record<string, unknown>): void {
   fs.mkdirSync(stateDir(cwd), { recursive: true });
   fs.appendFileSync(path.join(stateDir(cwd), "log.jsonl"), `${JSON.stringify({ at: now(), ...entry })}\n`);

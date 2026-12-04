@@ -309,7 +309,16 @@ export function registerBuild(pi: ExtensionAPI) {
       }
       // The gate's own line while it runs; the where line comes back when it ends.
       const progress = progressOrWhere(ctx);
-      const gate = (forLock: Lock) => runGate({ cwd: ctx.cwd, config, repos: changeRepos(ctx.cwd, forLock), lock: forLock, brief: change.brief, format: true, signal, onProgress: (t) => progress(`gate · ${t}`) });
+      // The gate's own time, every run of it in this call, for the change's cost line (`costLine`, report.ts).
+      let gateMs = 0;
+      const gate = async (forLock: Lock) => {
+        const started = Date.now();
+        try {
+          return await runGate({ cwd: ctx.cwd, config, repos: changeRepos(ctx.cwd, forLock), lock: forLock, brief: change.brief, format: true, signal, onProgress: (t) => progress(`gate · ${t}`) });
+        } finally {
+          gateMs += Date.now() - started;
+        }
+      };
       // A green gate that already judged these exact bytes is this tree's gate: pb spends a suite once per tree,
       // so a review the human interrupted costs the review again and not the whole build.
       const recorded = readGate(ctx.cwd, change.name).last;
@@ -342,7 +351,7 @@ export function registerBuild(pi: ExtensionAPI) {
         ...(result.ok && !reused ? { greens: [...fresh.greens, { at: result.at, snapshots: result.snapshots }].slice(-GREENS_KEPT) } : {}),
         ...(assumed ? { assumed: [...(fresh.assumed ?? []), assumed] } : {}),
       }, buildAuthority(ownBuild(ctx).active, sessionOf(ctx)));
-      if (!reused) appendLog(ctx.cwd, { type: "gate", change: change.name, ok: result.ok, attempt: attempts, failed: result.checks.filter((c) => c.status === "failed").length + result.weakening.length + result.blocking.length });
+      if (!reused) appendLog(ctx.cwd, { type: "gate", change: change.name, ok: result.ok, attempt: attempts, failed: result.checks.filter((c) => c.status === "failed").length + result.weakening.length + result.blocking.length, ms: gateMs });
       const report = gateReport(result, { attempt: attempts, maxAttempts: config.maxAttempts });
       if (needsHuman.length) {
         post(pi, `**pb · ${change.name}: the gate needs you.** The build pauses: the builder can't settle this.\n\n${needsHuman.map((n) => `- ${safeLine(n)}`).join("\n")}\n\n${report}\n\nNext: put back what shouldn't have changed (\`/${cmd("undo")}\` or git), then \`/${cmd("build")}\`; with a UI, pb_done asks you what to do with a repository or test script that changed.`);
@@ -574,14 +583,16 @@ async function askLockChange(ctx: ExtensionContext, lock: Lock, r: LockChangeReq
     ...diff.slice(0, DIALOG_DIFF_LINES),
     ...(hidden > 0 || shortReason !== reason ? ["", `… ${hidden > 0 ? `${hidden} more diff line${hidden === 1 ? "" : "s"}` : "the rest of the reason"}: "${SHOW_WHOLE}" shows everything`] : []),
   ].join("\n");
-  for (;;) {
-    const choice = await askSelect(ctx, { title, options: [GRANT, REFUSE_CHANGE, SHOW_WHOLE], body: `asks to change the locked file ${safeLine(r.path)}`, change: lock.name });
+  for (let shown = false; ; shown = true) {
+    // Asked again after the human chose to read the whole change: the same question, not a new interruption.
+    const choice = await askSelect(ctx, { title, options: [GRANT, REFUSE_CHANGE, SHOW_WHOLE], body: `asks to change the locked file ${safeLine(r.path)}`, change: lock.name, ...(shown ? { requested: true } : {}) });
     if (choice !== SHOW_WHOLE) return choice;
     await askEditor(ctx, {
       title: `The requested change to ${safeLine(r.path)} — read only: closing the editor changes nothing`,
       prefill: [`The builder says:\n${safeBlock(r.reason).trim()}`, "", `The diff from the locked file:\n${diff.join("\n")}`, "", `The new file whole (${r.content.length} characters, sha256 ${sha256(r.content)}):\n${r.content}`].join("\n"),
       body: "shows a requested change to a locked file",
       silent: true,
+      requested: true,
     });
   }
 }

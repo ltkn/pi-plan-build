@@ -13,7 +13,7 @@ import { askConfirm, askEditor, askInput, askSelect } from "../extensions/pb/ask
 import { safeBlock, safeLine, scrubSecrets } from "../extensions/pb/markdown.ts";
 import { channelFor, clean, setNotifySink } from "../extensions/pb/notify.ts";
 import { describeLockedTest, lockedTestCommand, testTitles, testTitlesOf } from "../extensions/pb/test-spec.ts";
-import { currentVerdict, findingsForBuilder, verdictOf } from "../extensions/pb/report.ts";
+import { costLine, currentVerdict, findingsForBuilder, verdictOf } from "../extensions/pb/report.ts";
 import { parseFindings } from "../extensions/pb/review.ts";
 import { findingsSchema, followUpSchema } from "../extensions/pb/review-tools.ts";
 import { builderPrompt } from "../extensions/pb/prompts.ts";
@@ -333,6 +333,30 @@ test("review: the report tools state the bounds the review is stored with, and a
 
 test("sandbox: build tools may write their caches, never a catch-all cache folder where other tools keep code they run", () => {
   for (const dir of cacheDirs()) for (const broad of [".cache", "Library/Caches"]) assert.notEqual(dir, path.join(os.homedir(), broad), dir);
+});
+
+test("report: the cost line counts the human's interruptions and where the time went, from pb's own log", () => {
+  const root = tempDir("pb-cost-");
+  const entries = [
+    { at: "2026-12-04 09:00:00", type: "lock", change: "older-change" },
+    { at: "2026-12-04 10:00:00", type: "plan" },
+    { at: "2026-12-04 10:20:00", type: "asked", body: "wants to run a command: a push", ms: 90_000 },
+    { at: "2026-12-04 11:15:00", type: "lock", change: "order-cancel" },
+    { at: "2026-12-04 11:40:00", type: "asked", change: "order-cancel", body: "asks to change the locked file x", ms: 150_000 },
+    { at: "2026-12-04 11:41:00", type: "asked", change: "order-cancel", body: "shows a requested change to a locked file", ms: 400_000, requested: true },
+    { at: "2026-12-04 11:42:00", type: "asked", change: "another-change", body: "not this change's", ms: 999_000 },
+    { at: "2026-12-04 12:00:00", type: "gate", change: "order-cancel", ok: false, ms: 300_000 },
+    { at: "2026-12-04 12:30:00", type: "gate", change: "order-cancel", ok: true, ms: 420_000 },
+    { at: "2026-12-04 12:45:00", type: "review", change: "order-cancel", mode: "full", ms: 750_000 },
+  ];
+  fs.mkdirSync(path.join(root, ".pi/pb"), { recursive: true });
+  fs.writeFileSync(path.join(root, ".pi/pb/log.jsonl"), `${entries.map((e) => JSON.stringify(e)).join("\n")}\nnot json\n`);
+  const lock = { requests: [{ status: "granted" }, { status: "refused" }] } as unknown as Lock;
+  assert.equal(
+    costLine(root, "order-cancel", lock, Date.parse("2026-12-04T13:00:00Z")),
+    "Cost: you were asked 2 times (4 min answering) · planning 75 min · building 105 min, of which 2 gate runs 12 min and 1 review 13 min · 2 requests to change a locked test (1 granted).",
+  );
+  assert.equal(costLine(root, "never-locked", lock), undefined);
 });
 
 test("shell rules: inside an OS sandbox no write target is a question; what a sandbox can't contain still is", () => {
