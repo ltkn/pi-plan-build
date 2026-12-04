@@ -95,6 +95,86 @@ function shellCommands(command: string): ShellCommand[] {
   return out;
 }
 
+/**
+ * The command with the body of every quoted heredoc (`<<'EOF'`, `<<"EOF"`, `<<\EOF`) taken out: bash hands such a
+ * body to the command as data, never expanding or running it, so its lines are not commands — a Python script fed
+ * to `python3 -` is Python. The operator and the command that reads the body stay, so `bash <<'EOF'` is still a
+ * script piped into a shell. Where any of it can't be read for certain, the command comes back as written and every
+ * line is read as a command: an unquoted heredoc (its body expands, and `$(…)` in it runs), a `<<` inside quotes or
+ * after a comment's `#`, `$'…'`, a body without its closing line.
+ */
+export function withoutQuotedHeredocBodies(command: string): string {
+  if (!command.includes("<<") || command.includes("$'")) return command;
+  let out = "";
+  let quote: string | undefined;
+  let wordStart = true;
+  let pending: { delimiter: string; tabs: boolean }[] = [];
+  for (let i = 0; i < command.length; i++) {
+    const c = command[i];
+    const startsWord = wordStart;
+    wordStart = /\s/.test(c) || ";&|()".includes(c);
+    if (quote === "'") {
+      out += c;
+      if (c === "'") quote = undefined;
+      continue;
+    }
+    if (c === "\\") {
+      out += command.slice(i, i + 2);
+      i++;
+      continue;
+    }
+    if (c === "<" && command[i + 1] === "<" && command[i + 2] !== "<" && command[i - 1] !== "<") {
+      if (quote) return command;
+      let at = i + 2;
+      const tabs = command[at] === "-";
+      if (tabs) at++;
+      while (command[at] === " " || command[at] === "\t") at++;
+      let delimiter = "";
+      let quoted = false;
+      let inner: string | undefined;
+      for (; at < command.length; at++) {
+        const d = command[at];
+        if (inner) {
+          if (d === inner) inner = undefined;
+          else delimiter += d;
+        } else if (d === "'" || d === '"') {
+          inner = d;
+          quoted = true;
+        } else if (d === "\\") {
+          quoted = true;
+          delimiter += command[++at] ?? "";
+        } else if (/[\s;&|<>()]/.test(d)) break;
+        else delimiter += d;
+      }
+      if (inner || !quoted || !delimiter || /[$`]/.test(delimiter)) return command;
+      pending.push({ delimiter, tabs });
+      out += command.slice(i, at);
+      i = at - 1;
+      continue;
+    }
+    if (quote !== '"' && c === "#" && startsWord) return command;
+    out += c;
+    if (quote === '"') {
+      if (c === '"') quote = undefined;
+    } else if (c === "'" || c === '"') quote = c;
+    else if (c === "\n" && pending.length) {
+      // The bodies follow this line, one after another, each up to a line that is its delimiter alone.
+      let next = i + 1;
+      for (const heredoc of pending)
+        for (;;) {
+          if (next >= command.length) return command;
+          const end = command.indexOf("\n", next);
+          const line = command.slice(next, end < 0 ? command.length : end);
+          next = end < 0 ? command.length : end + 1;
+          if ((heredoc.tabs ? line.replace(/^\t+/, "") : line) === heredoc.delimiter) break;
+        }
+      pending = [];
+      i = next - 1;
+    }
+  }
+  return pending.length || quote ? command : out;
+}
+
 /** Deliberately cautious raw patterns for the planning shell, where a script can still do anything. */
 const HTTP_WRITE =
   /(?:^|[\s(`"'=])(?:[^\s(`"'=]*\/)?(?:curl|wget|xh|http|https)(?=\s|$)[\s\S]*?(?:\s-[A-Za-z]*X\s*(?:POST|PUT|PATCH|DELETE)\b|\s--request[=\s]+(?:POST|PUT|PATCH|DELETE)\b|\s(?:-[A-Za-z]*[dFT]|--data\S*|--json|--form\S*|--upload-file|--post-data|--post-file)(?=[\s=,'"@]|$)|\s--method[=\s]+(?:POST|PUT|PATCH|DELETE)\b|\s(?:POST|PUT|PATCH|DELETE)(?=\s|$))/i;
@@ -533,6 +613,20 @@ const rawAbsoluteFrom = (cwd: string | undefined, p: string, home: string | unde
   return cwd === undefined ? undefined : `${cwd}/${expanded}`;
 };
 
+/** A command's words without its redirections: each `<`/`>` run, and the word it points at. */
+function withoutRedirects(words: string[]): string[] {
+  const out: string[] = [];
+  for (let at = 0; at < words.length; at++) {
+    if (words[at] !== "<" && words[at] !== ">") {
+      out.push(words[at]);
+      continue;
+    }
+    while (words[at + 1] === "<" || words[at + 1] === ">") at++;
+    at++;
+  }
+  return out;
+}
+
 /**
  * Whether a shell command must be put to the human before it runs, and why; undefined runs it. Most commands run:
  * pipes, `&&`, heredocs, interpreters and the project's own scripts. The human is asked before a write to a system
@@ -542,10 +636,12 @@ const rawAbsoluteFrom = (cwd: string | undefined, p: string, home: string | unde
  */
 export function commandRisk(command: string, o: RiskContext): Risk | undefined {
   if (hasHiddenControl(command)) return { reason: "a command with hidden or control characters", needsLogins: false };
-  const remote = remoteWrite(command);
+  // A quoted heredoc's body is data: what the rules read is the command around it.
+  const readable = withoutQuotedHeredocBodies(command);
+  const remote = remoteWrite(readable);
   if (remote) return { reason: remote, needsLogins: true };
-  const parts = shellCommands(command);
-  const set = setInCommand(parts, command);
+  const parts = shellCommands(readable);
+  const set = setInCommand(parts, readable);
   // An unknown directory: set once a `cd` goes where pb can't follow, so every relative target after it is a question.
   let cwd: string | undefined = o.cwd;
   // An empty HOME names no home: bash opens the password database's entry, or the filesystem root for `~/x`. One
@@ -571,8 +667,9 @@ export function commandRisk(command: string, o: RiskContext): Risk | undefined {
         cwd = directoryMovedTo(args, { cwd, home, env, set, options: exe === "cd" ? MOVE_OPTIONS.cd : MOVE_OPTIONS.pushd });
         continue;
       }
-      // A shell reading its script from stdin (`curl … | sh`) runs code no line shows.
-      if (SHELLS.has(exe) && !args.some((a) => a === "-c" || !a.startsWith("-"))) return { reason: "a script piped into a shell", needsLogins: false };
+      // A shell reading its script from stdin (`curl … | sh`, `bash <<'EOF'`, `sh < x`) runs code no line shows. A
+      // redirection and its target are not a script file, so they are set aside before looking for one.
+      if (SHELLS.has(exe) && !withoutRedirects(args).some((a) => a === "-c" || !a.startsWith("-"))) return { reason: "a script piped into a shell", needsLogins: false };
       if (REMOTE_TOOLS.has(exe)) return { reason: `${exe}, which acts with your logins`, needsLogins: true };
       // A verb or method supplied by a variable or substitution (`git $x`, `curl -X $(…)`) could be a write.
       if ((exe === "git" || HTTP_CLIENTS.has(exe)) && (part.substitution || leafWords.some((w) => /[$`]/.test(w)))) return { reason: `${exe} with arguments pb can't read from the command's text`, needsLogins: true };

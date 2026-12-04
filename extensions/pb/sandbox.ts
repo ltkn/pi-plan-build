@@ -26,13 +26,18 @@ const darwinCacheDir = (): string[] => {
 };
 
 /**
- * Downloaded packages and build caches under the home folder, which a build or a test run writes without naming
- * them. Only the cache folders themselves, never the tool's home: `~/.gradle/init.d`, `~/.m2/settings.xml` or
- * `~/.cargo/config.toml` change what every later build runs, so they stay out of reach.
+ * Build caches under the home folder, which a build or a test run writes without naming them. Only the caches
+ * themselves, never a tool's home or a catch-all cache folder: `~/.gradle/init.d`, `~/.m2/settings.xml`,
+ * `~/.cargo/config.toml`, or the hook environments pre-commit keeps in `~/.cache/pre-commit`, run on the human's
+ * next build or commit outside any sandbox, so they stay out of reach. A package cache can still hold code a later
+ * build loads (a jar in `~/.m2/repository`): that is the price of letting builds fetch, and what AGENTS.md lists
+ * as a known gap.
  */
 const HOME_CACHES = [
-  ".cache", "Library/Caches", ".m2/repository", ".gradle/caches", ".gradle/wrapper", ".gradle/daemon", ".gradle/native", ".gradle/jdks",
-  ".npm/_cacache", ".npm/_logs", ".cargo/registry", ".cargo/git", "go/pkg/mod", ".bun/install/cache", ".nuget/packages", ".ivy2/cache", ".sbt/boot",
+  ".m2/repository", ".gradle/caches", ".gradle/wrapper", ".gradle/daemon", ".gradle/native", ".gradle/jdks", ".npm/_cacache", ".npm/_logs",
+  ".cargo/registry", ".cargo/git", "go/pkg/mod", ".bun/install/cache", ".nuget/packages", ".ivy2/cache", ".sbt/boot",
+  ".cache/go-build", "Library/Caches/go-build", ".cache/pip", "Library/Caches/pip", ".cache/node-gyp", "Library/Caches/node-gyp",
+  ".cache/yarn", "Library/Caches/Yarn", ".cache/pnpm", "Library/Caches/pnpm", ".cache/ms-playwright", "Library/Caches/ms-playwright",
 ];
 
 /** The cache folders a sandboxed command may write besides the folders its caller names; existing ones only. */

@@ -219,14 +219,28 @@ const decodeRepo = (x: unknown): RepoBase | undefined =>
 const decodeOther = (x: unknown): { name: string; tree: string } | undefined =>
   isRecord(x) && isRepoName(x.name) && isCommit(x.tree) ? { name: x.name, tree: x.tree } : undefined;
 
-/** The human must see everything they approve: a lock-change proposal is capped at what the dialog shows. */
-export const MAX_REQUEST_CHARS = 12_000;
+/**
+ * How long each piece of model-written text pb stores may be: one table, written into each tool's schema so the
+ * model knows the bound before it writes, checked again by the tool, and by the decoders on read-back. A bound
+ * keeps pb's state and dialogs finite; it is never a judgement on how much evidence is enough.
+ */
+export const TEXT_LIMITS = {
+  /** a locked test or fixture, at the lock and in a request to change one: what can be locked can be corrected */
+  lockedFile: 300_000,
+  /** why a locked file is wrong, shown with the request */
+  requestReason: 4_000,
+  findingTitle: 600,
+  findingDetail: 4_000,
+  findingFile: 300,
+  /** a follow-up review's reason for its answer on one finding */
+  followUpWhy: 1_000,
+} as const;
 
 const decodeRequest = (x: unknown): LockChangeRequest | undefined => {
   if (!isRecord(x) || typeof x.id !== "number" || !Number.isInteger(x.id) || x.id < 0) return undefined;
   if (!isShownPath(x.path) || !isString(x.reason) || !isString(x.content) || !isString(x.at)) return undefined;
-  if (x.reason.length > 1200 || hasHiddenControl(x.reason)) return undefined;
-  if (x.content.length > MAX_REQUEST_CHARS || hasHiddenControl(x.content)) return undefined;
+  if (x.reason.length > TEXT_LIMITS.requestReason || hasHiddenControl(x.reason)) return undefined;
+  if (x.content.length > TEXT_LIMITS.lockedFile || hasHiddenControl(x.content)) return undefined;
   const status = x.status;
   if (status !== "pending" && status !== "granted" && status !== "refused") return undefined;
   return { id: x.id, path: x.path, reason: x.reason, content: x.content, status, at: x.at };
@@ -377,9 +391,9 @@ const decodeFinding = (x: unknown): Finding | undefined => {
   if (!isRecord(x) || !isFindingId(x.id)) return undefined;
   if (!isPriority(x.priority) || !isKind(x.kind)) return undefined;
   if (x.status !== "open" && x.status !== "fixed") return undefined;
-  if (!isNonEmpty(x.title, 600) || !isNonEmpty(x.detail, 1200)) return undefined;
+  if (!isNonEmpty(x.title, TEXT_LIMITS.findingTitle) || !isNonEmpty(x.detail, TEXT_LIMITS.findingDetail)) return undefined;
   // A finding's file is what the reviewer named, shown as it reads; no path is ever built from it.
-  if (x.file !== undefined && !(isString(x.file) && x.file.length <= 300 && !hasHiddenControl(x.file))) return undefined;
+  if (x.file !== undefined && !(isString(x.file) && x.file.length <= TEXT_LIMITS.findingFile && !hasHiddenControl(x.file))) return undefined;
   if (x.line !== undefined && !(typeof x.line === "number" && Number.isInteger(x.line) && x.line > 0)) return undefined;
   return {
     id: x.id,
@@ -394,7 +408,7 @@ const decodeFinding = (x: unknown): Finding | undefined => {
 };
 
 const decodeFollowUpResult = (x: unknown): FollowUpResult | undefined =>
-  isRecord(x) && isFindingId(x.id) && typeof x.fixed === "boolean" && isNonEmpty(x.why, 400) && !hasHiddenControl(x.why)
+  isRecord(x) && isFindingId(x.id) && typeof x.fixed === "boolean" && isNonEmpty(x.why, TEXT_LIMITS.followUpWhy) && !hasHiddenControl(x.why)
     ? { id: x.id, fixed: x.fixed, why: x.why }
     : undefined;
 

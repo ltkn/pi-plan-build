@@ -8,12 +8,12 @@ import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import type { AgentToolResult, ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
-import { askConfirm, askSelect } from "./ask.ts";
-import { type Lock, type ReviewState, MAX_REQUEST_CHARS, appendLog, buildAuthority, changeDir, humanAuthority, liveElsewhere, markLiveSession, now, readActive, readGate, readLock, readReview, sha256, writeActive, writeGate, writeLock, writeReview } from "./change.ts";
+import { askEditor, askSelect } from "./ask.ts";
+import { type Lock, type LockChangeRequest, type ReviewState, TEXT_LIMITS, appendLog, buildAuthority, changeDir, humanAuthority, liveElsewhere, markLiveSession, now, readActive, readGate, readLock, readReview, sha256, writeActive, writeGate, writeLock, writeReview } from "./change.ts";
 import { type Config, readConfig } from "./config.ts";
 import { type GateResult, changedCommandInputs, gateJudgesTree, gateReport, humanOnly, runGate } from "./gate.ts";
 import { progressOrWhere, refreshWhere } from "./footer.ts";
-import { capText, safeLine } from "./markdown.ts";
+import { capText, safeBlock, safeLine } from "./markdown.ts";
 import { type BuildStage, builderPrompt, compactionSummary, findingsTask } from "./prompts.ts";
 import { finalReport, findingsForBuilder, hasJudgedBaseline, openBlocking, reviewJudged, sentOpen, silenceOf, verdictOf } from "./report.ts";
 import { mergeFollowUp, runReviewer } from "./review.ts";
@@ -23,7 +23,7 @@ import { cacheDirs, workingSandbox } from "./sandbox.ts";
 import { type Risk, type Sandbox, Decisions, EXECUTION_TOOLS, commandCap, commandRisk, hasHiddenControl, outsideRisk, sandboxCommand } from "./shell-rules.ts";
 import { stackCommands } from "./stack.ts";
 import { lockedTestCommand } from "./test-spec.ts";
-import { absolutePath, changedFiles, commitOfTree, liesWithin, locate, modelPath, parseShownPath, projectRepo, realLanding, relOfShown, repoByName, repoOfShown, resolveToolPath, shownPath, snapshot, tempRoots, treeId, treesUnchanged, writableIn } from "./workspace.ts";
+import { absolutePath, changedFiles, commitOfTree, liesWithin, locate, modelPath, parseShownPath, projectRepo, realLanding, relOfShown, repoByName, repoOfShown, resolveToolPath, shownPath, snapshot, tempRoots, textDiff, treeId, treesUnchanged, writableIn } from "./workspace.ts";
 
 /** Above this many lines, an existing file is edited, never rewritten whole: a rewrite costs minutes of decode and can drop what it didn't mean to touch. */
 const REWRITE_LINE_LIMIT = 200;
@@ -246,8 +246,8 @@ export function registerBuild(pi: ExtensionAPI) {
     description: "In a pb build: a locked acceptance test (or contract fixture) you believe is wrong. pb records the request and the human decides when you call pb_done; carry on with the rest meanwhile.",
     parameters: Type.Object({
       path: Type.String({ description: "the locked file, as the build's prompt lists it" }),
-      content: Type.String({ description: "its whole new content" }),
-      reason: Type.String({ description: "why the locked version is wrong, with the evidence" }),
+      content: Type.String({ minLength: 1, maxLength: TEXT_LIMITS.lockedFile, description: `its whole new content, at most ${TEXT_LIMITS.lockedFile} characters` }),
+      reason: Type.String({ minLength: 1, maxLength: TEXT_LIMITS.requestReason, description: `why the locked version is wrong, with the evidence, at most ${TEXT_LIMITS.requestReason} characters` }),
     }),
     async execute(_id, params, _signal, _onUpdate, ctx) {
       const change = ownBuild(ctx);
@@ -255,17 +255,22 @@ export function registerBuild(pi: ExtensionAPI) {
       const at = modelPath(ctx.cwd, params.path);
       const shown = at ? shownPath(at.repo.name, at.rel) : "";
       if (!lockedPaths(lock).has(shown)) throw new Error(`${safeLine(params.path).slice(0, 100)} is not a locked file of ${lock.name}.`);
+      // The schema states these bounds to the model; they are checked here too, on what pb would store.
       const reason = safeLine(params.reason);
       if (!reason) throw new Error("Say why the locked version is wrong.");
-      if (!params.content || params.content.length > MAX_REQUEST_CHARS) throw new Error(`content: 1 to ${MAX_REQUEST_CHARS} characters`);
+      if (reason.length > TEXT_LIMITS.requestReason) throw new Error(`reason: at most ${TEXT_LIMITS.requestReason} characters, ${reason.length} given. Keep it to the evidence; the content is unaffected.`);
+      if (!params.content || params.content.length > TEXT_LIMITS.lockedFile) throw new Error(`content: 1 to ${TEXT_LIMITS.lockedFile} characters, ${params.content.length} given.`);
       // The human approves the text they see; pb writes those exact bytes. Newlines, tabs and carriage
       // returns are code, but a control character that reorders or repaints the dialog would forge the grant.
       if (hasHiddenControl(params.content))
         throw new Error("content: no control characters other than newlines, tabs and carriage returns — the human must see exactly what pb writes");
       const id = Math.max(0, ...lock.requests.map((r) => r.id)) + 1;
-      writeLock(ctx.cwd, { ...lock, requests: [...lock.requests, { id, path: shown, reason, content: params.content, status: "pending", at: now() }] }, buildAuthority(change.active, sessionOf(ctx)));
-      appendLog(ctx.cwd, { type: "lock-change", change: lock.name, path: shown });
-      return text(`Recorded request ${id} for ${shown}. The human decides when you call pb_done; carry on with the rest.`);
+      // The human is asked once per file: a newer request for it replaces one still waiting, which they never saw.
+      const replaced = lock.requests.filter((r) => r.status === "pending" && r.path === shown).map((r) => r.id);
+      const requests = [...lock.requests.filter((r) => !replaced.includes(r.id)), { id, path: shown, reason, content: params.content, status: "pending" as const, at: now() }];
+      writeLock(ctx.cwd, { ...lock, requests }, buildAuthority(change.active, sessionOf(ctx)));
+      appendLog(ctx.cwd, { type: "lock-change", change: lock.name, path: shown, ...(replaced.length ? { replaced } : {}) });
+      return text(`Recorded request ${id} for ${shown}${replaced.length ? `, replacing request ${replaced.join(", ")}` : ""}. The human decides when you call pb_done; carry on with the rest.`);
     },
   });
 
@@ -520,6 +525,49 @@ async function settleWithHuman(ctx: ExtensionContext, lock: Lock, result: GateRe
   return next;
 }
 
+const GRANT = "Grant";
+const REFUSE_CHANGE = "Refuse";
+const SHOW_WHOLE = "Show the whole change";
+/** How much of a request the dialog itself shows; the rest is one choice away, in the editor. */
+const DIALOG_DIFF_LINES = 40;
+const DIALOG_REASON_CHARS = 400;
+
+/**
+ * One lock-change request put to the human as a short dialog: the start of the builder's reason and the diff from
+ * the locked file, not the whole new file. Whatever the dialog leaves out — the rest of the reason, the rest of the
+ * diff, the new file whole with its hash — is in the editor behind "Show the whole change", so a grant is never of
+ * bytes the human could not read. The locked file is the agreed contract, so the diff from it is the change asked for.
+ */
+async function askLockChange(ctx: ExtensionContext, lock: Lock, r: LockChangeRequest): Promise<string | undefined> {
+  const at = modelPath(ctx.cwd, r.path);
+  let locked = "";
+  try {
+    locked = at ? fs.readFileSync(absolutePath(at), "utf8") : "";
+  } catch {
+    // gone: the whole proposal is new lines
+  }
+  const diff = textDiff(locked, r.content).split("\n");
+  const reason = safeLine(r.reason);
+  const shortReason = reason.length > DIALOG_REASON_CHARS ? `${reason.slice(0, DIALOG_REASON_CHARS)}…` : reason;
+  const hidden = diff.length - DIALOG_DIFF_LINES;
+  const title = [
+    `Change the locked file ${safeLine(r.path)}? The builder says: ${shortReason}`,
+    "",
+    ...diff.slice(0, DIALOG_DIFF_LINES),
+    ...(hidden > 0 || shortReason !== reason ? ["", `… ${hidden > 0 ? `${hidden} more diff line${hidden === 1 ? "" : "s"}` : "the rest of the reason"}: "${SHOW_WHOLE}" shows everything`] : []),
+  ].join("\n");
+  for (;;) {
+    const choice = await askSelect(ctx, { title, options: [GRANT, REFUSE_CHANGE, SHOW_WHOLE], body: `asks to change the locked file ${safeLine(r.path)}`, change: lock.name });
+    if (choice !== SHOW_WHOLE) return choice;
+    await askEditor(ctx, {
+      title: `The requested change to ${safeLine(r.path)} — read only: closing the editor changes nothing`,
+      prefill: [`The builder says:\n${safeBlock(r.reason).trim()}`, "", `The diff from the locked file:\n${diff.join("\n")}`, "", `The new file whole (${r.content.length} characters, sha256 ${sha256(r.content)}):\n${r.content}`].join("\n"),
+      body: "shows a requested change to a locked file",
+      silent: true,
+    });
+  }
+}
+
 /**
  * The human grants or refuses each pending lock-change request; a granted one is written and re-locked. The
  * request is re-validated at apply time against the *current* lock (`lockedPaths`, fixture closure), the target
@@ -531,8 +579,7 @@ async function decideLockChanges(ctx: ExtensionContext, lock: Lock): Promise<Loc
   let tests = [...lock.tests];
   let fixtureFiles = [...lock.fixtureFiles];
   for (const r of requests.filter((x) => x.status === "pending")) {
-    const ok = await askConfirm(ctx, { title: `Change the locked file ${safeLine(r.path)}?`, message: `The builder says: ${safeLine(r.reason)}\n\nIts new content (${r.content.length} characters, ${sha256(r.content)}):\n${r.content}`, body: `asks to change the locked file ${safeLine(r.path)}`, change: lock.name });
-    if (!ok) { r.status = "refused"; continue; }
+    if ((await askLockChange(ctx, lock, r)) !== GRANT) { r.status = "refused"; continue; }
     // `lockedPaths` membership is re-checked on the write path, not only at `pb_lock_change` time.
     if (!lockedPaths(lock).has(r.path)) { r.status = "refused"; continue; }
     const fixture = lock.fixtures.find((f) => f.source === r.path || f.copies.includes(r.path));

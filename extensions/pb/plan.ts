@@ -8,8 +8,8 @@ import * as os from "node:os";
 import * as path from "node:path";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { askConfirm, askSelect } from "./ask.ts";
-import { type Active, type LockedFile, STATE_DIR, activeUnreadable, appendLog, changeDir, clearActive, humanAuthority, isLiveSession, liveElsewhere, markLiveSession, now, planningAuthority, processAlive, readActive, readLock, sha256, writeActive, writeBrief, writeJson, writeLock } from "./change.ts";
-import { argvCommand, runCommand, shellCommand } from "./command.ts";
+import { type Active, type LockedFile, STATE_DIR, TEXT_LIMITS, activeUnreadable, appendLog, changeDir, clearActive, humanAuthority, isLiveSession, liveElsewhere, markLiveSession, now, planningAuthority, processAlive, readActive, readLock, sha256, writeActive, writeBrief, writeJson, writeLock } from "./change.ts";
+import { argvCommand, outcomeOf, outputSummary, runCommand, shellCommand } from "./command.ts";
 import { readConfig } from "./config.ts";
 import { isTestPath } from "./diff-checks.ts";
 import { runTests } from "./gate.ts";
@@ -29,7 +29,6 @@ import { type Located, type Repo, PROJECT, absolutePath, changedFiles, locate, p
 
 const MAX_TEST_FILES = 12;
 const MAX_FIXTURES = 6;
-const MAX_FILE_CHARS = 300_000;
 const MAX_BRIEF_CHARS = 40_000;
 const MAX_RED_ROUNDS = 2;
 const RUN_IT = "Run it";
@@ -135,6 +134,17 @@ class Written {
   refresh() {
     this.files = this.files.map((f) => ({ file: f.file, sha256: sha256(fs.readFileSync(f.file)) }));
     this.save();
+  }
+
+  /** The files pb wrote whose bytes are no longer the ones it recorded (or that are gone). */
+  changed(): string[] {
+    return this.files.filter((f) => {
+      try {
+        return sha256(fs.readFileSync(f.file)) !== f.sha256;
+      } catch {
+        return true;
+      }
+    }).map((f) => f.file);
   }
 
   /** The lock went through: the files are the change's now. */
@@ -257,10 +267,45 @@ function stopPlanning(ctx: ExtensionContext) {
   if (!active?.planning && !active?.name) return ctx.ui.notify("Not planning: there is nothing to turn off.", "info");
   if (active.name) return ctx.ui.notify(`${active.name} is locked, so its plan is over: /${cmd("build")} builds it, /${cmd("commit")} ends it, or /${cmd("plan")} <what> starts another.`, "warning");
   if (liveElsewhere(active, sessionOf(ctx))) return ctx.ui.notify("The plan is being worked on in another session: turn it off there.", "warning");
+  discardStagedLock(active.planning);
   clearActive(ctx.cwd);
   appendLog(ctx.cwd, { type: "plan-off" });
   ctx.ui.notify(`Planning is off: this is plain Pi, with the conversation as it is. /${cmd("plan")} plans again from here.`, "info");
 }
+
+/**
+ * A lock pb has written and red-checked, waiting for the planner to read why each test fails: a test red because
+ * its own setup is broken (a probe that doesn't compile, a wrong path, a server that never starts) can never go
+ * green, and a build spent on it is wasted. One per planning session, kept in memory; the journal on disk still
+ * owns the files, so a Pi that stops meanwhile leaves nothing behind (`recoverPendingLock`).
+ */
+interface StagedLock {
+  written: Written;
+  name: string;
+  title: string;
+  brief: string;
+  tests: LockFile[];
+  fixtures: { source: LockFile; copies: LockFile[] }[];
+  repos: Map<string, Repo>;
+  bases: { name: string; base: string }[];
+  commandInputs: LockedFile[];
+  passing: string[];
+  /** each repository's working tree right after the red check: what is locked is exactly what was checked */
+  trees: Map<string, string | undefined>;
+}
+
+const stagedLocks = new Map<string, StagedLock>();
+
+/** Puts back what a staged lock wrote: a new pb_lock, a new plan or `/pb:plan off` replaces it. */
+function discardStagedLock(session: string | undefined): void {
+  const staged = session ? stagedLocks.get(session) : undefined;
+  if (!staged) return;
+  stagedLocks.delete(session!);
+  staged.written.rollback();
+}
+
+/** How much of one failing test's output the red check shows: enough for its first error, for up to 12 tests. */
+const RED_EVIDENCE_CHARS = 1_200;
 
 /**
  * The OS boundary around planning's shell, or undefined where the machine has none: it may write the temp
@@ -300,6 +345,7 @@ export function registerPlan(pi: ExtensionAPI) {
         return tree ? [[r.name, tree]] : [];
       }));
       markLiveSession(session);
+      discardStagedLock(active?.planning);
       writeActive(ctx.cwd, { planning: session, pid: process.pid, since: now(), ...(planningSnapshot ? { planningSnapshot } : {}), planningTrees, lockRounds: 0 }, humanAuthority(session));
       await applyPlannerModel(pi, ctx, config.planner);
       // With no argument the conversation so far is the plan's start: the planner's role joins the next turn.
@@ -386,6 +432,8 @@ export function registerPlan(pi: ExtensionAPI) {
       requireRole(active, session, "planning");
       if (active.name && readLock(ctx.cwd, active.name)) throw new Error(`${active.name} is already locked: it is the build's now.`);
       const { config } = readConfig(ctx.cwd);
+      // A new call replaces the tests waiting to be confirmed: their files go first, or they'd block their own paths.
+      discardStagedLock(session);
 
       const problems: string[] = [];
       const name = params.name.trim();
@@ -406,7 +454,7 @@ export function registerPlan(pi: ExtensionAPI) {
         if (seen.has(s)) return void problems.push(`${what} ${s}: named twice`);
         seen.add(s);
         if (fs.existsSync(absolutePath(at))) return void problems.push(`${what} ${s}: exists already; acceptance tests and fixtures go in new files of their own`);
-        if (!content || content.length > MAX_FILE_CHARS) return void problems.push(`${what} ${s}: content must be 1 to ${MAX_FILE_CHARS} characters`);
+        if (!content || content.length > TEXT_LIMITS.lockedFile) return void problems.push(`${what} ${s}: content must be 1 to ${TEXT_LIMITS.lockedFile} characters`);
         return { at, shown: s, content };
       };
       if (!params.tests.length || params.tests.length > MAX_TEST_FILES) problems.push(`tests: 1 to ${MAX_TEST_FILES} files`);
@@ -420,7 +468,8 @@ export function registerPlan(pi: ExtensionAPI) {
       });
       if ((params.fixtures ?? []).length > MAX_FIXTURES) problems.push(`fixtures: at most ${MAX_FIXTURES}`);
       const fixtures = (params.fixtures ?? []).slice(0, MAX_FIXTURES).flatMap((x) => {
-        if (!x.copies.length || x.copies.length > 4) return void problems.push(`fixture ${safeLine(x.source)}: 1 to 4 copies`), [];
+        if (!x.copies.length || x.copies.length > 4)
+          return void problems.push(`fixture ${safeLine(x.source)}: a fixture is a contract shared across repositories — one file where it is provided and 1 to 4 identical copies where it is consumed. A helper the tests share is not a fixture: put it inside each test`), [];
         const source = parseNew(x.source, "fixture", x.content);
         const copies = x.copies.map((c) => parseNew(c, "fixture copy", x.content));
         return source && copies.every(Boolean) ? [{ source, copies: copies as LockFile[] }] : [];
@@ -461,21 +510,69 @@ export function registerPlan(pi: ExtensionAPI) {
         }
         written.refresh();
 
-        // Each acceptance test on its own, as the gate will run it: one that passes already tests nothing new.
+        // Each acceptance test on its own, as the gate will run it: one that passes already tests nothing new, and
+        // one that can't run is never red, whatever it would assert. Every test is run before any is refused, so one
+        // call names every problem instead of one per resend.
         const passing: string[] = [];
+        const unrunnable: string[] = [];
+        const red: string[] = [];
         for (const t of tests) {
           const command = lockedTestCommand(t.at.rel)!;
           const r = await runTests(argvCommand(command.command, command.argv), t.at.repo, config.gateTimeoutSec, signal);
-          if (r.result.timedOut || r.result.aborted) throw new Error(`Not locked: \`${command.command}\` ${r.result.timedOut ? "timed out" : "was stopped"}${t.at.repo.name === PROJECT ? "" : ` in ${t.at.repo.name}`}, which proves nothing about the test. Make it run quickly, then call pb_lock again.`);
-          const broken = cannotLoad(r.result.output, t.at.rel);
-          if (broken) throw new Error(`Not locked: ${t.shown} can't run under \`node ${t.at.rel}\`: ${broken}. An acceptance test must load and fail on what it asserts; fix it (plain JavaScript, or TypeScript Node can strip), then call pb_lock again.`);
-          if (!testsFailed(r.result, r.failures)) passing.push(t.shown);
+          const where = t.at.repo.name === PROJECT ? "" : ` in ${t.at.repo.name}`;
+          const broken = r.result.timedOut || r.result.aborted ? undefined : cannotLoad(r.result.output, t.at.rel);
+          if (r.result.timedOut || r.result.aborted) unrunnable.push(`${t.shown}: \`${command.command}\`${where} ${r.result.timedOut ? "timed out" : "was stopped"}, which proves nothing about the test; make it run quickly`);
+          else if (broken) unrunnable.push(`${t.shown} can't run under \`node ${t.at.rel}\`${where}: ${broken}`);
+          else if (!testsFailed(r.result, r.failures)) passing.push(t.shown);
+          else red.push(`- ${t.shown}: ${outcomeOf(r.result)}\n${outputSummary(r.result.output, RED_EVIDENCE_CHARS).replace(/^/gm, "    ")}`);
         }
+        if (unrunnable.length)
+          throw new Error(`Not locked:\n${unrunnable.map((u) => `- ${u}`).join("\n")}\nAn acceptance test must load, finish and fail on what it asserts (plain JavaScript, or TypeScript Node can strip): fix these, then call pb_lock again with all the tests.`);
         const rounds = (active.lockRounds ?? 0) + (passing.length ? 1 : 0);
         if (passing.length && rounds <= MAX_RED_ROUNDS) {
           writeActive(ctx.cwd, { ...active, lockRounds: rounds }, planningAuthority(active, session));
           throw new Error(`Not locked: these tests already pass, so they don't test the change: ${passing.join(", ")}. Rewrite them to fail for the behaviour that is missing, or drop them, then call pb_lock again (round ${rounds} of ${MAX_RED_ROUNDS}).`);
         }
+
+        // Not locked yet: the planner reads why each test fails, while a test broken by its own setup can still be fixed.
+        stagedLocks.set(session!, { written, name, title, brief, tests, fixtures, repos, bases, commandInputs, passing, trees: new Map([...repos.values()].map((r) => [r.name, treeId(r)])) });
+        const report = [
+          `Red check: pb wrote the tests and ran each one as the gate will. Nothing is locked yet. Why each one fails now:`,
+          ...red,
+          ...(passing.length ? [`Still passing after ${MAX_RED_ROUNDS} rewrites (locked anyway if you confirm; the review is told): ${passing.join(", ")}.`] : []),
+          "",
+          "If every failure above is the behaviour this change adds, call pb_lock_confirm. If a test fails on its own setup instead — a path, a class path, a probe that doesn't compile, a server that never starts, an assertion on the wrong output — it can never pass: fix it and call pb_lock again with all the tests.",
+        ].join("\n");
+        return { content: [{ type: "text", text: report }], details: undefined };
+      } catch (e) {
+        written.rollback();
+        throw e;
+      }
+    },
+  });
+
+  pi.registerTool({
+    name: "pb_lock_confirm",
+    label: "Confirm the lock",
+    description: "After pb_lock's red check: lock the tests it checked, once every failure it showed is the behaviour the change adds. pb then starts the build.",
+    parameters: Type.Object({}),
+    async execute(_id, _params, _signal, _onUpdate, ctx) {
+      const session = sessionOf(ctx);
+      const active = readActive(ctx.cwd);
+      if (!active) throw new Error(`No active plan: start one with /${cmd("plan")} <what>.`);
+      requireRole(active, session, "planning");
+      const staged = stagedLocks.get(session!);
+      if (!staged) throw new Error("Nothing is waiting to be locked: call pb_lock with the tests.");
+      stagedLocks.delete(session!);
+      const { config } = readConfig(ctx.cwd);
+      const { written, name, title, brief, tests, fixtures, repos, bases, commandInputs, passing } = staged;
+      try {
+        // What is locked is what the red check ran: a test edited since, or a workspace that moved under its base, is checked again.
+        const shownOf = new Map([...tests, ...fixtures.flatMap((x) => [x.source, ...x.copies])].map((f) => [absolutePath(f.at), f.shown]));
+        const moved = written.changed().map((file) => shownOf.get(file) ?? file);
+        if (moved.length) throw new Error(`Not locked: ${moved.join(", ")} changed after the red check; call pb_lock again with all the tests.`);
+        const drifted = [...staged.trees].filter(([repoName, tree]) => treeId(repos.get(repoName)!) !== tree).map(([repoName]) => (repoName === PROJECT ? "the project" : repoName));
+        if (drifted.length) throw new Error(`Not locked: ${drifted.join(", ")} changed after the red check, so the change's base would hold work that isn't the change; call pb_lock again with all the tests.`);
 
         if (config.lock === "confirm" && ctx.hasUI) {
           const LOCK = "Lock and build";

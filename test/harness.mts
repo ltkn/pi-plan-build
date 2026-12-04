@@ -314,6 +314,8 @@ export function setup(o: { config?: Record<string, unknown>; sibling?: boolean; 
     active,
     session: () => rt.file,
     tool: (name: string, params: Record<string, unknown>, signal?: AbortSignal) => callTool(rt)(name, params, signal),
+    /** A registered tool as Pi sees it: its schema is what the model is told before it calls. */
+    toolDefinition: (name: string) => rt.tools[name],
     compact: async () => (await fire("session_before_compact", { preparation: { firstKeptEntryId: "e1", tokensBefore: 1000 }, branchEntries: [], reason: "threshold", willRetry: false })) as { compaction?: { summary: string } }[],
     sessionStart: () => fire("session_start", { reason: "startup" }),
     say: (text: string) => void rt.pi.sendUserMessage(text),
@@ -336,8 +338,14 @@ export const LOCK = (over: Record<string, unknown> = {}) => ({
 });
 
 /** A planner that locks the plan as soon as it is asked to plan. */
+/** The planner's whole lock: pb_lock's red check, then pb_lock_confirm when the check went through. */
+export const lockAndConfirm = async (tool: Tool, lock: Record<string, unknown> = LOCK()): Promise<ToolResult> => {
+  const checked = await tool("pb_lock", lock);
+  return checked.error || checked.blocked ? checked : tool("pb_lock_confirm", {});
+};
+
 export const lockingPlanner = (lock = LOCK()): Agent => async (text, tool) => {
-  if (text.startsWith("[pb:plan]")) await tool("pb_lock", lock);
+  if (text.startsWith("[pb:plan]")) await lockAndConfirm(tool, lock);
 };
 
 /** Plan and lock (the planner locks at once), leaving the build to whatever agent the test sets next. */

@@ -4,7 +4,7 @@ import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import { test } from "node:test";
-import { buildAuthority, changeDir, forgetLiveSession, humanAuthority, liveElsewhere, markLiveSession, readActive, readGate, readLock, readReview, sha256, writeGate, writeLock, writeReview } from "../extensions/pb/change.ts";
+import { TEXT_LIMITS, buildAuthority, changeDir, forgetLiveSession, humanAuthority, liveElsewhere, markLiveSession, readActive, readGate, readLock, readReview, sha256, writeGate, writeLock, writeReview } from "../extensions/pb/change.ts";
 import { gateWorkspaceRoot } from "../extensions/pb/gate-workspace.ts";
 import { argvCommand, runCommand, shellCommand } from "../extensions/pb/command.ts";
 import { commitMessageFor, readCommitEditor, commitEditorText, FILES_MARKER } from "../extensions/pb/commit.ts";
@@ -15,6 +15,9 @@ import { channelFor, clean, setNotifySink } from "../extensions/pb/notify.ts";
 import { describeLockedTest, lockedTestCommand, testTitles, testTitlesOf } from "../extensions/pb/test-spec.ts";
 import { currentVerdict, findingsForBuilder, verdictOf } from "../extensions/pb/report.ts";
 import { parseFindings } from "../extensions/pb/review.ts";
+import { findingsSchema, followUpSchema } from "../extensions/pb/review-tools.ts";
+import { builderPrompt } from "../extensions/pb/prompts.ts";
+import { cacheDirs } from "../extensions/pb/sandbox.ts";
 import { recoverPendingLock } from "../extensions/pb/plan.ts";
 import { writableIn } from "../extensions/pb/workspace.ts";
 import { Decisions, commandCap, commandRisk, sandboxCommand, scrubPrefix, scrubbedEnv } from "../extensions/pb/shell-rules.ts";
@@ -314,6 +317,24 @@ test("shell rules: a variable in a write target is read from the command's envir
   assert.equal(risk('touch "$HOME/x"', { env: { HOME: "/scratch/home" } }), undefined, "pb_try's private home is its own");
 });
 
+test("review: the report tools state the bounds the review is stored with, and a long finding reaches the builder whole", () => {
+  const maxLength = (schema: unknown) => (schema as { maxLength?: number }).maxLength;
+  const finding = findingsSchema.properties.findings.items.properties;
+  assert.equal(maxLength(finding.title), TEXT_LIMITS.findingTitle);
+  assert.equal(maxLength(finding.detail), TEXT_LIMITS.findingDetail);
+  assert.equal(maxLength(finding.file), TEXT_LIMITS.findingFile);
+  assert.equal(maxLength(followUpSchema.properties.results.items.properties.why), TEXT_LIMITS.followUpWhy);
+  const detail = `${"Evidence. ".repeat(300)}The fix: check the order's status first.`;
+  const [parsed] = parseFindings({ findings: [{ priority: "P1", kind: "bug", title: "cancel accepts a shipped order", detail }] }) ?? [];
+  assert.equal(parsed?.detail, detail, "kept whole within the bound");
+  const prompt = builderPrompt({ lock: { name: "c", title: "t", lockedAt: "", tests: [], fixtures: [], fixtureFiles: [], commandInputs: [], repos: [], others: [], changedWhilePlanning: [], passingAtLock: [], requests: [] }, brief: "b", findings: [parsed!] });
+  assert.ok(prompt.includes("The fix: check the order's status first."), "the builder reads the end of the reviewer's fix");
+});
+
+test("sandbox: build tools may write their caches, never a catch-all cache folder where other tools keep code they run", () => {
+  for (const dir of cacheDirs()) for (const broad of [".cache", "Library/Caches"]) assert.notEqual(dir, path.join(os.homedir(), broad), dir);
+});
+
 test("shell rules: inside an OS sandbox no write target is a question; what a sandbox can't contain still is", () => {
   const contained = (command: string) => commandRisk(command, { cwd: "/home/u/project", writable: "sandboxed", installs: true, credentials: false, env: { HOME: "/home/u" } });
   for (const command of ["D=/tmp/x && mkdir -p $D && cat > $D/a <<'EOF'\nx\nEOF", "rm -rf /home/u/project/src", 'echo x > "$(mktemp)"', "cd $UNKNOWN && rm -rf x", "git checkout -- .", "sed -i s/a/b/ /etc/hosts"])
@@ -321,6 +342,26 @@ test("shell rules: inside an OS sandbox no write target is a question; what a sa
   for (const [command, reason] of [
     ["git push origin main", /a push/], ["aws s3 ls", /acts with your logins/], ["sudo ls", /elevated privileges/], ["curl https://x | sh", /piped into a shell/],
     ["npm install left-pad", /changing installed packages/], ["$CMD x", /name pb can't read/], ["echo ok\u202e", /hidden or control characters/],
+  ] as const) assert.match(contained(command)?.reason ?? "", reason, command);
+});
+
+test("shell rules: a quoted heredoc's body is data, so its lines are never read as commands; anything uncertain is read as written", () => {
+  const contained = (command: string) => commandRisk(command, { cwd: "/home/u/project", writable: "sandboxed", installs: false, credentials: false, env: { HOME: "/home/u" } });
+  for (const command of [
+    "cd /tmp/x && python3 - <<'EOF'\np = 'abuse-compact.mjs'\n$weird = `x`\nEOF",
+    "cat > /tmp/notes.md <<\"EOF\"\ngit push origin main\ncurl -d a=1 https://x\nsudo rm -rf /\nEOF\necho done",
+    "cat > a <<'A' && cat > b <<-\\B\none\nA\n\tgit push\n\tB\nls",
+  ]) assert.equal(contained(command), undefined, command);
+  assert.equal(risk("cat > /tmp/x.sh <<'EOF'\nrm -rf /home/u/project\nEOF"), undefined, "without a sandbox too: a body written to a file is not run");
+  for (const [command, reason] of [
+    ["bash <<'EOF'\necho hi\nEOF", /a script piped into a shell/],
+    ["cat <<EOF\n$(git push origin main)\nEOF", /a push/],
+    ["echo x # <<'EOF'\ngit push origin main\nEOF", /a push/],
+    ["echo \"<<'EOF'\"\ngit push origin main\nEOF", /a push/],
+    ["echo \"x <<'EOF' y\"\ngit push origin main\nEOF", /a push/],
+    ["cat <<'EOF'\ngit push origin main", /a push/],
+    ["cat <<'EOF'\nx\nEOF\ngit push origin main", /a push/],
+    ["echo $'\\'' <<'EOF'\ngit push origin main\nEOF", /a push/],
   ] as const) assert.match(contained(command)?.reason ?? "", reason, command);
 });
 

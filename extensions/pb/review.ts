@@ -14,7 +14,7 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 import { fileURLToPath } from "node:url";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
-import { type Finding, type FollowUpResult, type ReviewState, STATE_DIR, appendLog, buildAuthority, changeDir, humanAuthority, now, readActive, readGate, readReview, writeGate, writeReview } from "./change.ts";
+import { type Finding, type FollowUpResult, type ReviewState, STATE_DIR, TEXT_LIMITS, appendLog, buildAuthority, changeDir, humanAuthority, now, readActive, readGate, readReview, writeGate, writeReview } from "./change.ts";
 import { type Config, readConfig } from "./config.ts";
 import { progressOrWhere } from "./footer.ts";
 import { type GateRepo, type GateResult, gateJudgesTree, gateReport, runGate } from "./gate.ts";
@@ -46,14 +46,14 @@ function findingEntry(f: unknown): Finding | undefined {
   if (!isRecord(f)) return undefined;
   const priority = f.priority === "P0" || f.priority === "P1" || f.priority === "P2" ? f.priority : undefined;
   const kind = f.kind === "bug" || f.kind === "gap" ? f.kind : undefined;
-  const title = str(f.title, 600);
-  const detail = str(f.detail, 1200);
+  const title = str(f.title, TEXT_LIMITS.findingTitle);
+  const detail = str(f.detail, TEXT_LIMITS.findingDetail);
   if (!priority || !kind || !title || !detail) return undefined;
   return {
     id: 0,
     priority,
     kind,
-    ...(str(f.file, 300) ? { file: str(f.file, 300) } : {}),
+    ...(str(f.file, TEXT_LIMITS.findingFile) ? { file: str(f.file, TEXT_LIMITS.findingFile) } : {}),
     ...(typeof f.line === "number" && Number.isInteger(f.line) && f.line > 0 ? { line: f.line } : {}),
     title,
     detail,
@@ -85,7 +85,7 @@ export function parseFindings(raw: unknown): Finding[] | undefined {
 /** One entry of the follow-up's results list: whether one finding id is fixed, and the reviewer's reason. */
 function resultEntry(r: unknown): FollowUpResult | undefined {
   if (!isRecord(r) || !Number.isInteger(r.id) || (r.id as number) < 1 || typeof r.fixed !== "boolean") return undefined;
-  return { id: r.id as number, fixed: r.fixed, why: str(r.why, 400) ?? "the reviewer gave no reason" };
+  return { id: r.id as number, fixed: r.fixed, why: str(r.why, TEXT_LIMITS.followUpWhy) ?? "the reviewer gave no reason" };
 }
 
 /** The full review's report. `reported` hinges on this: a call whose `findings` isn't a list is no report, not an empty one. */

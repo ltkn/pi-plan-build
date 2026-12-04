@@ -4,7 +4,7 @@
  * because the locked tests carry the contract.
  */
 import type { Finding, Lock } from "./change.ts";
-import { capText, safeBlock, safeLine } from "./markdown.ts";
+import { safeBlock, safeLine } from "./markdown.ts";
 import { relOfShown, repoOfShown } from "./workspace.ts";
 
 const extraBlock = (extra?: string) => (extra?.trim() ? `\n\nAlso, from your pb config:\n${extra.trim()}` : "");
@@ -85,7 +85,7 @@ const LOCK_RULES = `When I agree with the plan, call pb_lock once with:
   - Plain Node: \`node:test\` and \`node:assert\`, no test-framework globals, no loader flags. Not named or placed like the project's own tests (\`*.test.*\`, \`*.spec.*\`, \`test/\`, \`__tests__/\`): its runner would collect the script and fail on it, so pb refuses those paths. TypeScript only where Node runs it unflagged and only erasable syntax (no enums, namespaces or parameter properties): pb refuses a test that can't load; otherwise import the build's output.
   - Through the real entry point: start the real server or CLI with \`node:child_process\`, or import the module the entry point uses, and drive it as a caller would. Never an inner class called directly: a unit test can pass while the wiring around it is broken. Stop what it starts and clean up what it writes.
   - At least one abuse case when the change adds or modifies an entry point: what hostile or broken input does there (a caller over the limit, a file whose references form a cycle, a file name carrying shell syntax).
-  - Failing now, for the behaviour that is missing: pb runs each test and sends back any that already pass. A test may reference code that doesn't exist yet.
+  - Failing now, for the behaviour that is missing: pb writes and runs each test, sends back any that already pass, and shows you why each one fails. Read every failure before you call pb_lock_confirm: a test that fails on its own setup (a path, a class path, a probe that doesn't compile, a server that never starts) can never pass, so fix it and call pb_lock again. A test may reference code that doesn't exist yet.
   - Reusing the project's fixtures and data where a plain script can; each readable on its own.
 - fixtures, for a change across repositories: the contract both sides share (an API response, say) as one file in the repository that provides it and an identical copy in each one that consumes it. The provider's tests assert the real response matches it; the consumer's tests use the copy as their mocked response.
 - repos: the sibling repositories (\`../<name>\`) the change will modify, those without tests included.`;
@@ -108,7 +108,7 @@ Reply with exactly:
 - Assumptions — each marked as such, with what would settle it.
 - Open questions — the choices only I can answer, each with 2–4 options and your recommendation marked.
 
-Small change, small reply. Keep it in proportion to the change. When we agree, lock it with pb_lock.`;
+Small change, small reply. Keep it in proportion to the change. When we agree, lock it with pb_lock, then pb_lock_confirm once its red check shows each test failing for the right reason.`;
 }
 
 /** The planner's system-prompt section: its role, the lock rules, and the human's own planning instructions. */
@@ -136,13 +136,15 @@ export function tryBrief(goal: string, limits: string, steps: number, context?: 
 
 /* ==================================== build ==================================== */
 
-/** One finding as the builder reads it. Every word of it is model-written, so it is sanitized and capped here. */
-const FINDING_TEXT = 600;
-
+/**
+ * One finding as the builder reads it, whole: every word is model-written, so it is sanitized here, and its length
+ * is already bounded by `TEXT_LIMITS`, which the review was decoded against. A shorter cut here would hand the
+ * builder half of the fix the reviewer asked for.
+ */
 const findingBlock = (f: Finding): string =>
   [
-    `${f.id}. [${f.priority} ${f.kind}]${f.file ? ` ${safeLine(capText(f.file, 300))}${f.line ? `:${f.line}` : ""}` : ""} — ${safeLine(capText(f.title, FINDING_TEXT))}`,
-    `   The reviewer: ${safeLine(capText(f.detail, FINDING_TEXT))}`,
+    `${f.id}. [${f.priority} ${f.kind}]${f.file ? ` ${safeLine(f.file)}${f.line ? `:${f.line}` : ""}` : ""} — ${safeLine(f.title)}`,
+    `   The reviewer: ${safeLine(f.detail)}`,
   ].join("\n");
 
 const findingsList = (findings: Finding[], rest: number, forWhat: string): string =>

@@ -85,6 +85,32 @@ export function git(root: string, args: string[], o: { env?: Record<string, stri
   });
 }
 
+/**
+ * A unified diff of two texts, hunks only, for showing a proposed file beside the one it would replace. Both are
+ * written to a private temp folder, outside any repository, so no repository's config or attributes apply.
+ * `--no-index` exits 1 when the texts differ, which is the answer, not a failure.
+ */
+export function textDiff(before: string, after: string): string {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "pb-diff-"));
+  try {
+    fs.writeFileSync(path.join(dir, "before"), before);
+    fs.writeFileSync(path.join(dir, "after"), after);
+    let out: string;
+    try {
+      out = git(dir, ["diff", "--no-index", "--no-ext-diff", "--no-color", "-U3", "--", "before", "after"]);
+    } catch (e) {
+      const failure = e as { status?: number; stdout?: unknown };
+      if (failure.status !== 1 || typeof failure.stdout !== "string") throw e;
+      out = failure.stdout;
+    }
+    const lines = out.split("\n");
+    const first = lines.findIndex((l) => l.startsWith("@@"));
+    return first < 0 ? "" : lines.slice(first).join("\n").trimEnd();
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+}
+
 export function tryGit(root: string, args: string[], o?: { env?: Record<string, string>; input?: string }): string | undefined {
   try {
     return git(root, args, o);

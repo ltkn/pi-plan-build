@@ -9,7 +9,7 @@ import { afterEach, test } from "node:test";
 import { progressOrWhere } from "../extensions/pb/footer.ts";
 import { statusLine, whereNow } from "../extensions/pb/next.ts";
 import { finalReport } from "../extensions/pb/report.ts";
-import { CANCEL_IMPLEMENTATION, LOCK, type ToolResult, planAndLock, setup, sh } from "./harness.mts";
+import { CANCEL_IMPLEMENTATION, type ToolResult, lockAndConfirm, planAndLock, setup, sh } from "./harness.mts";
 
 const OPEN_PASS = `export function cancel(order) {
   const next = { ...order, status: "CANCELLED" };
@@ -48,11 +48,11 @@ test("next: nothing active, and planning — in this session and in another", as
   assert.equal(elsewhere(t).state, "planning in another session");
   assert.equal(elsewhere(t).command, undefined, "no command runs someone else's plan");
 
-  // The line names the change the moment pb_lock returns, while the planner's own turn is still running.
+  // The line names the change the moment the lock is confirmed, while the planner's own turn is still running.
   const locked = setup();
   locked.agent.script = async (text, tool) => {
     if (!text.startsWith("[pb:plan]")) return;
-    await tool("pb_lock", LOCK());
+    await lockAndConfirm(tool);
     assert.equal(locked.statuses.pb, "pb · order-cancel · locked, the gate hasn't run · next: /pb:build");
   };
   await locked.run("plan", "let admins cancel a pending order");

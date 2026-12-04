@@ -47,7 +47,7 @@ Add `.pi/` to your `.gitignore`. pb keeps its run state there. v1 stays installa
 ## The flow
 
 ```
-/pb:plan let admins cancel a pending order   plan together; "go ahead" locks it and the build starts by itself
+/pb:plan let admins cancel a pending order   plan together; "go ahead" writes the tests and shows why each fails, then the lock starts the build
 /pb:status                                   where it stands, and what's next
 /pb:build keep the public API                after CHANGES NEEDED: one more pass at what's open, your words included
 /pb:commit                                   when the report says so

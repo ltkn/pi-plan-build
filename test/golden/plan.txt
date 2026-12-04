@@ -1,4 +1,4 @@
-words: 578
+words: 592
 
 [pb:plan] let admins cancel a pending order
 
@@ -22,4 +22,4 @@ Reply with exactly:
 - Assumptions — each marked as such, with what would settle it.
 - Open questions — the choices only I can answer, each with 2–4 options and your recommendation marked.
 
-Small change, small reply. Keep it in proportion to the change. When we agree, lock it with pb_lock.
+Small change, small reply. Keep it in proportion to the change. When we agree, lock it with pb_lock, then pb_lock_confirm once its red check shows each test failing for the right reason.

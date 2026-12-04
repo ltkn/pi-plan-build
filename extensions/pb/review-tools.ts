@@ -8,6 +8,7 @@
  * guessing which question a call answered; the tool a run was given is also what its argv records.
  */
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
+import { TEXT_LIMITS } from "./change.ts";
 import { StringEnum, Type } from "./schema.ts";
 
 export const REPORT_TOOL = "report_findings";
@@ -16,10 +17,10 @@ export const FOLLOW_UP_TOOL = "report_follow_up";
 const findingSchema = Type.Object({
   priority: StringEnum(["P0", "P1", "P2"]),
   kind: StringEnum(["bug", "gap"], { description: "bug: the code is wrong · gap: the code may be right, but no test would notice it breaking" }),
-  file: Type.Optional(Type.String({ description: "path from the project root; a sibling repository's as ../<repo>/<path>" })),
+  file: Type.Optional(Type.String({ maxLength: TEXT_LIMITS.findingFile, description: "path from the project root; a sibling repository's as ../<repo>/<path>" })),
   line: Type.Optional(Type.Number()),
-  title: Type.String({ description: "the problem in one sentence, with its concrete consequence" }),
-  detail: Type.String({ description: "what breaks and the single change you would make, concrete enough to apply without asking; for a bug, name the regression test worth having" }),
+  title: Type.String({ maxLength: TEXT_LIMITS.findingTitle, description: "the problem in one sentence, with its concrete consequence" }),
+  detail: Type.String({ maxLength: TEXT_LIMITS.findingDetail, description: "what breaks and the single change you would make, concrete enough to apply without asking; for a bug, name the regression test worth having" }),
 });
 
 export const findingsSchema = Type.Object({
@@ -31,7 +32,7 @@ export const followUpSchema = Type.Object({
     Type.Object({
       id: Type.Number({ description: "the number of a finding you were given" }),
       fixed: Type.Boolean({ description: "true only when the defect you described can no longer happen" }),
-      why: Type.String({ description: "one line: what makes it fixed, or what is still wrong" }),
+      why: Type.String({ maxLength: TEXT_LIMITS.followUpWhy, description: "one line: what makes it fixed, or what is still wrong" }),
     }),
   ),
   findings: Type.Array(findingSchema, { description: "only NEW P0/P1 problems the fixes themselves introduced; empty when there are none" }),

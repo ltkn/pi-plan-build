@@ -5,7 +5,7 @@ import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import { afterEach, test } from "node:test";
-import { type Finding, markLiveSession, forgetLiveSession } from "../extensions/pb/change.ts";
+import { type Finding, TEXT_LIMITS, markLiveSession, forgetLiveSession } from "../extensions/pb/change.ts";
 import { CANCEL_IMPLEMENTATION, LOCK, ORDER_TEST, planAndLock, setup, sh, type ToolResult, withoutSandbox } from "./harness.mts";
 
 afterEach(() => delete process.env.MOCK_REVIEW);
@@ -77,30 +77,78 @@ test("build: a lock-change request waits for pb_done, and a granted one is writt
     await tool("write", { path: "src/order.mjs", content: CANCEL_IMPLEMENTATION });
     await tool("pb_done", {});
   });
-  assert.equal(t.confirmTitles[0], "Change the locked file acceptance/order.mjs?");
-  assert.match(t.confirmBodies[0], /the message is wrong/);
+  assert.equal(t.selectTitles[0].split("\n")[0], "Change the locked file acceptance/order.mjs? The builder says: the message is wrong");
+  assert.match(t.selectTitles[0], /^-.*console\.log\("ok"\);$/m, "the dialog shows the diff from the locked test");
+  assert.match(t.selectTitles[0], /^\+.*console\.log\("cancelled"\);$/m);
   assert.equal(t.read("acceptance/order.mjs"), fixedTest);
   const lock = t.state("order-cancel", "lock.json");
   assert.equal(lock.requests[0].status, "granted");
   assert.equal(t.state("order-cancel", "gate.json").last.ok, true, "the new hash holds");
 });
 
-test("build: the human sees the whole locked-file change they approve, and oversized ones are refused", async () => {
+test("build: the human can read the whole locked-file change they approve, and oversized ones are refused", async () => {
   process.env.MOCK_REVIEW = "[]";
   const t = setup();
+  t.answers.select.push("Show the whole change", "Grant");
   const content = `${ORDER_TEST.replace('console.log("ok");', 'console.log("cancelled");')}${Array.from({ length: 45 }, (_, i) => `// line ${i}\n`).join("")}`;
   await planAndLock(t, async (text, tool) => {
     if (!text.startsWith("[pb:build")) return;
-    const big = await tool("pb_lock_change", { path: "acceptance/order.mjs", content: "x".repeat(12_001), reason: "too big" });
-    assert.match(big.error ?? "", /1 to 12000 characters/);
+    const big = await tool("pb_lock_change", { path: "acceptance/order.mjs", content: "x".repeat(TEXT_LIMITS.lockedFile + 1), reason: "too big" });
+    assert.match(big.error ?? "", new RegExp(`content: 1 to ${TEXT_LIMITS.lockedFile} characters, ${TEXT_LIMITS.lockedFile + 1} given`));
     await tool("pb_lock_change", { path: "acceptance/order.mjs", content, reason: "more lines" });
     await tool("write", { path: "src/order.mjs", content: CANCEL_IMPLEMENTATION });
     await tool("pb_done", {});
   });
-  assert.match(t.confirmBodies[0], /characters, [0-9a-f]{64}/);
-  assert.match(t.confirmBodies[0], /\/\/ line 44/, "every approved line is shown");
+  assert.equal(t.selectTitles.length, 2, "asked again after the human read the whole change");
+  assert.ok(t.selectTitles[0].split("\n").length < 50, "the dialog itself stays short");
+  assert.match(t.selectTitles[0], /more diff lines: "Show the whole change" shows everything/);
+  assert.match(t.editorTexts[0], /characters, sha256 [0-9a-f]{64}/);
+  assert.match(t.editorTexts[0], /\/\/ line 44/, "every approved line can be read before the grant");
   assert.equal(t.read("acceptance/order.mjs"), content);
   assert.equal(t.state("order-cancel", "gate.json").last.ok, true);
+});
+
+test("build: a lock-change request is bounded where the model can see it: a long reason is named as the problem, and a test as long as a lockable one can be corrected", async () => {
+  const t = setup();
+  const results: { error?: string; text: string }[] = [];
+  const longTest = `${ORDER_TEST}${"// evidence\n".repeat(1_700)}`;
+  await planAndLock(t, async (text, tool) => {
+    if (!text.startsWith("[pb:build")) return;
+    results.push(await tool("pb_lock_change", { path: "acceptance/order.mjs", content: longTest, reason: "r".repeat(TEXT_LIMITS.requestReason + 1) }));
+    results.push(await tool("pb_lock_change", { path: "acceptance/order.mjs", content: longTest, reason: "r".repeat(TEXT_LIMITS.requestReason) }));
+  });
+  assert.ok(longTest.length > 12_000, "longer than the old request cap, well within what pb_lock accepts");
+  assert.match(results[0].error ?? "", new RegExp(`reason: at most ${TEXT_LIMITS.requestReason} characters, ${TEXT_LIMITS.requestReason + 1} given\\. Keep it to the evidence; the content is unaffected\\.`));
+  assert.match(results[1].text, /Recorded request 1/, "at the bound, recorded");
+  const requests = t.state("order-cancel", "lock.json").requests;
+  assert.equal(requests.length, 1, "the refused request left nothing behind");
+  assert.equal(requests[0].content, longTest);
+});
+
+test("build: a newer request for the same locked file replaces the one still waiting, so the human is asked once", async () => {
+  process.env.MOCK_REVIEW = "[]";
+  const t = setup();
+  const draft = ORDER_TEST.replace('console.log("ok");', 'console.log("canceled");');
+  const fixedTest = ORDER_TEST.replace('console.log("ok");', 'console.log("cancelled");');
+  let second = "";
+  await planAndLock(t, async (text, tool) => {
+    if (!text.startsWith("[pb:build")) return;
+    await tool("pb_lock_change", { path: "acceptance/order.mjs", content: draft, reason: "the message is wrong" });
+    second = (await tool("pb_lock_change", { path: "acceptance/order.mjs", content: fixedTest, reason: "the message is wrong (typo fixed)" })).text;
+    await tool("write", { path: "src/order.mjs", content: CANCEL_IMPLEMENTATION });
+    await tool("pb_done", {});
+  });
+  assert.match(second, /Recorded request 2 for acceptance\/order\.mjs, replacing request 1\./);
+  assert.equal(t.selectTitles.filter((title) => title.startsWith("Change the locked file")).length, 1);
+  assert.deepEqual(t.state("order-cancel", "lock.json").requests.map((r: { id: number; status: string }) => [r.id, r.status]), [[2, "granted"]]);
+  assert.equal(t.read("acceptance/order.mjs"), fixedTest);
+});
+
+test("build: pb_lock_change states the bounds its storage enforces, so the model sees them before it writes", () => {
+  const t = setup();
+  const props = t.toolDefinition("pb_lock_change").parameters.properties;
+  assert.equal(props.content.maxLength, TEXT_LIMITS.lockedFile);
+  assert.equal(props.reason.maxLength, TEXT_LIMITS.requestReason);
 });
 
 test("build: a lock-change request cannot hide code behind control characters", async () => {
@@ -114,7 +162,7 @@ test("build: a lock-change request cannot hide code behind control characters", 
     await tool("pb_done", {});
   });
   assert.match(error, /control characters/);
-  assert.equal(t.confirmBodies.length, 0, "nothing was shown for approval");
+  assert.equal(t.selectTitles.length, 0, "nothing was shown for approval");
   assert.equal(t.read("acceptance/order.mjs"), ORDER_TEST, "the locked test was untouched");
 });
 
