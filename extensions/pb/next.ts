@@ -33,6 +33,9 @@ const PLAN_EXAMPLE = `/${cmd("plan")} add rate limiting to the login endpoint`;
 const BUILD_EXAMPLE = `/${cmd("build")} fix 1 and 3, leave 2`;
 const REVIEW_EXAMPLE = `/${cmd("review")} focus on the rollback path`;
 
+/** While the builder works nothing waits for the human; /pb:build only resumes a builder that stopped. */
+const BUILDING = `the builder works until pb_done; /${cmd("build")} if it stops`;
+
 const NO_CHANGE: Where = { state: "no change", next: `/${cmd("plan")} <what> starts one`, example: PLAN_EXAMPLE };
 const UNREADABLE: Where = { state: "pb's state can't be read", next: `fix or remove ${STATE_DIR}/active.json — pb will not guess which files are the change` };
 
@@ -66,14 +69,18 @@ export function whereNow(cwd: string, session: string | undefined): Where {
     return gateOk
       ? step(name, "UNVERIFIED: its review stood on a red gate", `/${cmd("build")} has the builder call it done again, or /${cmd("review")} for a pass of your own`, cmd("build"), BUILD_EXAMPLE, held)
       : step(name, "UNVERIFIED: the gate is red", `/${cmd("build")} fixes the gate — a green one buys the review again`, cmd("build"), BUILD_EXAMPLE, held);
-  if (!gate.last) return step(name, "locked, the gate hasn't run", `/${cmd("build")} builds it`, cmd("build"), undefined, held);
+  if (!gate.last) {
+    // A build session that owns the change is building, even before its first pb_done.
+    if (active.build && (active.build === session || held)) return step(name, "building", BUILDING, undefined, undefined, held);
+    return step(name, "locked, the gate hasn't run", `/${cmd("build")} builds it`, cmd("build"), undefined, held);
+  }
   if (!gateOk) return whereGateRed(name, gate.last, gate, readConfig(cwd).config.maxAttempts, held);
   return whereGreen(name, review, lock, held);
 }
 
 /** Planning: there is no change to name yet, and only the session that plans can answer the plan's questions. */
 function wherePlanning(active: Active, session: string | undefined): Where {
-  if (roleOf(active, session) === "planning") return { state: "planning", next: "answer what the plan asks; agreeing it locks the tests and builds" };
+  if (roleOf(active, session) === "planning") return { state: "planning", next: `/${cmd("build")} when you are happy with the plan: it locks the tests and builds`, command: `/${cmd("build")}` };
   return { state: "planning in another session", next: `answer it there, or /${cmd("plan")} <what> starts one here`, example: PLAN_EXAMPLE };
 }
 
@@ -83,7 +90,7 @@ function whereGateRed(name: string, last: GateResult, gate: { attempts: number; 
     return step(name, "paused: the gate needs you", `put back what changed outside the change, then /${cmd("build")}`, cmd("build"), BUILD_EXAMPLE, held);
   if (gatePaused(gate, maxAttempts))
     return step(name, gate.attempts >= maxAttempts ? `paused: ${gate.attempts} red gates got no further` : `paused: the gate has been red ${gate.reds} times in a row`, `/${cmd("check")} to see it, /${cmd("build")} to go on`, cmd("build"), BUILD_EXAMPLE, held);
-  return step(name, "building", "the builder fixes the gate and calls pb_done again", cmd("build"), undefined, held);
+  return step(name, "building", BUILDING, undefined, undefined, held);
 }
 
 /** A green gate: the review owed, what the last one asked for, or a verdict for the human to ship. */

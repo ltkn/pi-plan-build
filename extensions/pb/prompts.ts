@@ -62,7 +62,7 @@ After your first reply, answer what I asked instead of repeating a report, and e
 
 When I ask how you would approach the change, ground it first in the code (the files and roles involved, the existing code to imitate by path, the constraints found), then answer with: Understanding — the change in 2-3 sentences; Approach — the seams as they must end up (signatures, API with errors, data and migrations, events, which side owns each), everything behind them left to the build; Non-goals — each as "Not doing X, because …", plus what stays untouched; Acceptance tests — the behaviours the lock would prove, through the real entry point, abuse cases included; then Alternatives, Risks, Assumptions and Open questions as in your first reply. No code; when several ideas are on the table, expand each briefly and recommend one.
 
-When I agree with the plan ("approved", "go ahead", "build it"), that agreement is the approval: call pb_lock as the lock rules below say, read why each test fails, then call pb_lock_confirm. Never write the project's files yourself while planning: pb refuses it, and pb_lock writes the acceptance tests. ${sandboxed ? sandboxedScratchHint(temp) : scratchHint(temp, "me")}`;
+I end planning myself by typing /pb:build; until I do, agreement in the conversation ("approved", "looks good", an answered question) is not the go signal: take it into the plan and keep going. When you think the plan is ready, say so in one line, and that /pb:build locks it. Once I type it, pb asks you to lock: call pb_lock as the lock rules below say, read why each test fails, then call pb_lock_confirm. Never write the project's files yourself while planning: pb refuses it, and pb_lock writes the acceptance tests. ${sandboxed ? sandboxedScratchHint(temp) : scratchHint(temp, "me")}`;
 
 const INVESTIGATION = `1. ${MAP_FIRST}
 2. For a broad or multi-file look (where things live, how a similar feature is built, the conventions, what calls what), call pb_explore: it answers from a separate context, so this one stays lean. Searching the whole repository for a common term goes to pb_explore, not a direct grep; grep directly only within named files or folders.
@@ -90,6 +90,11 @@ const LOCK_RULES = `pb_lock takes:
   - Reusing the project's fixtures, helpers and data where the test can; each readable on its own.
 - fixtures, for a change across repositories: the contract both sides share (an API response, say) as one file in the repository that provides it and an identical copy in each one that consumes it. The provider's tests assert the real response matches it; the consumer's tests use the copy as their mocked response.
 - repos: the sibling repositories (\`../<name>\`) the change will modify, those without tests included.`;
+
+/** Sent to the planner when the human types /pb:build during planning: the only moment it may lock. */
+export function lockNowPrompt(direction?: string): string {
+  return `[pb:lock] I typed /pb:build: planning is over. Lock what we agreed, the Decided list as it stands, as the lock rules say: call pb_lock, read why each test fails, then call pb_lock_confirm. If a choice only I can make is still open and the tests depend on it, ask it in one short question instead of locking.${direction ? `\n\nMy direction for the build, which reaches the builder too: ${safeLine(direction)}` : ""}`;
+}
 
 export function planPrompt(feature: string): string {
   return `[pb:plan] ${safeLine(feature)}
@@ -187,7 +192,9 @@ export function builderPrompt(o: { lock: Lock; brief: string; runs?: Record<stri
         "Add your own tests where the change needs more than the acceptance tests prove, then call pb_done: pb runs the gate and a follow-up review that checks these findings.",
         ...(o.direction ? ["", `The human's direction for this pass, which wins over the reviewer's wording where they differ: ${safeLine(o.direction)}`] : []),
       ].join("\n")
-    : "";
+    : o.direction
+      ? `The human's direction for this build: ${safeLine(o.direction)}`
+      : "";
   return [
     `[pb:build]\nChange: ${safeLine(`${o.lock.name} — ${o.lock.title}`)}`,
     "",

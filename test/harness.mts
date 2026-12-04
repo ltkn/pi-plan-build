@@ -337,7 +337,6 @@ export const LOCK = (over: Record<string, unknown> = {}) => ({
   ...over,
 });
 
-/** A planner that locks the plan as soon as it is asked to plan. */
 /** The planner's whole lock: pb_lock's red check, then pb_lock_confirm when the check went through. */
 export const lockAndConfirm = async (tool: Tool, lock: Record<string, unknown> = LOCK()): Promise<ToolResult> => {
   const checked = await tool("pb_lock", lock);
@@ -345,13 +344,14 @@ export const lockAndConfirm = async (tool: Tool, lock: Record<string, unknown> =
 };
 
 export const lockingPlanner = (lock = LOCK()): Agent => async (text, tool) => {
-  if (text.startsWith("[pb:plan]")) await lockAndConfirm(tool, lock);
+  if (text.startsWith("[pb:lock]")) await lockAndConfirm(tool, lock);
 };
 
-/** Plan and lock (the planner locks at once), leaving the build to whatever agent the test sets next. */
+/** Plan, then the human's /pb:build: the planner locks, and the build goes to whatever agent the test sets next. */
 export async function planAndLock(t: T, builder: Agent, lock = LOCK()) {
-  t.agent.script = async (text, tool, session) => (text.startsWith("[pb:plan]") ? lockingPlanner(lock)(text, tool, session) : builder(text, tool, session));
+  t.agent.script = async (text, tool, session) => (text.startsWith("[pb:lock]") ? lockingPlanner(lock)(text, tool, session) : builder(text, tool, session));
   await t.run("plan", "let admins cancel a pending order");
+  await t.run("build");
 }
 
 export const until = async (cond: () => boolean, ms = 5000) => {

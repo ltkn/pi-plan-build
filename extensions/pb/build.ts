@@ -9,16 +9,16 @@ import * as os from "node:os";
 import * as path from "node:path";
 import type { AgentToolResult, ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { askEditor, askSelect } from "./ask.ts";
-import { type Finding, type Lock, type LockChangeRequest, type ReviewState, TEXT_LIMITS, appendLog, buildAuthority, changeDir, humanAuthority, liveElsewhere, markLiveSession, now, readActive, readGate, readLock, readReview, sha256, writeActive, writeGate, writeLock, writeReview } from "./change.ts";
+import { type Active, type Finding, type Lock, type LockChangeRequest, type ReviewState, TEXT_LIMITS, appendLog, buildAuthority, changeDir, humanAuthority, liveElsewhere, markLiveSession, now, readActive, readGate, readLock, readReview, sha256, writeActive, writeGate, writeLock, writeReview } from "./change.ts";
 import { type Config, readConfig } from "./config.ts";
 import { type GateResult, changedCommandInputs, gateJudgesTree, gatePaused, gateProgress, gateReport, gotFurther, humanOnly, runGate } from "./gate.ts";
 import { progressOrWhere, refreshWhere } from "./footer.ts";
 import { capText, safeBlock, safeLine } from "./markdown.ts";
-import { type BuildStage, builderPrompt, compactionSummary, findingsTask } from "./prompts.ts";
+import { type BuildStage, builderPrompt, compactionSummary, findingsTask, lockNowPrompt } from "./prompts.ts";
 import { finalReport, findingsForBuilder, hasJudgedBaseline, openBlocking, reviewJudged, sentOpen, silenceOf, verdictOf } from "./report.ts";
 import { mergeFollowUp, runReviewer } from "./review.ts";
 import { Type } from "./schema.ts";
-import { activeChange, changeRepos, cmd, hasRole, post, requireRole, sessionOf, workspaceSiblings } from "./session.ts";
+import { activeChange, changeRepos, cmd, hasRole, post, requestLock, requireRole, sessionOf, workspaceSiblings } from "./session.ts";
 import { nativeRunLine } from "./locked-tests.ts";
 import { mechanicallyWeakens, runReferee } from "./referee.ts";
 import { cacheDirs, workingSandbox } from "./sandbox.ts";
@@ -114,6 +114,24 @@ function gateCommands(cwd: string, lock: Lock): string[] {
   return out;
 }
 
+/**
+ * The human's /pb:build during planning: planning is over. The planner is asked to lock, and only now may it
+ * (`requestLock`); the confirmed lock then dispatches this same command, flags and direction kept, to build.
+ */
+function askToLock(pi: ExtensionAPI, ctx: ExtensionContext, active: Active, here: boolean, said: string[]) {
+  const session = sessionOf(ctx);
+  if (!hasRole(active, session, "planning")) {
+    if (liveElsewhere(active, session)) return ctx.ui.notify(`The plan is in another session: type /${cmd("build")} there.`, "warning");
+    return ctx.ui.notify(`The plan was made in another session: /${cmd("plan")} here takes it over, then /${cmd("build")} locks it.`, "warning");
+  }
+  if (!ctx.isIdle()) return ctx.ui.notify("Pi is busy: wait for the current turn to finish.", "warning");
+  const direction = safeLine(said.join(" ")) || undefined;
+  if (direction && direction.length > MAX_DIRECTION_CHARS)
+    return ctx.ui.notify(`Your direction is ${direction.length} characters; pb takes up to ${MAX_DIRECTION_CHARS}. Shorten it, or point the builder at a file that holds the rest.`, "warning");
+  requestLock(session!, [`/${cmd("build")}`, ...(here ? ["--here"] : []), ...(direction ? [direction] : [])].join(" "));
+  pi.sendUserMessage(lockNowPrompt(direction));
+}
+
 /** The build's state, for the session that owns it; anything else is refused. */
 function ownBuild(ctx: ExtensionContext) {
   const change = activeChange(ctx.cwd);
@@ -124,12 +142,13 @@ function ownBuild(ctx: ExtensionContext) {
 
 export function registerBuild(pi: ExtensionAPI) {
   pi.registerCommand(cmd("build"), {
-    description: "Build the locked change in a fresh session (--here: in this one); resumes a paused build, or sends the open findings to the builder again with your direction after it.",
+    description: "While planning: lock the plan and build it. Then: build the locked change in a fresh session (--here: in this one); resumes a paused build, or sends the open findings to the builder again with your direction after it.",
     handler: async (args, ctx) => {
       const words = args.trim().split(/\s+/).filter(Boolean);
       const here = words.includes("--here");
       const said = words.filter((w) => w !== "--here");
       const active = readActive(ctx.cwd);
+      if (active && !active.name && active.planning) return askToLock(pi, ctx, active, here, said);
       if (!active?.name) return ctx.ui.notify(`Nothing is locked to build. Plan it first: /${cmd("plan")} <what>.`, "warning");
       const lock = readLock(ctx.cwd, active.name);
       if (!lock) return ctx.ui.notify(`${active.name}'s lock is missing or broken (.pi/pb/changes/${active.name}/lock.json).`, "error");

@@ -44,25 +44,32 @@ test("next: nothing active, and planning — in this session and in another", as
   assert.deepEqual(here(t), { state: "no change", next: "/pb:plan <what> starts one", example: "/pb:plan add rate limiting to the login endpoint" });
 
   await t.run("plan", "let admins cancel a pending order");
-  assert.deepEqual(here(t), { state: "planning", next: "answer what the plan asks; agreeing it locks the tests and builds" }, "only the session that plans can answer the plan");
+  assert.deepEqual(here(t), { state: "planning", next: "/pb:build when you are happy with the plan: it locks the tests and builds", command: "/pb:build" }, "only the session that plans can answer the plan");
   assert.equal(elsewhere(t).state, "planning in another session");
   assert.equal(elsewhere(t).command, undefined, "no command runs someone else's plan");
 
   // The line names the change the moment the lock is confirmed, while the planner's own turn is still running.
   const locked = setup();
   locked.agent.script = async (text, tool) => {
-    if (!text.startsWith("[pb:plan]")) return;
+    if (!text.startsWith("[pb:lock]")) return;
     await lockAndConfirm(tool);
     assert.equal(locked.statuses.pb, "pb · order-cancel · locked, the gate hasn't run · next: /pb:build");
   };
   await locked.run("plan", "let admins cancel a pending order");
-  assert.equal(locked.statuses.pb, "pb · order-cancel · locked, the gate hasn't run · next: /pb:build");
+  await locked.run("build");
+  assert.equal(locked.statuses.pb, "pb · order-cancel · building · next: the builder works until pb_done; /pb:build if it stops", "a build session owns it: nothing is the human's to type");
 });
 
 test("next: locked, then building on a red gate, then paused when red gates stop getting further", async () => {
   const t = setup();
   await planAndLock(t, async () => {});
+  assert.deepEqual(here(t), { change: "order-cancel", state: "building", next: "the builder works until pb_done; /pb:build if it stops" }, "the build session owns it before its first gate");
+  assert.equal(elsewhere(t).state, "building in another session");
+  // A build session that never started (or whose Pi is gone and never wrote a gate) leaves /pb:build to type.
+  const owned = t.active();
+  fs.writeFileSync(path.join(t.repo, ".pi/pb/active.json"), JSON.stringify({ ...owned, build: undefined, planning: undefined }));
   assert.deepEqual(here(t), { change: "order-cancel", state: "locked, the gate hasn't run", next: "/pb:build builds it", command: "/pb:build" }, "nothing has run yet");
+  fs.writeFileSync(path.join(t.repo, ".pi/pb/active.json"), JSON.stringify(owned));
 
   // The locked test stays red until the change is built, so each pb_done here is one more red gate.
   await t.tool("pb_done", {});
@@ -211,7 +218,7 @@ test("footer: the where line stands after a gate and a review end, and at every 
   assert.equal(t.statuses.pb, undefined, "nothing is drawn before pb is asked for anything");
 
   await t.run("plan", "let admins cancel a pending order");
-  assert.equal(t.statuses.pb, "pb · planning · next: answer what the plan asks; agreeing it locks the tests and builds");
+  assert.equal(t.statuses.pb, "pb · planning · next: /pb:build");
 
   t.statuses.pb = undefined;
   await t.sessionStart();
@@ -219,7 +226,7 @@ test("footer: the where line stands after a gate and a review end, and at every 
 
   await planAndLock(t, async (text, tool) => {
     if (!text.startsWith("[pb:build")) return;
-    assert.equal(t.statuses.pb, "pb · order-cancel · locked, the gate hasn't run · next: /pb:build", "pb_lock redrew it before the build's first step");
+    assert.equal(t.statuses.pb, "pb · order-cancel · building · next: the builder works until pb_done; /pb:build if it stops", "the build session's own line says it is building, before its first gate");
     await tool("write", { path: "src/order.mjs", content: CANCEL_IMPLEMENTATION });
     await tool("pb_done", {});
   });
@@ -292,7 +299,7 @@ test("footer: alt+n puts the next command in the editor, and says the next step 
 test("footer: a live progress line borrows the footer and hands it back", async () => {
   const t = setup();
   await t.run("plan", "let admins cancel a pending order");
-  const where = "pb · planning · next: answer what the plan asks; agreeing it locks the tests and builds";
+  const where = "pb · planning · next: /pb:build";
   assert.equal(t.statuses.pb, where);
   const progress = progressOrWhere(t.ctx());
   progress("gate · npm test");

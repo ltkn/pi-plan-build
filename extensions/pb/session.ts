@@ -88,3 +88,14 @@ export const takeDispatch = (session: string): string | undefined => {
 };
 
 export const forgetDispatch = (session: string) => afterRun.delete(session);
+
+/**
+ * The human's `/pb:build` during planning, per planning session: the only thing that lets the planner lock, and the
+ * build command to dispatch once the lock is confirmed. Agreement in the conversation never locks: the human
+ * decides when planning is over. Kept in memory: a Pi that restarts mid-lock asks the human to type it again.
+ */
+const lockRequests = new Map<string, string>();
+
+export const requestLock = (session: string, buildCommand: string) => lockRequests.set(session, buildCommand);
+export const lockRequested = (session: string): string | undefined => lockRequests.get(session);
+export const forgetLockRequest = (session: string) => lockRequests.delete(session);

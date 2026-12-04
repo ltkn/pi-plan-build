@@ -1,7 +1,8 @@
 /**
  * Planning: /pb:plan, the planner's role on every planning turn, the guard that keeps
  * planning from changing the workspace, and pb_lock, which turns the agreed plan into a brief and locked,
- * red acceptance tests, then dispatches the build. Agreeing the plan in the conversation is the approval.
+ * red acceptance tests, then dispatches the build. The human's /pb:build is the approval: the planner can't lock
+ * before it, however the conversation reads.
  */
 import * as fs from "node:fs";
 import * as os from "node:os";
@@ -20,7 +21,7 @@ import { safeBlock, safeLine } from "./markdown.ts";
 import { KEBAB_NAME } from "./names.ts";
 import { PLANNER_SECTION, planPrompt, plannerSection } from "./prompts.ts";
 import { Type } from "./schema.ts";
-import { cmd, dispatchAfterRun, hasRole, post, requireRole, sessionOf, workspaceSiblings } from "./session.ts";
+import { cmd, dispatchAfterRun, forgetLockRequest, hasRole, lockRequested, post, requireRole, sessionOf, workspaceSiblings } from "./session.ts";
 import { lockedTestCommand, describeLockedTest, testTitlesOf } from "./test-spec.ts";
 import { cacheDirs, workingSandbox } from "./sandbox.ts";
 import { type Sandbox, Decisions, EXECUTION_TOOLS, commandCap, commandRisk, sandboxCommand } from "./shell-rules.ts";
@@ -271,6 +272,7 @@ function stopPlanning(ctx: ExtensionContext) {
   if (active.name) return ctx.ui.notify(`${active.name} is locked, so its plan is over: /${cmd("build")} builds it, /${cmd("commit")} ends it, or /${cmd("plan")} <what> starts another.`, "warning");
   if (liveElsewhere(active, sessionOf(ctx))) return ctx.ui.notify("The plan is being worked on in another session: turn it off there.", "warning");
   discardStagedLock(active.planning);
+  if (active.planning) forgetLockRequest(active.planning);
   clearActive(ctx.cwd);
   appendLog(ctx.cwd, { type: "plan-off" });
   ctx.ui.notify(`Planning is off: this is plain Pi, with the conversation as it is. /${cmd("plan")} plans again from here.`, "info");
@@ -322,7 +324,7 @@ function planningSandbox(cwd: string): Sandbox | undefined {
 
 export function registerPlan(pi: ExtensionAPI) {
   pi.registerCommand(cmd("plan"), {
-    description: `Plan a change with Pi. The project's files stay untouched; agreeing the plan locks its acceptance tests and starts the build. "off" leaves planning; no argument plans on in this conversation.`,
+    description: `Plan a change with Pi. The project's files stay untouched; /pb:build locks its acceptance tests and starts the build when you are happy with it. "off" leaves planning; no argument plans on in this conversation.`,
     handler: async (args, ctx) => {
       const what = args.trim();
       if (what === "off") return stopPlanning(ctx);
@@ -349,6 +351,7 @@ export function registerPlan(pi: ExtensionAPI) {
       }));
       markLiveSession(session);
       discardStagedLock(active?.planning);
+      forgetLockRequest(session);
       appendLog(ctx.cwd, { type: "plan", ...(what ? {} : { resumed: true }) });
       writeActive(ctx.cwd, { planning: session, pid: process.pid, since: now(), ...(planningSnapshot ? { planningSnapshot } : {}), planningTrees, lockRounds: 0 }, humanAuthority(session));
       await applyPlannerModel(pi, ctx, config.planner);
@@ -379,7 +382,7 @@ export function registerPlan(pi: ExtensionAPI) {
     const ev = e as { toolName: string; toolCallId?: string; input: Record<string, unknown> };
     // Planning has no write tool: not in a workspace repository, not outside it, not in pb's own state.
     if (ev.toolName === "write" || ev.toolName === "edit")
-      return { block: true, reason: "Planning changes no file. pb_lock writes the acceptance tests once we agree; everything else is the build's." };
+      return { block: true, reason: "Planning changes no file. pb_lock writes the acceptance tests once the human types /pb:build; everything else is the build's." };
     if (!EXECUTION_TOOLS.has(ev.toolName)) return undefined;
     if (ev.toolName !== "bash") return { block: true, reason: "Planning's shell is bash." };
     // The shell looks, measures and runs the project's builds and tests. Where the machine has an OS sandbox, what a
@@ -420,7 +423,7 @@ export function registerPlan(pi: ExtensionAPI) {
   pi.registerTool({
     name: "pb_lock",
     label: "Lock the plan",
-    description: "Once the human agrees with the plan: lock it as a brief and red acceptance tests, then pb starts the build. Follow the lock rules of the planning instructions.",
+    description: "Only when pb asks you to lock (the human typed /pb:build): lock the plan as a brief and red acceptance tests; pb starts the build after pb_lock_confirm. Follow the lock rules of the planning instructions.",
     parameters: Type.Object({
       name: Type.String({ description: "the change's name: lowercase letters, digits and hyphens" }),
       title: Type.String({ description: "one line" }),
@@ -435,6 +438,8 @@ export function registerPlan(pi: ExtensionAPI) {
       if (!active) throw new Error(`No active plan: start one with /${cmd("plan")} <what>.`);
       requireRole(active, session, "planning");
       if (active.name && readLock(ctx.cwd, active.name)) throw new Error(`${active.name} is already locked: it is the build's now.`);
+      // Only the human ends planning: agreeing in the conversation is not the go signal, their /pb:build is.
+      if (!lockRequested(session!)) throw new Error(`Not yet: the human locks the plan by typing /${cmd("build")} when they are happy with it, and pb then asks you to lock. Until then answer and refine; when you think the plan is ready, say so and that /${cmd("build")} locks it.`);
       const { config } = readConfig(ctx.cwd);
       // A new call replaces the tests waiting to be confirmed: their files go first, or they'd block their own paths.
       discardStagedLock(session);
@@ -610,7 +615,9 @@ export function registerPlan(pi: ExtensionAPI) {
           const LOCK = "Lock and build";
           const BACK = "Back to planning";
           const choice = await askSelect(ctx, { title: `Lock ${name}? ${tests.length} acceptance test file${tests.length === 1 ? "" : "s"}: ${tests.map((t) => t.shown).join(", ")}${passing.length ? ` (still passing: ${passing.join(", ")})` : ""}`, options: [LOCK, BACK, "Stop"], body: `asks to lock ${name}`, change: name });
-          if (choice === BACK) throw new Error("Not locked: the human wants to keep planning. Ask what they want changed.");
+          // Either way the human's /pb:build is spent: locking again takes another one.
+          if (choice !== LOCK) forgetLockRequest(session!);
+          if (choice === BACK) throw new Error(`Not locked: the human wants to keep planning. Ask what they want changed; /${cmd("build")} locks it again.`);
           if (choice !== LOCK) {
             written.rollback();
             clearActive(ctx.cwd);
@@ -666,7 +673,10 @@ export function registerPlan(pi: ExtensionAPI) {
             "The build starts in a fresh session.",
           ].join("\n"),
         );
-        if (session) dispatchAfterRun(session, `/${cmd("build")}`);
+        if (session) {
+          dispatchAfterRun(session, lockRequested(session) ?? `/${cmd("build")}`);
+          forgetLockRequest(session);
+        }
         return { content: [{ type: "text", text: "Locked. pb starts the build in a fresh session: stop here." }], details: undefined, terminate: true };
       } catch (e) {
         written.rollback();

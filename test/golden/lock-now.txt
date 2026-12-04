@@ -1,0 +1,3 @@
+words: 57
+
+[pb:lock] I typed /pb:build: planning is over. Lock what we agreed, the Decided list as it stands, as the lock rules say: call pb_lock, read why each test fails, then call pb_lock_confirm. If a choice only I can make is still open and the tests depend on it, ask it in one short question instead of locking.

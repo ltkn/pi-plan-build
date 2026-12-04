@@ -151,7 +151,7 @@ test("locked tests: end to end, a test in the project's own suite is red-checked
     const t = setup(NODE_SUITE);
     const seen: { red?: string; confirmed?: string } = {};
     t.agent.script = async (text, tool) => {
-      if (text.startsWith("[pb:plan]")) {
+      if (text.startsWith("[pb:lock]")) {
         seen.red = (await tool("pb_lock", LOCK({ tests: [{ path: "test/order-cancel.test.mjs", content: NATIVE_TEST }] }))).text;
         seen.confirmed = (await tool("pb_lock_confirm", {})).text;
       }
@@ -162,6 +162,7 @@ test("locked tests: end to end, a test in the project's own suite is red-checked
       }
     };
     await t.run("plan", "cancel orders");
+    await t.run("build");
     assert.match(seen.red ?? "", /- test\/order-cancel\.test\.mjs \(`node --test test\/order-cancel\.test\.mjs`\): 2 of its cases failed/);
     assert.deepEqual(t.state("order-cancel", "lock.json").tests[0].native, { runner: "node-test", cases: 2 });
     const gate = t.state("order-cancel", "gate.json").last;
@@ -178,7 +179,7 @@ test("locked tests: end to end, a native locked test the suite stops running tur
     t.answers.select.push("Accept the new test script");
     const reports: string[] = [];
     t.agent.script = async (text, tool) => {
-      if (text.startsWith("[pb:plan]")) await lockAndConfirm(tool, LOCK({ tests: [{ path: "test/order-cancel.test.mjs", content: NATIVE_TEST }] }));
+      if (text.startsWith("[pb:lock]")) await lockAndConfirm(tool, LOCK({ tests: [{ path: "test/order-cancel.test.mjs", content: NATIVE_TEST }] }));
       if (!text.startsWith("[pb:build")) return;
       // Half the behaviour: the shipped order is never refused.
       await tool("write", { path: "src/order.mjs", content: 'export function cancel(order) {\n  return { ...order, status: "CANCELLED" };\n}\n' });
@@ -189,6 +190,7 @@ test("locked tests: end to end, a native locked test the suite stops running tur
       reports.push((await tool("pb_done", {})).text);
     };
     await t.run("plan", "cancel orders");
+    await t.run("build");
     assert.match(reports[0], /locked tests `npm test --silent`: test\/order-cancel\.test\.mjs: 1 of its cases failed:\n\s+- test\.a shipped order refuses/);
     assert.match(t.selectTitles.join("\n"), /package\.json's test script changed during the build/, "the hashed script is the human's to accept");
     assert.match(reports[1], /test\/order-cancel\.test\.mjs: the project's test command reported 0 passed cases of the 2 it declares: it did not run it at all/, "accepted or not, a suite that no longer runs the contract can't prove it");

@@ -19,6 +19,7 @@ import {
   explorerBrief,
   findingsTask,
   followUpBrief,
+  lockNowPrompt,
   planPrompt,
   plannerSection,
   refereeBrief,
@@ -57,6 +58,10 @@ const RENDERED: Record<string, string> = {
   "planner-section": plannerSection(undefined, TEMP, false),
   "planner-section-sandboxed": plannerSection(undefined, TEMP, true),
   plan: planPrompt("let admins cancel a pending order"),
+  // The human's /pb:build during planning: the only message that lets the planner lock.
+  "lock-now": lockNowPrompt(),
+  "lock-now-direction": lockNowPrompt(DIRECTION),
+  "builder-direction": builderPrompt({ lock: LOCK, brief: BRIEF, temp: TEMP, direction: DIRECTION }),
   builder: builderPrompt({ lock: LOCK, brief: BRIEF, temp: TEMP }),
   "builder-sandboxed": builderPrompt({ lock: LOCK, brief: BRIEF, temp: TEMP, sandboxed: true }),
   // A locked test in the project's own framework: the builder is told how to run it alone, and that the suite proves it.

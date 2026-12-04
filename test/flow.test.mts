@@ -40,7 +40,7 @@ test("flow: the final report says what the change cost: each interruption, plann
   const t = setup();
   t.answers.select.push("Refuse");
   t.agent.script = async (text, tool) => {
-    if (text.startsWith("[pb:plan]")) {
+    if (text.startsWith("[pb:lock]")) {
       await tool("bash", { command: "echo x > src/order.mjs" });
       await lockAndConfirm(tool);
     }
@@ -50,6 +50,7 @@ test("flow: the final report says what the change cost: each interruption, plann
     }
   };
   await t.run("plan", "cancel orders");
+  await t.run("build");
   assert.match(t.lastPost(), /\nCost: you were asked 1 time \(under a minute answering\) · planning under a minute · building under a minute, of which 1 gate run under a minute and 1 review under a minute\.\n/);
   const asked = fs.readFileSync(path.join(t.repo, ".pi/pb/log.jsonl"), "utf8").split("\n").filter((l) => l.includes('"asked"'));
   assert.equal(asked.length, 1);
@@ -64,10 +65,11 @@ test("flow: a test that already passes goes back to the planner, and nothing it 
   const passing = LOCK({ tests: [{ path: "acceptance/order.mjs", content: "console.log('ok');\n" }] });
   let answer = "";
   t.agent.script = async (text, tool) => {
-    if (!text.startsWith("[pb:plan]")) return;
+    if (!text.startsWith("[pb:lock]")) return;
     answer = (await tool("pb_lock", passing)).error ?? "";
   };
   await t.run("plan", "cancel orders");
+  await t.run("build");
   assert.match(answer, /already pass/);
   assert.match(answer, /round 1 of 2/);
   assert.equal(fs.existsSync(path.join(t.repo, "acceptance/order.mjs")), false, "rolled back");
@@ -80,7 +82,7 @@ test("flow: the red check shows why each test fails before anything is locked, s
   const brokenSetup = `import { spawnSync } from "node:child_process";\nimport assert from "node:assert/strict";\nconst r = spawnSync("node", ["missing-probe.mjs"], { encoding: "utf8" });\nassert.equal(r.status, 0, r.stderr);\n`;
   const seen: { first?: string; activeName?: string; second?: string; confirmed?: string } = {};
   t.agent.script = async (text, tool) => {
-    if (!text.startsWith("[pb:plan]")) return;
+    if (!text.startsWith("[pb:lock]")) return;
     seen.first = (await tool("pb_lock", LOCK({ tests: [{ path: "acceptance/order.mjs", content: brokenSetup }] }))).text;
     seen.activeName = t.active().name;
     // The planner reads "Cannot find module … missing-probe.mjs" and fixes the test: the new call replaces the staged one.
@@ -88,6 +90,7 @@ test("flow: the red check shows why each test fails before anything is locked, s
     seen.confirmed = (await tool("pb_lock_confirm", {})).text;
   };
   await t.run("plan", "cancel orders");
+  await t.run("build");
   assert.match(seen.first ?? "", /Red check: pb wrote the tests and ran each one as the gate will\. Nothing is locked yet\./);
   assert.match(seen.first ?? "", /- acceptance\/order\.mjs: failed \(exit 1\)[\s\S]*missing-probe\.mjs/, "the planner sees what the test failed on");
   assert.equal(seen.activeName, undefined, "not locked by the red check");
@@ -106,7 +109,7 @@ test("flow: pb_lock_confirm locks only what the red check ran", async () => {
   ] as const) {
     const t = setup();
     t.agent.script = async (text, tool) => {
-      if (!text.startsWith("[pb:plan]")) return;
+      if (!text.startsWith("[pb:lock]")) return;
       if (between) {
         await tool("pb_lock", LOCK());
         between(t);
@@ -114,6 +117,7 @@ test("flow: pb_lock_confirm locks only what the red check ran", async () => {
       outcomes[label] = (await tool("pb_lock_confirm", {})).error ?? "locked";
     };
     await t.run("plan", "cancel orders");
+    await t.run("build");
     assert.equal(t.active().name, undefined, `${label}: not locked`);
     if (label === "test edited") assert.equal(fs.existsSync(path.join(t.repo, "acceptance/order.mjs")), true, "a file changed since pb wrote it is left alone, never deleted");
     if (label === "workspace moved") assert.equal(fs.existsSync(path.join(t.repo, "acceptance/order.mjs")), false, "the staged files are put back");
@@ -126,9 +130,10 @@ test("flow: pb_lock_confirm locks only what the red check ran", async () => {
 test("flow: /pb:plan off puts back the tests a red check wrote", async () => {
   const t = setup();
   t.agent.script = async (text, tool) => {
-    if (text.startsWith("[pb:plan]")) await tool("pb_lock", LOCK());
+    if (text.startsWith("[pb:lock]")) await tool("pb_lock", LOCK());
   };
   await t.run("plan", "cancel orders");
+  await t.run("build");
   assert.equal(fs.existsSync(path.join(t.repo, "acceptance/order.mjs")), true, "staged");
   await t.run("plan", "off");
   assert.equal(fs.existsSync(path.join(t.repo, "acceptance/order.mjs")), false);
@@ -138,11 +143,12 @@ test("flow: one pb_lock names every test that can't run, and says what a fixture
   const t = setup();
   let error = "";
   t.agent.script = async (text, tool) => {
-    if (!text.startsWith("[pb:plan]")) return;
+    if (!text.startsWith("[pb:lock]")) return;
     error = (await tool("pb_lock", LOCK({ tests: [{ path: "acceptance/a.mjs", content: "const = 1;\n" }, { path: "acceptance/b.mjs", content: "let let;\n" }] }))).error ?? "";
     error += (await tool("pb_lock", LOCK({ fixtures: [{ source: "acceptance/support.mjs", copies: [], content: "export {};\n" }] }))).error ?? "";
   };
   await t.run("plan", "cancel orders");
+  await t.run("build");
   assert.match(error, /- acceptance\/a\.mjs can't run[\s\S]*- acceptance\/b\.mjs can't run/, "both in one answer");
   assert.match(error, /A helper the tests share is not a fixture: put it inside each test/);
 });
@@ -153,12 +159,13 @@ test("flow: a test that cannot even load is refused at lock, not locked as red, 
   sh(t.repo, "git add -A && git commit -qm kind");
   const errors: string[] = [];
   t.agent.script = async (text, tool) => {
-    if (!text.startsWith("[pb:plan]")) return;
+    if (!text.startsWith("[pb:lock]")) return;
     errors.push((await tool("pb_lock", LOCK({ tests: [{ path: "acceptance/order.mjs", content: "const = 1;\n" }] }))).error ?? "");
     errors.push((await tool("pb_lock", LOCK({ tests: [{ path: "acceptance/kind.mts", content: 'import { Kind } from "../src/kind.ts";\nconsole.log(Kind);\n' }] }))).error ?? "");
     errors.push((await lockAndConfirm(tool)).error ?? "");
   };
   await t.run("plan", "cancel orders");
+  await t.run("build");
   assert.match(errors[0], /Not locked:\n- acceptance\/order\.mjs can't run under `node acceptance\/order\.mjs`: SyntaxError: Unexpected token/);
   assert.match(errors[1], /Not locked:\n- acceptance\/kind\.mts can't run .*(?:ERR_UNSUPPORTED_TYPESCRIPT_SYNTAX|ERR_UNKNOWN_FILE_EXTENSION)/);
   assert.equal(fs.existsSync(path.join(t.repo, "acceptance/kind.mts")), false, "rolled back");
@@ -172,7 +179,7 @@ test("flow: /pb:plan off is plain Pi with the conversation kept, and a bare /pb:
   t.agent.script = async (text, tool) => {
     if (text.startsWith("[pb:plan]")) seen.blocked = (await tool("write", { path: "src/order.mjs", content: "x\n" })).blocked;
     if (text === "build it") seen.edited = (await tool("write", { path: "src/helper.mjs", content: "export const help = 1;\n" })).blocked ?? "written";
-    if (text === "lock it") seen.locked = (await lockAndConfirm(tool)).error ?? "locked";
+    if (text === "lock it" || text.startsWith("[pb:lock]")) seen.locked = (await lockAndConfirm(tool)).error ?? "locked";
   };
   await t.run("plan", "cancel orders");
   assert.match(seen.blocked ?? "", /Planning changes no file/);
@@ -194,8 +201,61 @@ test("flow: /pb:plan off is plain Pi with the conversation kept, and a bare /pb:
   t.say("lock it");
   await t.settle();
   assert.ok(t.sections[t.instructions.indexOf("lock it")]?.[PLANNER_SECTION], "the planner's role is back");
-  assert.equal(seen.locked, "locked");
+  assert.match(seen.locked ?? "", /^Not yet: the human locks the plan by typing \/pb:build/, "agreement in the conversation never locks");
+  assert.equal(t.active().name, undefined);
+  await t.run("build");
+  assert.equal(seen.locked, "locked", "the human's /pb:build does");
   assert.deepEqual(t.state("order-cancel", "lock.json").changedWhilePlanning, [], "what plain Pi built is where the plan starts, not a planning write");
+});
+
+test("flow: only the human's /pb:build ends planning: not a word in the chat, not another session, not a request a new plan replaced", async () => {
+  const t = setup();
+  const errors: string[] = [];
+  let lockOnAsk = false;
+  t.agent.script = async (text, tool) => {
+    if (text === "approved, go ahead") errors.push((await tool("pb_lock", LOCK())).error ?? "staged");
+    if (text.startsWith("[pb:lock]") && lockOnAsk) errors.push((await lockAndConfirm(tool)).error ?? "locked");
+  };
+  await t.run("plan", "cancel orders");
+  t.say("approved, go ahead");
+  await t.settle();
+  assert.match(errors[0] ?? "", /^Not yet: the human locks the plan by typing \/pb:build/);
+  assert.equal(fs.existsSync(path.join(t.repo, "acceptance/order.mjs")), false, "nothing was written");
+
+  // Another live session's /pb:build can't end this session's plan.
+  const mine = t.active();
+  const other = path.join(t.workspace, "other.jsonl");
+  fs.writeFileSync(other, "{}\n");
+  markLiveSession(other);
+  fs.writeFileSync(path.join(t.repo, ".pi/pb/active.json"), JSON.stringify({ ...mine, planning: other }));
+  const sent = t.instructions.length;
+  await t.run("build");
+  assert.match(t.notes.at(-1) ?? "", /The plan is in another session/);
+  assert.equal(t.instructions.length, sent, "no lock was asked for");
+  forgetLiveSession(other);
+  fs.writeFileSync(path.join(t.repo, ".pi/pb/active.json"), JSON.stringify(mine));
+
+  // The planner asked a question instead of locking; a resumed plan forgets the /pb:build it answered.
+  await t.run("build");
+  assert.ok(t.instructions.at(-1)?.startsWith("[pb:lock]"));
+  await t.run("plan", "off");
+  await t.run("plan");
+  t.say("approved, go ahead");
+  await t.settle();
+  assert.match(errors[1] ?? "", /^Not yet/, "a plan turned off and on again needs a new /pb:build");
+  await t.run("build");
+  await t.run("plan", "cancel orders, and refund them");
+  t.say("approved, go ahead");
+  await t.settle();
+  assert.match(errors[2] ?? "", /^Not yet/, "and so does a new plan");
+
+  // The human's direction reaches the lock and then the builder.
+  lockOnAsk = true;
+  await t.run("build", "keep the error message short");
+  assert.equal(errors[3], "locked");
+  assert.match(t.instructions.find((x) => x.startsWith("[pb:lock]") && x.includes("keep the error message short")) ?? "", /My direction for the build/);
+  assert.match(t.instructions.at(-1) ?? "", /^\[pb:build\][\s\S]*keep the error message short/, "the dispatched build carries it");
+  assert.equal(t.state("order-cancel", "gate.json").direction, "keep the error message short");
 });
 
 test("flow: /pb:plan off leaves a locked change and another live session's plan alone; a dead planner's plan can be turned off", async () => {
@@ -323,10 +383,11 @@ test("flow: a rejected lock leaves a file someone added in its new folder alone"
   t.write("tests/notes.txt", "human\n");
   let error = "";
   t.agent.script = async (text, tool) => {
-    if (text.startsWith("[pb:plan]"))
+    if (text.startsWith("[pb:lock]"))
       error = (await tool("pb_lock", LOCK({ tests: [{ path: "acceptance/order.mjs", content: "console.log('ok');\n" }]}))).error ?? "";
   };
   await t.run("plan", "cancel orders");
+  await t.run("build");
   assert.match(error, /already pass/);
   assert.equal(fs.existsSync(path.join(t.repo, "acceptance/order.mjs")), false, "pb's test file is rolled back");
   assert.equal(t.read("tests/notes.txt"), "human\n", "someone else's file survives");
@@ -336,13 +397,14 @@ test("flow: planning can't write the project, and pb_lock refuses a path that ex
   const t = setup();
   const seen: { write?: string; outside?: string; powershell?: string; lock?: string } = {};
   t.agent.script = async (text, tool) => {
-    if (!text.startsWith("[pb:plan]")) return;
+    if (!text.startsWith("[pb:lock]")) return;
     seen.write = (await tool("write", { path: "src/order.mjs", content: "x" })).blocked;
     seen.outside = (await tool("write", { path: path.join(t.workspace, "outside.txt"), content: "x" })).blocked;
     seen.powershell = (await tool("powershell", { command: "Write-Output x" })).blocked;
     seen.lock = (await tool("pb_lock", LOCK({ tests: [{ path: "src/order.mjs", content: ORDER_TEST }] }))).error;
   };
   await t.run("plan", "cancel orders");
+  await t.run("build");
   assert.match(seen.write ?? "", /Planning changes no file/);
   assert.match(seen.outside ?? "", /Planning changes no file/, "no write channel outside the workspace either");
   assert.match(seen.powershell ?? "", /Planning's shell is bash/, "an execution tool pb cannot judge is blocked");
@@ -355,9 +417,10 @@ test("flow: a lock the human sends back rolls its files back even after formatti
   const t = setup({ config: { lock: "confirm", commands: { ".": { format, build: null, test: null, lint: null, analyzers: [] } } } });
   t.answers.select.push("Back to planning");
   t.agent.script = async (text, tool) => {
-    if (text.startsWith("[pb:plan]")) await lockAndConfirm(tool);
+    if (text.startsWith("[pb:lock]")) await lockAndConfirm(tool);
   };
   await t.run("plan", "cancel orders");
+  await t.run("build");
   assert.equal(fs.existsSync(path.join(t.repo, "acceptance/order.mjs")), false, "the rejected lock left no file behind");
 });
 
@@ -365,10 +428,11 @@ test("flow: every acceptance test is run on its own at lock, so a second one tha
   const t = setup();
   let error = "";
   t.agent.script = async (text, tool) => {
-    if (!text.startsWith("[pb:plan]")) return;
+    if (!text.startsWith("[pb:lock]")) return;
     error = (await tool("pb_lock", LOCK({ tests: [{ path: "acceptance/order.mjs", content: ORDER_TEST }, { path: "acceptance/other.mjs", content: "console.log('ok');\n" }] }))).error ?? "";
   };
   await t.run("plan", "cancel orders");
+  await t.run("build");
   assert.match(error, /already pass, so they don't test the change: acceptance\/other\.mjs\./);
   assert.equal(t.active().name, undefined, "not locked");
 });
@@ -377,9 +441,10 @@ test("flow: an acceptance test named like the project's own tests is refused, si
   const t = setup({ ui: false });
   let error = "";
   t.agent.script = async (text, tool) => {
-    if (text.startsWith("[pb:plan]")) error = (await tool("pb_lock", LOCK({ tests: [{ path: "src/order.test.mjs", content: ORDER_TEST }] }))).error ?? "";
+    if (text.startsWith("[pb:lock]")) error = (await tool("pb_lock", LOCK({ tests: [{ path: "src/order.test.mjs", content: ORDER_TEST }] }))).error ?? "";
   };
   await t.run("plan", "cancel orders");
+  await t.run("build");
   assert.match(error, /named like the project's own tests/);
   assert.equal(fs.existsSync(path.join(t.repo, "src/order.test.mjs")), false);
 });
@@ -441,7 +506,8 @@ test("flow: the planner's role is a system-prompt section while planning, gone i
   await planAndLock(t, implementer);
   assert.ok(t.sections[0].pb_planner?.includes("senior engineer"));
   assert.ok(t.sections[0].pb_planner?.includes("Through the real entry point"), "the lock rules travel with the role");
-  assert.equal(t.sections[1].pb_planner, undefined);
+  assert.ok(t.sections[1].pb_planner?.includes("senior engineer"), "the turn /pb:build asks to lock is still planning");
+  assert.equal(t.sections[2].pb_planner, undefined);
 });
 
 test("flow: an idea the planner hears in the conversation: /pb:approach is no longer a command", async () => {
@@ -476,9 +542,10 @@ test("flow: headless, a code-loading flag cannot hide in a test file name", asyn
   const t = setup({ ui: false });
   let error = "";
   t.agent.script = async (text, tool) => {
-    if (text.startsWith("[pb:plan]")) error = (await tool("pb_lock", LOCK({ tests: [{ path: "--require=/tmp/evil.js", content: "process.exit(1);\n" }] }))).error ?? "";
+    if (text.startsWith("[pb:lock]")) error = (await tool("pb_lock", LOCK({ tests: [{ path: "--require=/tmp/evil.js", content: "process.exit(1);\n" }] }))).error ?? "";
   };
   await t.run("plan", "cancel orders");
+  await t.run("build");
   assert.match(error, /node <file>/);
   assert.equal(fs.existsSync(path.join(t.repo, "acceptance/order.mjs")), false);
 });
@@ -487,9 +554,10 @@ test("flow: headless, a test path outside the repository is refused", async () =
   const t = setup({ ui: false });
   let error = "";
   t.agent.script = async (text, tool) => {
-    if (text.startsWith("[pb:plan]")) error = (await tool("pb_lock", LOCK({ tests: [{ path: "../evil.js", content: "process.exit(1);\n" }] }))).error ?? "";
+    if (text.startsWith("[pb:lock]")) error = (await tool("pb_lock", LOCK({ tests: [{ path: "../evil.js", content: "process.exit(1);\n" }] }))).error ?? "";
   };
   await t.run("plan", "cancel orders");
+  await t.run("build");
   assert.match(error, /not a path in the project/);
   assert.equal(t.confirmTitles.length, 0);
   assert.equal(fs.existsSync(path.join(t.repo, "acceptance/order.mjs")), false);
@@ -499,9 +567,10 @@ test("flow: headless, an absolute test path is refused", async () => {
   const t = setup({ ui: false });
   let error = "";
   t.agent.script = async (text, tool) => {
-    if (text.startsWith("[pb:plan]")) error = (await tool("pb_lock", LOCK({ tests: [{ path: "/tmp/evil.js", content: "process.exit(1);\n" }] }))).error ?? "";
+    if (text.startsWith("[pb:lock]")) error = (await tool("pb_lock", LOCK({ tests: [{ path: "/tmp/evil.js", content: "process.exit(1);\n" }] }))).error ?? "";
   };
   await t.run("plan", "cancel orders");
+  await t.run("build");
   assert.match(error, /not a path in the project/);
   assert.equal(t.confirmTitles.length, 0);
   assert.equal(fs.existsSync(path.join(t.repo, "acceptance/order.mjs")), false);
@@ -597,9 +666,10 @@ test("flow: headless, a test file named like a DB client is not refused as a rem
   const t = setup({ ui: false });
   let error = "";
   t.agent.script = async (text, tool) => {
-    if (text.startsWith("[pb:plan]")) error = (await lockAndConfirm(tool, LOCK({ tests: [{ path: "acceptance/mysql-update.mjs", content: ORDER_TEST }] }))).error ?? "";
+    if (text.startsWith("[pb:lock]")) error = (await lockAndConfirm(tool, LOCK({ tests: [{ path: "acceptance/mysql-update.mjs", content: ORDER_TEST }] }))).error ?? "";
   };
   await t.run("plan", "cancel orders");
+  await t.run("build");
   assert.equal(error, "", "a filename is not a remote write");
   assert.deepEqual(t.state("order-cancel", "lock.json").tests.map((x: { path: string }) => x.path), ["acceptance/mysql-update.mjs"]);
 });
@@ -663,10 +733,11 @@ test("flow: a repository the lock names is part of the change with no `workspace
   const t = setup({ sibling: true, ui: false });
   let error = "";
   t.agent.script = async (text, tool) => {
-    if (!text.startsWith("[pb:plan]")) return;
+    if (!text.startsWith("[pb:lock]")) return;
     error = (await lockAndConfirm(tool, LOCK({ repos: ["../web"] }))).error ?? "";
   };
   await t.run("plan", "cancel orders");
+  await t.run("build");
   assert.equal(error, "", "naming it at the lock needs no config");
   assert.deepEqual(t.state("order-cancel", "lock.json").repos.map((r: { name: string }) => r.name), [".", "../web"]);
 });

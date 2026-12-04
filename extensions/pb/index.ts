@@ -34,7 +34,7 @@ import { recoverPendingLock, registerPlan } from "./plan.ts";
 import { removeStaleGateWorkspaces } from "./gate-workspace.ts";
 import { registerResearch } from "./research.ts";
 import { registerReview } from "./review.ts";
-import { forgetDispatch, sessionOf, takeDispatch } from "./session.ts";
+import { forgetDispatch, forgetLockRequest, sessionOf, takeDispatch } from "./session.ts";
 import { registerStatus } from "./status.ts";
 import { registerUndo } from "./undo.ts";
 import { dropPrivateIndexes } from "./workspace.ts";
@@ -81,6 +81,7 @@ export default function pb(pi: ExtensionAPI) {
     const session = sessionOf(ctx);
     if (session) {
       forgetDispatch(session);
+      forgetLockRequest(session);
       forgetLiveSession(session);
     }
     dropPrivateIndexes();
