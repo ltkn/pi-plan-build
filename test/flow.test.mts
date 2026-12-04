@@ -60,6 +60,64 @@ test("flow: the final report says what the change cost: each interruption, plann
   delete process.env.MOCK_REVIEW;
 }));
 
+test("flow: the tests are written in a fresh context from the brief and the behaviours, and only the test files reach the tree", async () => {
+  const t = setup();
+  process.env.MOCK_WRITER_BRIEF_OUT = path.join(t.workspace, "writer-brief.md");
+  process.env.MOCK_ARGS_OUT = path.join(t.workspace, "writer-args.txt");
+  process.env.MOCK_WRITER_NOTE = "behaviour 1 says nothing about a refund: tested the cancel only";
+  process.env.MOCK_WRITER_EXTRA = JSON.stringify([{ path: "src/order.mjs", content: "export const cancel = () => ({ status: 'CANCELLED' });\n" }]);
+  const seen: { red?: string } = {};
+  t.agent.script = async (text, tool) => {
+    if (text.startsWith("[pb:plan]")) t.say("a planning secret: the writer must not see this conversation");
+    if (text.startsWith("[pb:lock]")) seen.red = (await tool("pb_lock", { ...LOCK({ tests: undefined }), behaviours: ["cancelling a pending order through cancel() returns it CANCELLED"], notes: "use the real module" })).text;
+  };
+  process.env.MOCK_WRITER_TESTS = JSON.stringify([{ path: "acceptance/order.mjs", content: ORDER_TEST }]);
+  const source = t.read("src/order.mjs");
+  await t.run("plan", "cancel orders");
+  await t.run("build");
+  for (const name of ["MOCK_WRITER_BRIEF_OUT", "MOCK_ARGS_OUT", "MOCK_WRITER_NOTE", "MOCK_WRITER_EXTRA", "MOCK_WRITER_TESTS"]) delete process.env[name];
+  const brief = fs.readFileSync(path.join(t.workspace, "writer-brief.md"), "utf8");
+  assert.match(brief, /## Brief\n# Admins can cancel|## Brief\n## Goal/, "the writer gets the brief");
+  assert.match(brief, /## The behaviours to prove, one test file each\n1\. cancelling a pending order through cancel\(\) returns it CANCELLED/);
+  assert.match(brief, /## The planner's notes on the last attempt\nuse the real module/);
+  assert.match(brief, /- the project: test command/, "and how each repository's tests run");
+  assert.doesNotMatch(brief, /planning secret|\[pb:plan\]/, "never the planning conversation");
+  const args = fs.readFileSync(path.join(t.workspace, "writer-args.txt"), "utf8");
+  assert.match(args, /try-guard/, "its shell goes through pb_try's guard and sandbox");
+  assert.match(args, /report_tests/);
+  assert.match(seen.red ?? "", /Red check: a fresh test writer wrote 1 test file/);
+  assert.match(seen.red ?? "", /The test writer's note: behaviour 1 says nothing about a refund/, "what the writer couldn't do reaches the planner");
+  assert.match(seen.red ?? "", /Which behaviour each proves: acceptance\/order\.mjs → 1\./);
+  assert.equal(t.read("acceptance/order.mjs"), ORDER_TEST, "the test the writer wrote is staged in the real tree");
+  assert.equal(t.read("src/order.mjs"), source, "what else the writer changed in its copy stays there");
+});
+
+test("flow: a test writer's report is read as hostile input: a link, a file it never wrote, a silence", async () => {
+  const outcomes: string[] = [];
+  for (const [tests, silent] of [
+    [[{ path: "acceptance/order.mjs", link: "/etc/hosts" }], false],
+    [[{ path: "acceptance/ghost.mjs" }], false],
+    [[], true],
+  ] as const) {
+    const t = setup();
+    process.env.MOCK_WRITER = silent ? "silent" : "";
+    t.agent.script = async (text, tool) => {
+      if (!text.startsWith("[pb:lock]")) return;
+      process.env.MOCK_WRITER_TESTS = JSON.stringify(tests);
+      outcomes.push((await tool("pb_lock", { ...LOCK({ tests: undefined }), behaviours: ["one behaviour"] })).error ?? "locked");
+    };
+    await t.run("plan", "cancel orders");
+    await t.run("build");
+    delete process.env.MOCK_WRITER;
+    delete process.env.MOCK_WRITER_TESTS;
+    assert.equal(t.active().name, undefined, "nothing locked");
+    assert.equal(fs.existsSync(path.join(t.repo, "acceptance")), false, "nothing written");
+  }
+  assert.match(outcomes[0], /acceptance\/order\.mjs: the writer left something other than a file there/);
+  assert.match(outcomes[1], /acceptance\/ghost\.mjs: the writer reported it but wrote no such file/);
+  assert.match(outcomes[2], /the test writer never reported its tests/);
+});
+
 test("flow: a test that already passes goes back to the planner, and nothing it wrote stays", async () => {
   const t = setup();
   const passing = LOCK({ tests: [{ path: "acceptance/order.mjs", content: "console.log('ok');\n" }] });
@@ -91,7 +149,7 @@ test("flow: the red check shows why each test fails before anything is locked, s
   };
   await t.run("plan", "cancel orders");
   await t.run("build");
-  assert.match(seen.first ?? "", /Red check: pb wrote the tests and ran each one as the gate will\. Nothing is locked yet\./);
+  assert.match(seen.first ?? "", /Red check: a fresh test writer wrote 1 test file from the brief and your behaviours, and pb ran each one as the gate will\. Nothing is locked yet\./);
   assert.match(seen.first ?? "", /- acceptance\/order\.mjs: failed \(exit 1\)[\s\S]*missing-probe\.mjs/, "the planner sees what the test failed on");
   assert.equal(seen.activeName, undefined, "not locked by the red check");
   assert.match(seen.second ?? "", /Red check/, "a corrected call replaces the staged tests instead of colliding with their files");
@@ -505,7 +563,7 @@ test("flow: the planner's role is a system-prompt section while planning, gone i
   const t = setup();
   await planAndLock(t, implementer);
   assert.ok(t.sections[0].pb_planner?.includes("senior engineer"));
-  assert.ok(t.sections[0].pb_planner?.includes("Through the real entry point"), "the lock rules travel with the role");
+  assert.ok(t.sections[0].pb_planner?.includes("through which entry point"), "the lock rules travel with the role");
   assert.ok(t.sections[1].pb_planner?.includes("senior engineer"), "the turn /pb:build asks to lock is still planning");
   assert.equal(t.sections[2].pb_planner, undefined);
 });

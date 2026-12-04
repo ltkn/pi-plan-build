@@ -11,6 +11,10 @@
 // MOCK_REFEREE (the referee): a JSON report_ruling report ({ rulings, questions }), or { ruling, why } given to every
 // request its brief names; "silent" rules nothing. Unset rules "contract" with no question, so a lock-change request
 // reaches the human in pb's own words unless a test says otherwise. MOCK_REFEREE_BRIEF_OUT receives the referee's brief.
+// MOCK_WRITER_TESTS (the test writer): a JSON array [{ path, content }] it writes into its copy (a `../<name>/…` path
+// into `../sibling-<name>/…`, never outside the copy) and reports through report_tests; MOCK_WRITER_NOTE is its note,
+// MOCK_WRITER_BRIEF_OUT receives its brief, and MOCK_WRITER="silent" reports nothing. An entry with `link` instead of
+// `content` is a symbolic link to that target; MOCK_WRITER_EXTRA ([{ path, content }]) is written but never reported.
 // MOCK_REVIEW_HOLD_MS: a reviewer that stays busy this long before reporting, so a test can act mid-review.
 // MOCK_REVIEW_STEPS (the reviewer): how many read calls it makes before reporting; over RPC it then waits for pb's
 // steering message (MOCK_STEER_OUT receives it) and reports only after that, as a run that is told to wrap up does.
@@ -24,6 +28,7 @@
 // with "handled" or "queued": no run follows.
 // Like Pi, `--tools` replaces the whole tool selection: a report through a tool it doesn't name never happens.
 import * as fs from "node:fs";
+import * as path from "node:path";
 
 const argv = process.argv.slice(2);
 const id = `mock-${process.pid}-${Date.now()}`;
@@ -139,7 +144,8 @@ if (system.includes("You are a TRIER")) {
 const mode = process.env.MOCK_REVIEW;
 // A reviewer with a step budget: reads first, and pb's steering message is what makes it report.
 const steps = Number(process.env.MOCK_REVIEW_STEPS ?? 0);
-if (steps) {
+const reviewing = argv.includes("--tools") && argv[argv.indexOf("--tools") + 1].split(",").includes("report_findings");
+if (steps && reviewing) {
   const read = (n) => say([{ type: "toolCall", id: `read-${n}`, name: "read", arguments: { path: `src/f${n}.mjs` } }]);
   for (let n = 0; n < steps; n++) read(n);
   if (rpc) {
@@ -175,7 +181,22 @@ const declared = toolsAt >= 0 ? new Set(argv[toolsAt + 1].split(",")) : new Set(
 if (process.env.MOCK_REVIEW_HOLD_MS) await wait(Number(process.env.MOCK_REVIEW_HOLD_MS));
 const followUp = process.env.MOCK_FOLLOW_UP;
 const referee = process.env.MOCK_REFEREE;
-if (declared.has("report_ruling")) {
+if (declared.has("report_tests")) {
+  if (process.env.MOCK_WRITER_BRIEF_OUT) fs.writeFileSync(process.env.MOCK_WRITER_BRIEF_OUT, brief);
+  if (process.env.MOCK_WRITER !== "silent") {
+    const tests = JSON.parse(process.env.MOCK_WRITER_TESTS ?? "[]");
+    const copy = path.dirname(process.cwd());
+    for (const t of [...tests, ...JSON.parse(process.env.MOCK_WRITER_EXTRA ?? "[]")]) {
+      const at = path.resolve(process.cwd(), t.path.replace(/^\.\.\/([^/]+)\//, "../sibling-$1/"));
+      // A path that would leave the copy is reported but never written: pb's own rules refuse it.
+      if (!at.startsWith(`${copy}${path.sep}`)) continue;
+      fs.mkdirSync(path.dirname(at), { recursive: true });
+      if (typeof t.link === "string") fs.symlinkSync(t.link, at);
+      else if (typeof t.content === "string") fs.writeFileSync(at, t.content);
+    }
+    say([{ type: "toolCall", id: "call-1", name: "report_tests", arguments: { tests: tests.map((t, i) => ({ path: t.path, behaviour: i + 1 })), ...(process.env.MOCK_WRITER_NOTE ? { note: process.env.MOCK_WRITER_NOTE } : {}) } }]);
+  }
+} else if (declared.has("report_ruling")) {
   if (process.env.MOCK_REFEREE_BRIEF_OUT) fs.writeFileSync(process.env.MOCK_REFEREE_BRIEF_OUT, brief);
   if (referee !== "silent") {
     const ids = [...brief.matchAll(/^## Request (\d+):/gm)].map((m) => Number(m[1]));

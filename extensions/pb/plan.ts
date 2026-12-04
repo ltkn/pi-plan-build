@@ -26,10 +26,13 @@ import { lockedTestCommand, describeLockedTest, testTitlesOf } from "./test-spec
 import { cacheDirs, workingSandbox } from "./sandbox.ts";
 import { type Sandbox, Decisions, EXECUTION_TOOLS, commandCap, commandRisk, sandboxCommand } from "./shell-rules.ts";
 import { stackCommands } from "./stack.ts";
+import { writeTests } from "./test-writer.ts";
 import { cannotLoad, testsFailed } from "./test-reports.ts";
 import { type Located, type Repo, PROJECT, absolutePath, changedFiles, locate, parseShownPath, projectRepo, repoByName, shownPath, siblingRepo, snapshot, tempRoots, treeId, writableIn } from "./workspace.ts";
 
 const MAX_TEST_FILES = 12;
+/** One behaviour the writer turns into a test: a line, not a specification. */
+const MAX_BEHAVIOUR_CHARS = 1_000;
 const MAX_FIXTURES = 6;
 const MAX_BRIEF_CHARS = 40_000;
 const MAX_RED_ROUNDS = 2;
@@ -428,11 +431,12 @@ export function registerPlan(pi: ExtensionAPI) {
       name: Type.String({ description: "the change's name: lowercase letters, digits and hyphens" }),
       title: Type.String({ description: "one line" }),
       brief: Type.String({ description: "markdown: ## Goal, ## Decisions, ## Out of scope, ## Not covered by tests, ## Pointers, ## Facts" }),
-      tests: Type.Array(Type.Object({ path: Type.String({ description: "a new file, from the project root or ../<repo>/<path>: a test in the project's own framework where pb reads its runner's report (src/test/java/<package>/<Behaviour>Test.java, tests/<behaviour>.rs, src/<module>.test.ts), else a standalone Node script, acceptance/<behaviour>.mjs, run as `node <path>`" }), content: Type.String() })),
+      behaviours: Type.Array(Type.String({ minLength: 1, maxLength: MAX_BEHAVIOUR_CHARS, description: "one acceptance test: the behaviour it proves, through which entry point, the input and the expected outcome" }), { minItems: 1, maxItems: MAX_TEST_FILES, description: "a fresh test writer writes one test per line from the brief and these lines alone" }),
+      notes: Type.Optional(Type.String({ maxLength: TEXT_LIMITS.requestReason, description: "on a second call: what the last red check showed and what the writer must change" })),
       fixtures: Type.Optional(Type.Array(Type.Object({ source: Type.String(), copies: Type.Array(Type.String()), content: Type.String() }))),
       repos: Type.Optional(Type.Array(Type.String({ description: "../<name>" }))),
     }),
-    async execute(_id, params, signal, _onUpdate, ctx) {
+    async execute(_id, params, signal, onUpdate, ctx) {
       const session = sessionOf(ctx);
       const active = readActive(ctx.cwd);
       if (!active) throw new Error(`No active plan: start one with /${cmd("plan")} <what>.`);
@@ -466,18 +470,8 @@ export function registerPlan(pi: ExtensionAPI) {
         if (!content || content.length > TEXT_LIMITS.lockedFile) return void problems.push(`${what} ${s}: content must be 1 to ${TEXT_LIMITS.lockedFile} characters`);
         return { at, shown: s, content };
       };
-      if (!params.tests.length || params.tests.length > MAX_TEST_FILES) problems.push(`tests: 1 to ${MAX_TEST_FILES} files`);
-      const tests = params.tests.slice(0, MAX_TEST_FILES).flatMap((t) => {
-        const f = parseNew(t.path, "test", t.content);
-        if (!f) return [];
-        // A file named like the project's own tests is one of them, proven from its runner's report; anything else
-        // is a standalone Node script, run as `node <file>`.
-        const form = classifyLockedTest({ repo: f.at.repo, rel: f.at.rel, content: f.content, testCommand: stackCommands(f.at.repo.root, f.at.repo.name, config).test, isTestPath: isTestPath(f.at.rel) });
-        if (form.kind === "refused") return void problems.push(`test ${f.shown}: ${form.reason}`), [];
-        if (form.kind === "native") return [{ ...f, native: form.lock }];
-        if (!ACCEPTANCE_FILE.test(f.at.rel) || !lockedTestCommand(f.at.rel)) return void problems.push(`test ${f.shown}: an acceptance test outside the project's own test folders is a Node script pb runs as \`node <file>\` (.mjs, .cjs, .js, .mts, .cts or .ts)`), [];
-        return [f];
-      });
+      const behaviours = params.behaviours.map((b) => safeLine(b)).filter(Boolean);
+      if (!behaviours.length || behaviours.length > MAX_TEST_FILES || behaviours.some((b) => b.length > MAX_BEHAVIOUR_CHARS)) problems.push(`behaviours: 1 to ${MAX_TEST_FILES} lines of at most ${MAX_BEHAVIOUR_CHARS} characters`);
       if ((params.fixtures ?? []).length > MAX_FIXTURES) problems.push(`fixtures: at most ${MAX_FIXTURES}`);
       const fixtures = (params.fixtures ?? []).slice(0, MAX_FIXTURES).flatMap((x) => {
         if (!x.copies.length || x.copies.length > 4)
@@ -492,6 +486,38 @@ export function registerPlan(pi: ExtensionAPI) {
         return repo;
       });
       if (problems.length) throw new Error(`Not locked:\n${problems.map((p) => `- ${p}`).join("\n")}`);
+
+      // The tests are written in a fresh context, from the brief and the behaviours: this conversation keeps its room
+      // for the plan, and a behaviour the brief can't carry shows up now rather than in the build.
+      const wrote = await writeTests({
+        ctx,
+        config,
+        model: ctx.model ? `${ctx.model.provider}/${ctx.model.id}` : undefined,
+        thinking: pi.getThinkingLevel(),
+        brief,
+        behaviours,
+        ...(params.notes ? { notes: params.notes } : {}),
+        fixtures: fixtures.flatMap((x) => [x.source, ...x.copies]).map((f) => ({ path: f.shown, content: f.content })),
+        signal,
+        sessionDir: path.join(ctx.cwd, STATE_DIR, "research"),
+        onUpdate,
+      });
+      const writerNote = wrote.note ? `\nThe test writer's note: ${wrote.note}` : "";
+      if (wrote.problem) throw new Error(`Not locked: ${wrote.problem}.${writerNote}\nCall pb_lock again, with notes for the writer if the behaviours or the brief need more.`);
+      const behaviourOf = new Map(wrote.tests.map((t) => [t.path, t.behaviour]));
+      if (wrote.tests.length > MAX_TEST_FILES) problems.push(`tests: the writer wrote ${wrote.tests.length} files; at most ${MAX_TEST_FILES}`);
+      const tests = wrote.tests.slice(0, MAX_TEST_FILES).flatMap((t) => {
+        const f = parseNew(t.path, "test", t.content);
+        if (!f) return [];
+        // A file named like the project's own tests is one of them, proven from its runner's report; anything else
+        // is a standalone Node script, run as `node <file>`.
+        const form = classifyLockedTest({ repo: f.at.repo, rel: f.at.rel, content: f.content, testCommand: stackCommands(f.at.repo.root, f.at.repo.name, config).test, isTestPath: isTestPath(f.at.rel) });
+        if (form.kind === "refused") return void problems.push(`test ${f.shown}: ${form.reason}`), [];
+        if (form.kind === "native") return [{ ...f, native: form.lock }];
+        if (!ACCEPTANCE_FILE.test(f.at.rel) || !lockedTestCommand(f.at.rel)) return void problems.push(`test ${f.shown}: an acceptance test outside the project's own test folders is a Node script pb runs as \`node <file>\` (.mjs, .cjs, .js, .mts, .cts or .ts)`), [];
+        return [f];
+      });
+      if (problems.length) throw new Error(`Not locked: the test writer's files can't be locked as they are:\n${problems.map((p) => `- ${p}`).join("\n")}${writerNote}\nCall pb_lock again with notes telling the writer what to change.`);
 
       // The change's repositories, each measured from a snapshot taken before pb writes anything.
       const repos = new Map<string, Repo>([[PROJECT, projectRepo(ctx.cwd)]]);
@@ -564,21 +590,23 @@ export function registerPlan(pi: ExtensionAPI) {
           else red.push(`- ${t.shown}: ${outcomeOf(r.result)}\n${outputSummary(r.result.output, RED_EVIDENCE_CHARS).replace(/^/gm, "    ")}`);
         }
         if (unrunnable.length)
-          throw new Error(`Not locked:\n${unrunnable.map((u) => `- ${u}`).join("\n")}\nAn acceptance test must load, finish and fail on what it asserts (plain JavaScript, or TypeScript Node can strip): fix these, then call pb_lock again with all the tests.`);
+          throw new Error(`Not locked:\n${unrunnable.map((u) => `- ${u}`).join("\n")}${writerNote}\nAn acceptance test must load, finish and fail on what it asserts: call pb_lock again with notes telling the writer what to fix.`);
         const rounds = (active.lockRounds ?? 0) + (passing.length ? 1 : 0);
         if (passing.length && rounds <= MAX_RED_ROUNDS) {
           writeActive(ctx.cwd, { ...active, lockRounds: rounds }, planningAuthority(active, session));
-          throw new Error(`Not locked: these tests already pass, so they don't test the change: ${passing.join(", ")}. Rewrite them to fail for the behaviour that is missing, or drop them, then call pb_lock again (round ${rounds} of ${MAX_RED_ROUNDS}).`);
+          throw new Error(`Not locked: these tests already pass, so they don't test the change: ${passing.join(", ")}. Call pb_lock again with notes saying what each must catch that the code doesn't do yet, or drop its behaviour (round ${rounds} of ${MAX_RED_ROUNDS}).`);
         }
 
         // Not locked yet: the planner reads why each test fails, while a test broken by its own setup can still be fixed.
         stagedLocks.set(session!, { written, name, title, brief, tests, fixtures, repos, bases, commandInputs, passing, trees: new Map([...repos.values()].map((r) => [r.name, treeId(r)])) });
         const report = [
-          `Red check: pb wrote the tests and ran each one as the gate will. Nothing is locked yet. Why each one fails now:`,
+          `Red check: a fresh test writer wrote ${tests.length} test file${tests.length === 1 ? "" : "s"} from the brief and your behaviours, and pb ran each one as the gate will. Nothing is locked yet. Why each one fails now:`,
           ...red,
+          ...(behaviourOf.size ? ["", `Which behaviour each proves: ${tests.map((t) => `${t.shown} → ${behaviourOf.get(t.shown) ?? "?"}`).join(", ")}.`] : []),
+          ...(wrote.note ? ["", `The test writer's note: ${wrote.note}`] : []),
           ...(passing.length ? [`Still passing after ${MAX_RED_ROUNDS} rewrites (locked anyway if you confirm; the review is told): ${passing.join(", ")}.`] : []),
           "",
-          "If every failure above is the behaviour this change adds, call pb_lock_confirm. If a test fails on its own setup instead — a path, a class path, a probe that doesn't compile, a server that never starts, an assertion on the wrong output — it can never pass: fix it and call pb_lock again with all the tests.",
+          "If every failure above is the behaviour this change adds, call pb_lock_confirm. If a test fails on its own setup instead — a path, a class path, a probe that doesn't compile, a server that never starts, an assertion on the wrong output — it can never pass: call pb_lock again with notes telling the writer what to change. Read a test file only when its failure doesn't say enough.",
         ].join("\n");
         return { content: [{ type: "text", text: report }], details: undefined };
       } catch (e) {

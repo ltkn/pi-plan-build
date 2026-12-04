@@ -76,18 +76,47 @@ export function post(pi: ExtensionAPI, text: string): void {
   pi.sendMessage({ customType: "pb", content: text, display: true });
 }
 
-/** Commands to dispatch once a session's run has settled, as if the human had typed them. */
-const afterRun = new Map<string, string>();
+/** A fix pass pb sends on its own after a review: what the pass's first message says about how the last one went. */
+export interface FixPass {
+  progress?: { before: number; after: number };
+}
 
-export const dispatchAfterRun = (session: string, command: string) => afterRun.set(session, command);
+/** A command to dispatch once a session's run has settled, as if the human had typed it. */
+export interface Dispatch {
+  command: string;
+  /** set when the command is pb's own fix pass, which must not count as the human acting */
+  fixPass?: FixPass;
+}
 
-export const takeDispatch = (session: string): string | undefined => {
-  const command = afterRun.get(session);
+const afterRun = new Map<string, Dispatch>();
+
+export const dispatchAfterRun = (session: string, command: string, fixPass?: FixPass) => afterRun.set(session, { command, ...(fixPass ? { fixPass } : {}) });
+
+/** The dispatch waiting for this session, taken whether or not it runs: a run Esc stopped drops it whole. */
+export const takeDispatch = (session: string): Dispatch | undefined => {
+  const dispatch = afterRun.get(session);
   afterRun.delete(session);
-  return command;
+  return dispatch;
 };
 
-export const forgetDispatch = (session: string) => afterRun.delete(session);
+export const forgetDispatch = (session: string) => {
+  afterRun.delete(session);
+  fixPassesStarting.delete(session);
+};
+
+/**
+ * The fix pass a dispatched `/pb:build` is starting, set just before it is sent and taken first thing by the command:
+ * only a dispatch pb_done made marks one, so a /pb:build the human types is always the human acting.
+ */
+const fixPassesStarting = new Map<string, FixPass>();
+
+export const startFixPass = (session: string, fixPass: FixPass) => fixPassesStarting.set(session, fixPass);
+
+export const takeFixPass = (session: string): FixPass | undefined => {
+  const fixPass = fixPassesStarting.get(session);
+  fixPassesStarting.delete(session);
+  return fixPass;
+};
 
 /**
  * The human's `/pb:build` during planning, per planning session: the only thing that lets the planner lock, and the

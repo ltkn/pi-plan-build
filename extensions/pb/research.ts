@@ -205,7 +205,7 @@ export async function privateWorkspace(cwd: string, signal?: AbortSignal): Promi
 const context = (cwd: string) => readActive(cwd)?.name;
 
 /** Live progress: the fresh run's last step, repainted at most every PAINT_MS. */
-function painter(onUpdate: ((r: AgentToolResult<undefined>) => void) | undefined) {
+export function painter(onUpdate: ((r: AgentToolResult<undefined>) => void) | undefined) {
   let last = 0;
   return (line: string) => {
     if (!onUpdate || Date.now() - last < PAINT_MS) return;
@@ -246,7 +246,7 @@ const questionReason = (title: string): string =>
 let dialogs: Promise<unknown> = Promise.resolve();
 
 /** An experiment's question, put to the human in the session that asked; with no UI there, nobody approves it. */
-function askHuman(ctx: ExtensionContext, dialog: Dialog): Promise<string | boolean | undefined> {
+export function askHuman(ctx: ExtensionContext, dialog: Dialog): Promise<string | boolean | undefined> {
   if (!ctx.hasUI) return Promise.resolve(undefined);
   const next = dialogs.then(async (): Promise<string | boolean | undefined> => {
     // The guard is silent on the other side of RPC: this is where the question reaches the human, so this is

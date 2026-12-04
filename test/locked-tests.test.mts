@@ -11,6 +11,7 @@ import { commandText, shellCommand } from "../extensions/pb/command.ts";
 import { type NativeLock, classifyLockedTest, proveLocked, redCheckCommand } from "../extensions/pb/locked-tests.ts";
 import { parseCargoTest, parseVitestJson, type TestReport, withReport } from "../extensions/pb/test-reports.ts";
 import { CANCEL_IMPLEMENTATION, lockAndConfirm, LOCK, setup, sh } from "./harness.mts";
+import { testWriterSystem } from "../extensions/pb/prompts.ts";
 import { tempDir } from "./temp.mts";
 
 const sample = (name: string) => fs.readFileSync(path.join(path.dirname(new URL(import.meta.url).pathname), "reports", name), "utf8");
@@ -197,7 +198,9 @@ test("locked tests: end to end, a native locked test the suite stops running tur
     delete process.env.MOCK_REVIEW;
   }));
 
-test("locked tests: pb_lock's schema offers both forms, the project's own framework first, so the model isn't steered to Node scripts", () => {
-  const description = setup().toolDefinition("pb_lock").parameters.properties.tests.items.properties.path.description as string;
-  assert.match(description, /project's own framework[\s\S]*Test\.java[\s\S]*tests\/<behaviour>\.rs[\s\S]*\.test\.ts[\s\S]*else a standalone Node script/);
+test("locked tests: the planner sends behaviours, and the writer is offered both forms, the project's own framework first", () => {
+  const props = setup().toolDefinition("pb_lock").parameters.properties;
+  assert.equal(props.tests, undefined, "the planner never sends test code");
+  assert.ok(props.behaviours);
+  assert.match(testWriterSystem("/tmp", true), /In the project's own test framework[\s\S]*Test\.java[\s\S]*tests\/<behaviour>\.rs[\s\S]*\.test\.ts[\s\S]*Anywhere else, a standalone Node script/);
 });

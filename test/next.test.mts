@@ -146,18 +146,20 @@ test("next: findings in the builder's hands are fixing; still open after the fol
   process.env.MOCK_REVIEW = JSON.stringify([FINDING]);
   const replies: ToolResult[] = [];
   const t = setup();
+  let turn = 0;
   await planAndLock(t, async (text, tool) => {
     if (!text.startsWith("[pb:build")) return;
-    await tool("write", { path: "src/order.mjs", content: OPEN_PASS });
-    replies.push(await tool("pb_done", {}));
-    assert.equal(t.statuses.pb, "pb · order-cancel · fixing: 1 finding open · next: /pb:build", "pb_done itself redrew the line, mid-turn");
-    assert.deepEqual(here(t), {
-      change: "order-cancel",
-      state: "fixing: 1 finding open",
-      next: "/pb:build [direction] sends them again, or /pb:commit anyway",
-      command: "/pb:build",
-      example: "/pb:build fix 1 and 3, leave 2",
-    }, "the builder holds the pass: pb has just sent them to it");
+    if (turn++ === 0) {
+      await tool("write", { path: "src/order.mjs", content: OPEN_PASS });
+      replies.push(await tool("pb_done", {}));
+      assert.equal(t.statuses.pb, "pb · order-cancel · fixing: 1 finding open · next: the builder works until pb_done; /pb:build if it stops", "pb_done itself redrew the line, mid-turn");
+      assert.deepEqual(here(t), {
+        change: "order-cancel",
+        state: "fixing: 1 finding open",
+        next: "the builder works until pb_done; /pb:build if it stops",
+      }, "pb's own fix pass holds them: nothing is the human's to type");
+      return;
+    }
     await tool("edit", { path: "src/order.mjs", edits: [{ oldText: "  const next", newText: "  // one caller guarded\n  const next" }] });
     process.env.MOCK_FOLLOW_UP = JSON.stringify({ results: [{ id: 1, fixed: false, why: "still cancels twice" }], findings: [] });
     replies.push(await tool("pb_done", {}));
@@ -260,12 +262,16 @@ test("footer: a turn that runs no pb command still leaves the line saying where 
 
 test("footer: /pb:status, the report and the footer name one next step, and only the first two give an example", async () => {
   process.env.MOCK_REVIEW = JSON.stringify([FINDING]);
+  process.env.MOCK_FOLLOW_UP = JSON.stringify({ results: [{ id: 1, fixed: false, why: "still cancels twice" }], findings: [] });
   const t = setup();
+  let turn = 0;
   await planAndLock(t, async (text, tool) => {
     if (!text.startsWith("[pb:build")) return;
-    await tool("write", { path: "src/order.mjs", content: OPEN_PASS });
+    if (turn++ === 0) await tool("write", { path: "src/order.mjs", content: OPEN_PASS });
+    else await tool("edit", { path: "src/order.mjs", edits: [{ oldText: "  const next", newText: "  // one caller guarded\n  const next" }] });
     await tool("pb_done", {});
   });
+  delete process.env.MOCK_FOLLOW_UP;
   await t.run("status");
   const footer = t.statuses.pb ?? "";
   const command = here(t).command;
@@ -273,7 +279,7 @@ test("footer: /pb:status, the report and the footer name one next step, and only
   const shown: [string, string][] = [["footer", footer], ["report", finalReport(t.repo, "order-cancel", t.session())], ["status", t.lastPost()]];
   assert.match(footer, new RegExp(`· next: ${command.replace(/[/\[\]]/g, (c) => `\\${c}`)}$`), "the footer holds the command and nothing else");
   for (const [where, text] of shown) assert.ok(text.includes(command), `${where} names the same next command: ${text}`);
-  for (const [where, text] of shown.slice(1)) assert.match(text, /\/pb:build \[direction\] sends them again/, `${where} says the step in words`);
+  for (const [where, text] of shown.slice(1)) assert.match(text, /\/pb:build \[direction\] for one more pass/, `${where} says the step in words`);
   assert.doesNotMatch(footer, /e\.g\./, "the footer stays one short line");
   assert.match(t.lastPost(), /— e\.g\. \/pb:build fix 1 and 3, leave 2/, "/pb:status shows what to type");
   assert.match(shown[1][1], /— e\.g\. \/pb:build fix 1 and 3, leave 2/, "so does the report");

@@ -1,4 +1,4 @@
-words: 693
+words: 697
 
 [pb:build]
 Change: order-cancel — Admins can cancel a pending order
@@ -40,6 +40,6 @@ How to work:
 - Your shell runs freely inside the change's repositories. pb asks the human before a command that writes to a locked file, pb's state (`.pi/`), another repository or a system beyond this machine; when refused, don't look for another way: name it at pb_done. Write scratch files at a fixed path under /tmp/pb-golden-temp, and give commands literal arguments: pb reads what a command will change from the command's own text, so a path or revision the command builds as it runs (`mktemp`, `$(…)`, a variable it sets) is something it can't read and asks the human about.
 - Make the locked tests pass, and keep the project's own build, tests and lint green. Add your own tests where the change needs more than the acceptance tests prove.
 - Edit an existing file with `edit`: pb refuses a `write` that rewrites an existing file of more than 200 lines.
-- A locked test you believe is wrong: call pb_lock_change with the test, its new content and why, then carry on with the rest. pb decides it when you call pb_done: a fresh referee grants a repair to how the test runs (a path, an import, a setup step) as long as every check stays, and a change to what it checks goes to the human. Never work around a locked test.
+- A locked test you believe is wrong: call pb_lock_change with the test, the edits it needs (as with `edit`) and why, then carry on with the rest. pb decides it when you call pb_done: a fresh referee grants a repair to how the test runs (a path, an import, a setup step) as long as every check stays, and a change to what it checks goes to the human. Never work around a locked test.
 - Don't ask questions: take the sensible reading, and name what you assumed when you call pb_done.
 - pb_done is how the whole suite runs: pb formats, builds, runs the locked tests, the project's tests, lint, analyzers and its own checks, and sends every failure back at once. A red gate is an ordinary step, not a mistake to avoid; its attempt limit is only there to stop a build that loops. So call pb_done as soon as you believe the change works, and don't run the full suite yourself first: that only runs it twice. Run a single test yourself when you need its output while you work on it.

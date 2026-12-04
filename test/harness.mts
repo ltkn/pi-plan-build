@@ -130,7 +130,15 @@ export function setup(o: { config?: Record<string, unknown>; sibling?: boolean; 
     return out;
   };
 
-  const callTool = (r: Runtime): Tool => async (name, params, signal) => {
+  const callTool = (r: Runtime): Tool => async (name, rawParams, signal) => {
+    // A test locks with the files it wants (`LOCK({ tests })`): the planner sends their behaviours, and the mock test
+    // writer (test/mock-pi.mjs) writes exactly those files.
+    let params = rawParams;
+    if (name === "pb_lock" && Array.isArray(rawParams.tests)) {
+      const { tests, ...rest } = rawParams as { tests: { path: string; content: string }[] };
+      process.env.MOCK_WRITER_TESTS = JSON.stringify(tests);
+      params = { ...rest, behaviours: tests.map((t) => `the behaviour ${t.path} proves`) };
+    }
     for (const h of r.handlers.tool_call ?? []) {
       const res = (await h({ type: "tool_call", toolCallId: "call", toolName: name, input: params }, r.ctx)) as { block?: boolean; reason?: string } | undefined;
       if (res?.block) {
@@ -182,6 +190,8 @@ export function setup(o: { config?: Record<string, unknown>; sibling?: boolean; 
     throw new Error(`the harness has no tool ${name}`);
   };
 
+  /** The next run ends as if the human pressed Esc: Pi settles it as aborted. */
+  let escNextSettle = false;
   const turn = (r: Runtime, text: string) =>
     enqueue(async () => {
       if (r.stale) return;
@@ -198,7 +208,9 @@ export function setup(o: { config?: Record<string, unknown>; sibling?: boolean; 
       if (!r.stale) {
         // Pi fires both of these: turn_end when the turn is over, agent_settled when nothing more will run.
         await fire("turn_end", { turnIndex: 0, message: { role: "assistant", content: [] }, toolResults: [] }, r);
-        await fire("agent_settled", { aborted: false }, r);
+        const aborted = escNextSettle;
+        escNextSettle = false;
+        await fire("agent_settled", { aborted }, r);
       }
     });
 
@@ -329,6 +341,7 @@ export function setup(o: { config?: Record<string, unknown>; sibling?: boolean; 
     ctx: () => rt.ctx,
     press: (key: string) => rt.shortcuts[key]?.(rt.ctx),
     setUI: (v: boolean) => (withUI = v),
+    escNextSettle: () => void (escNextSettle = true),
     lastPost: () => posts[posts.length - 1] ?? "",
   };
 }

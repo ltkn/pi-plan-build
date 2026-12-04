@@ -114,8 +114,8 @@ function whereGreen(name: string, review: ReviewState | undefined, lock: Lock, h
   // CHANGES NEEDED: whose hands the work is in changes only the words — the human's next command is the same.
   if (review.followUp)
     return step(name, `CHANGES NEEDED after a fix pass: ${openWords(open.length)}`, `/${cmd("build")} [direction] for one more pass, /${cmd("undo")} puts it back, or /${cmd("commit")} anyway`, cmd("build"), BUILD_EXAMPLE, held);
-  if (sentOpen(review, lock).length)
-    return step(name, `fixing: ${openWords(open.length)}`, `/${cmd("build")} [direction] sends them again, or /${cmd("commit")} anyway`, cmd("build"), BUILD_EXAMPLE, held);
+  // pb's own fix pass runs in its build session: nothing is the human's to type while it works.
+  if (sentOpen(review, lock).length) return step(name, `fixing: ${openWords(open.length)}`, BUILDING, undefined, undefined, held);
   return step(name, `CHANGES NEEDED: ${openWords(open.length)}`, `/${cmd("build")} sends them to the builder, or /${cmd("commit")} anyway`, cmd("build"), BUILD_EXAMPLE, held);
 }
 

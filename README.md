@@ -10,11 +10,13 @@ between the agent and "done":
 
 1. **Plan together.** You and Pi agree on what to build. Nothing in the project changes yet.
 2. **Lock it.** When you are happy with the plan, `/pb:build` ends planning — nothing you say in the
-   conversation does, so answering a question never starts a build. The planner writes a short brief and 3–8 acceptance tests
-   that drive the real entry point, an abuse case among them — in the project's own test framework (JUnit
-   with Maven or Gradle, Rust integration tests, vitest, Jest, Node's runner, pytest), or as standalone Node
-   scripts where pb can't read the runner's report. pb runs each one and shows the planner why it fails, then
-   locks them: the build can't change them, and the gate proves them from your own suite's report.
+   conversation does, so answering a question never starts a build. The planner writes a short brief and one
+   line per behaviour to prove, an abuse case among them; a fresh test writer, which sees only those, writes 3–8
+   acceptance tests that drive the real entry point — in the project's own test framework (JUnit with Maven or
+   Gradle, Rust integration tests, vitest, Jest, Node's runner, pytest), or as standalone Node scripts where pb
+   can't read the runner's report. Test code never fills the planning conversation, and a behaviour the brief
+   can't carry shows up now, not in the build. pb runs each test and shows the planner why it fails, then locks
+   them: the build can't change them, and the gate proves them from your own suite's report.
 3. **Build in a fresh session.** The builder knows only the brief and the tests. When it says done, pb runs
    the gate itself (format, build, the locked tests, the suite, lint, analyzers, test weakening, hygiene) and
    sends every failure back at once. Those commands run in a private copy of the change, never in your working
@@ -24,8 +26,9 @@ between the agent and "done":
    virtualenv) is cleared before every run — list it in the project's `.gitignore` to keep it warm.
 4. **Attack it.** When the gate is green, a fresh, read-only reviewer that never saw the build looks for what
    the tests don't show: an abuse case, a race, a weak test, a behaviour no test would notice breaking. Its
-   P0/P1 findings come back to the builder as its next task — ten at most, most severe first — and the builder
-   adds a regression test with each fix, then calls it done again.
+   P0/P1 findings become a fix pass in a fresh session — the brief, the findings and the change already in the
+   tree, not the build's long history — ten at most, most severe first, and the builder adds a regression test
+   with each fix, then calls it done again.
 5. **Check the fixes.** The next green gate earns a *follow-up review*: a second fresh reviewer reads the fix
    diff and says, finding by finding, whether it is actually fixed, and reports anything the fixes broke. A
    fix counts on that answer, never on the builder's word. While each pass leaves fewer open P0/P1 findings than

@@ -14,6 +14,7 @@ import { StringEnum, Type } from "./schema.ts";
 export const REPORT_TOOL = "report_findings";
 export const FOLLOW_UP_TOOL = "report_follow_up";
 export const REFEREE_TOOL = "report_ruling";
+export const WRITER_TOOL = "report_tests";
 
 const findingSchema = Type.Object({
   priority: StringEnum(["P0", "P1", "P2"]),
@@ -59,7 +60,28 @@ export const rulingSchema = Type.Object({
   ),
 });
 
+export const writtenTestsSchema = Type.Object({
+  tests: Type.Array(
+    Type.Object({
+      path: Type.String({ description: "the test file you wrote, from the project root, or ../<repo>/<path> in a repository beside it" }),
+      behaviour: Type.Integer({ description: "the number of the behaviour it proves, from the brief" }),
+    }),
+    { description: "every test file you wrote, each one new" },
+  ),
+  note: Type.Optional(Type.String({ maxLength: TEXT_LIMITS.requestReason, description: "what the planner must know: a behaviour you couldn't test as written, and why" })),
+});
+
 export default function reviewTools(pi: ExtensionAPI) {
+  pi.registerTool({
+    name: WRITER_TOOL,
+    label: "Report the tests",
+    description: "Report once, when every test is written and fails for the behaviour that is missing: the files and the behaviour each proves.",
+    parameters: writtenTestsSchema,
+    async execute(_id, params) {
+      return { content: [{ type: "text", text: `Reported ${params.tests.length} test file(s).` }], details: undefined };
+    },
+  });
+
   pi.registerTool({
     name: REFEREE_TOOL,
     label: "Rule on locked-test changes",

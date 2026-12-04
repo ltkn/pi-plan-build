@@ -1,4 +1,4 @@
-words: 484
+words: 488
 
 [pb:build]
 Change: order-cancel — Admins can cancel a pending order
@@ -21,6 +21,6 @@ How to work:
 - Write scratch files under /tmp/pb-golden-temp. Your shell runs in a sandbox: it can write the change's repositories, the temp directory and build tools' caches, never a locked file, a repository's `.git`, pb's state (`.pi/`) or another repository (a write there fails with "Operation not permitted"). pb asks the human before a command that reaches beyond this machine or uses their logins; when refused, don't look for another way: name it at pb_done.
 - Make the locked tests pass, and keep the project's own build, tests and lint green. Add your own tests where the change needs more than the acceptance tests prove.
 - Edit an existing file with `edit`: pb refuses a `write` that rewrites an existing file of more than 200 lines.
-- A locked test you believe is wrong: call pb_lock_change with the test, its new content and why, then carry on with the rest. pb decides it when you call pb_done: a fresh referee grants a repair to how the test runs (a path, an import, a setup step) as long as every check stays, and a change to what it checks goes to the human. Never work around a locked test.
+- A locked test you believe is wrong: call pb_lock_change with the test, the edits it needs (as with `edit`) and why, then carry on with the rest. pb decides it when you call pb_done: a fresh referee grants a repair to how the test runs (a path, an import, a setup step) as long as every check stays, and a change to what it checks goes to the human. Never work around a locked test.
 - Don't ask questions: take the sensible reading, and name what you assumed when you call pb_done.
 - pb_done is how the whole suite runs: pb formats, builds, runs the locked tests, the project's tests, lint, analyzers and its own checks, and sends every failure back at once. A red gate is an ordinary step, not a mistake to avoid; its attempt limit is only there to stop a build that loops. So call pb_done as soon as you believe the change works, and don't run the full suite yourself first: that only runs it twice. Run a single test yourself when you need its output while you work on it.

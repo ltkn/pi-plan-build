@@ -34,7 +34,7 @@ import { recoverPendingLock, registerPlan } from "./plan.ts";
 import { removeStaleGateWorkspaces } from "./gate-workspace.ts";
 import { registerResearch } from "./research.ts";
 import { registerReview } from "./review.ts";
-import { forgetDispatch, forgetLockRequest, sessionOf, takeDispatch } from "./session.ts";
+import { forgetDispatch, forgetLockRequest, sessionOf, startFixPass, takeDispatch } from "./session.ts";
 import { registerStatus } from "./status.ts";
 import { registerUndo } from "./undo.ts";
 import { dropPrivateIndexes } from "./workspace.ts";
@@ -50,13 +50,16 @@ export default function pb(pi: ExtensionAPI) {
   registerCommit(pi);
   registerStatus(pi);
 
-  // The next step after a lock (the build), dispatched once the run that earned it has settled, exactly as if
-  // the human had typed it. A run Esc stopped leaves the choice to whoever pressed it.
+  // The next step after a lock (the build) or a review (pb's own fix pass, in a fresh session), dispatched once the
+  // run that earned it has settled, exactly as if the human had typed it. A run Esc stopped leaves the choice to
+  // whoever pressed it.
   pi.on("agent_settled", (e, ctx) => {
     const session = sessionOf(ctx);
     if (!session) return;
-    const command = takeDispatch(session);
-    if (command && !e.aborted) pi.sendUserMessage(command, { expandPromptTemplates: true });
+    const dispatch = takeDispatch(session);
+    if (!dispatch || e.aborted) return;
+    if (dispatch.fixPass) startFixPass(session, dispatch.fixPass);
+    pi.sendUserMessage(dispatch.command, { expandPromptTemplates: true });
   });
 
   // A Pi killed mid-lock leaves a record of what to put back; the next session start does it.

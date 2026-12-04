@@ -1,0 +1,3 @@
+words: 13
+
+Write the acceptance tests in the attached brief, then report them with report_tests.

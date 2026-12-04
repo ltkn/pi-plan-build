@@ -1,0 +1,26 @@
+words: 162
+
+## Brief
+# Admins can cancel a pending order
+
+## Goal
+A pending order can be cancelled by an admin; any other order refuses with 409.
+
+## Decisions
+- 409 for a non-pending order: the client shows its message.
+
+## The behaviours to prove, one test file each
+1. cancelling a pending order through POST /orders/:id/cancel answers 200 and the order reads CANCELLED
+2. cancelling a shipped order answers 409 and leaves it SHIPPED
+
+## The planner's notes on the last attempt
+the first attempt called a private helper: drive the HTTP route
+
+## Contract fixtures already written (read them; never change them)
+- ../web/fixtures/order.json
+
+## The repositories
+- the project: test command `./mvnw -B test`; pb proves tests in its own framework (maven) from its report
+- ../web (`../sibling-web` in your copy): test command `npm test`; pb can't prove a test from its runner's report here: write standalone Node scripts
+
+Budget: pb stops you after 80 tool calls; report before that.

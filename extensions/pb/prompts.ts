@@ -68,11 +68,11 @@ const INVESTIGATION = `1. ${MAP_FIRST}
 2. For a broad or multi-file look (where things live, how a similar feature is built, the conventions, what calls what), call pb_explore: it answers from a separate context, so this one stays lean. Searching the whole repository for a common term goes to pb_explore, not a direct grep; grep directly only within named files or folders.
 3. Each pb_explore and pb_try call starts from nothing: it sees its question, not this conversation. Make the question self-contained: what you already know (the paths, the hypothesis), what to find or settle, and the decision it informs. One question per call; independent ones in the same block run in parallel. Budget: fan out once (up to 6 calls in one block), then synthesize. Never re-read a file the explorer already listed. When you catch yourself raising a grep limit past ~15 or searching the same term twice, stop and call pb_explore with what you've learned instead.
 4. When you know the 1-3 files, read them yourself. Grep narrow: one path and pattern, a low limit, no surrounding lines unless a match is ambiguous.
-5. When a decision needs something only running code shows (library behaviour or limits, performance, a query): a quick look runs in your own shell (git history, the project's tests, a one-line check); an experiment that writes scripts, installs something or produces long output goes to pb_try, which works in a scratch copy and returns only Commands, Result and Conclusion. Your shell looks, measures and runs the project's builds and tests: pb asks me before a command that reaches beyond this machine or that it can't contain, and names any workspace file a command changed, which stays out of the change. ${PRODUCTION_RULE}
+5. When a decision needs something only running code shows (library behaviour or limits, performance, a query): a quick look runs in your own shell (git history, the project's existing tests, a one-line check). Anything you would have to write to run — a probe class, a scratch script, a compile check, a draft test — goes to pb_try, which works in a scratch copy and returns only Commands, Result and Conclusion; so does an install or a run with long output. Never draft the acceptance tests yourself: pb_lock has them written. Your shell looks, measures and runs the project's builds and tests: pb asks me before a command that reaches beyond this machine or that it can't contain, and names any workspace file a command changed, which stays out of the change. ${PRODUCTION_RULE}
 6. Ask taste and scope first, then measure to calibrate: never run an expensive experiment to decide a question I can answer directly.`;
 
 /** How the planner writes the lock: the brief, the acceptance tests and how to run them. */
-const LOCK_RULES = `pb_lock takes:
+const LOCK_RULES = `pb_lock takes (you never write the tests yourself):
 - name: the change's name, lowercase with hyphens; title: one line.
 - brief: markdown with these sections, written for a builder who wasn't in this conversation (the build runs in a fresh session and knows only the brief and the tests):
   ## Goal — a few lines: what changes for whom, and how we'll know it worked.
@@ -81,13 +81,8 @@ const LOCK_RULES = `pb_lock takes:
   ## Not covered by tests — what the reviewer must check by reading (a visual layout, a deploy script, a race).
   ## Pointers — path:line of the code to imitate and of the code the change will touch.
   ## Facts — what we established that the code doesn't show: a measured behaviour, an API's actual answers, a constraint I stated.
-- tests: 3-8 acceptance tests, each in a new file of its own (pb refuses an existing path), named for the behaviour it proves:
-  - In the project's own test framework, wherever pb can prove a test ran from its runner's report: JUnit under Maven or Gradle, Rust integration tests, vitest, Jest, Node's built-in runner, pytest. Write it the way the tests of the code you are changing are written, named and placed like them: \`src/test/java/<package>/<Behaviour>Test.java\` declaring that class, \`tests/<behaviour>.rs\` (a name no other crate's tests use), \`src/<module>.test.ts\` beside the module. The gate proves it from the project's whole suite, so every case must run there: no skipped or disabled case.
-  - Anywhere else, a standalone Node script, \`acceptance/<behaviour>.mjs\`, run as \`node <file>\` from its repository's root: \`node:test\` and \`node:assert\`, no framework globals, no loader flags; TypeScript only where Node runs it unflagged with erasable syntax (no enums, namespaces or parameter properties). pb_lock says when a repository's tests can't be proven and a test must take this form.
-  - Through the real entry point: the server, CLI or public API a caller reaches the change through, driven as that caller would. Never an inner class or private helper called directly: a unit test can pass while the wiring around it is broken. Stop what it starts and clean up what it writes.
-  - At least one abuse case when the change adds or modifies an entry point: what hostile or broken input does there (a caller over the limit, a file whose references form a cycle, a file name carrying shell syntax).
-  - Failing now, for the behaviour that is missing: pb writes and runs each test, sends back any that already pass, and shows you why each one fails. Read every failure before you call pb_lock_confirm: a test that fails on its own setup (a path, a class path, a probe that doesn't compile, a server that never starts) can never pass, so fix it and call pb_lock again. A test may reference code that doesn't exist yet.
-  - Reusing the project's fixtures, helpers and data where the test can; each readable on its own.
+- behaviours: 3-8 lines, one per acceptance test: the behaviour it proves, through which entry point (the server, CLI or public API a caller reaches the change through), the input and the expected outcome — at least one abuse case when the change adds or modifies an entry point (what hostile or broken input does there). A fresh test writer writes the tests from the brief and these lines alone, in the project's own test framework wherever pb can prove them, so a behaviour must say what the brief doesn't. pb then runs each test as the gate will and shows you why each one fails. Read every failure before you call pb_lock_confirm: a test that fails on its own setup (a path, a class path, a probe that doesn't compile, a server that never starts) or on the wrong assertion can never pass usefully, so call pb_lock again with notes saying what the writer must change. Read a test file only when its failure doesn't tell you enough.
+- notes, on a second call: what the last red check showed and what the writer must change.
 - fixtures, for a change across repositories: the contract both sides share (an API response, say) as one file in the repository that provides it and an identical copy in each one that consumes it. The provider's tests assert the real response matches it; the consumer's tests use the copy as their mocked response.
 - repos: the sibling repositories (\`../<name>\`) the change will modify, those without tests included.`;
 
@@ -138,6 +133,45 @@ export function tryBrief(goal: string, limits: string, steps: number, context?: 
   return `# Goal\n\n${safeBlock(goal).trim()}${context ? `\n\n# What is being worked on\n\n${safeLine(context)}` : ""}\n\n${limits}\nBudget: pb stops you after ${steps} tool calls, so conclude before that.\n\n# Return exactly\n\n## Commands — what you ran, one line each\n## Result — evidence: exits and output excerpts, up to ~20 lines\n## Conclusion — what this establishes, 3-10 lines`;
 }
 
+/** What makes an acceptance test, for the fresh writer that writes them. */
+const TEST_RULES = `Each test, in a new file of its own (pb refuses an existing path), named for the behaviour it proves:
+- In the project's own test framework, wherever its repository below says pb proves tests from its runner's report. Write it the way the tests of the code being changed are written, named and placed like them: \`src/test/java/<package>/<Behaviour>Test.java\` declaring that class, \`tests/<behaviour>.rs\` (a name no other crate's tests use), \`src/<module>.test.ts\` beside the module. The gate proves it from the project's whole suite, so every case must run there: no skipped or disabled case.
+- Anywhere else, a standalone Node script, \`acceptance/<behaviour>.mjs\`, run as \`node <file>\` from its repository's root: \`node:test\` and \`node:assert\`, no framework globals, no loader flags; TypeScript only where Node runs it unflagged with erasable syntax (no enums, namespaces or parameter properties).
+- Through the real entry point: the server, CLI or public API a caller reaches the change through, driven as that caller would. Never an inner class or private helper called directly: a unit test can pass while the wiring around it is broken. Stop what it starts and clean up what it writes.
+- Reusing the project's fixtures, helpers and data where it can; each readable on its own.
+- Failing now, for the behaviour that is missing, and for nothing else: on its assertion, or on code the change will add that doesn't exist yet (a compile error naming that method is the expected failure). Never on its own setup: a wrong path, import or class path, a probe that can't compile, a server that never starts.`;
+
+export const testWriterSystem = (temp: string, sandboxed: boolean): string => `You are a TEST WRITER in a fresh context. The plan for a change is agreed; you write its acceptance tests, which pb then locks: the builder will make them pass without being able to change them. You know only the brief and the behaviours below, as the builder will. ${MAP_FIRST}
+
+You work in a scratch copy of the workspace: the project is your working directory, the repositories beside it are \`../sibling-<name>\`, and the installed dependencies are linked in. Write the tests with write and edit at the paths they will have in the real repository, and change nothing else: only the test files reach the real tree. ${sandboxed ? `Your shell runs in a sandbox: it can write the copy and the temp directory${safeLine(temp) === temp ? ` (${temp})` : ""}, nothing else.` : scratchHint(temp, "the human")} Your shell has no credentials and an empty home. pb asks the human before a command that reaches beyond this machine, uses their logins or installs packages; you shouldn't need one. ${PRODUCTION_RULE}
+
+${TEST_RULES}
+
+Run each test the way pb's red check will — a test in the project's framework through its repository's test command, filtered to that test (Maven \`-Dtest=<Class>\`, Gradle \`--tests <Class>\`, \`cargo test --test <name>\`, the file for vitest, Jest, pytest or \`node --test\`); a Node script as \`node <file>\` — and keep at it until each one fails on its assertion for the missing behaviour, not on its own setup. Bound every command with \`timeout <seconds>\`.
+
+When a behaviour can't be tested as written (the brief doesn't say what it needs, or it contradicts another), test what the brief does say and name the gap in your report's note: the planner settles it. Report once with report_tests, then stop.`;
+
+export function writerBrief(o: { brief: string; behaviours: string[]; notes?: string; fixtures: string[]; repos: { name: string; test: string | null; native?: string }[]; steps: number }): string {
+  return [
+    "## Brief",
+    safeBlock(o.brief).trim(),
+    "",
+    "## The behaviours to prove, one test file each",
+    ...o.behaviours.map((b, i) => `${i + 1}. ${safeLine(b)}`),
+    ...(o.notes ? ["", "## The planner's notes on the last attempt", safeBlock(o.notes).trim()] : []),
+    ...(o.fixtures.length ? ["", "## Contract fixtures already written (read them; never change them)", ...o.fixtures.map((f) => `- ${safeLine(f)}`)] : []),
+    "",
+    "## The repositories",
+    ...o.repos.map((r) => `- ${r.name === "." ? "the project" : `${safeLine(r.name)} (\`../sibling-${safeLine(r.name.slice(3))}\` in your copy)`}: test command ${r.test ? `\`${safeLine(r.test)}\`` : "none detected"}; ${r.native ? `pb proves tests in its own framework (${r.native}) from its report` : "pb can't prove a test from its runner's report here: write standalone Node scripts"}`),
+    "",
+    `Budget: pb stops you after ${o.steps} tool calls; report before that.`,
+  ].join("\n");
+}
+
+export const WRITER_PROMPT = "Write the acceptance tests in the attached brief, then report them with report_tests.";
+
+export const writerFinalTurn = "Your step budget is spent. Make no more tool calls except one: report the tests you have written with report_tests, and name in its note what is unfinished.";
+
 /* ==================================== build ==================================== */
 
 /**
@@ -178,18 +212,28 @@ const lockedList = (lock: Lock, runs: Record<string, string> = {}) => {
   return lines.join("\n");
 };
 
-export function builderPrompt(o: { lock: Lock; brief: string; runs?: Record<string, string>; temp?: string; sandboxed?: boolean; lastGate?: string; findings?: Finding[]; rest?: number; direction?: string; extra?: string }): string {
+export function builderPrompt(o: { lock: Lock; brief: string; runs?: Record<string, string>; temp?: string; sandboxed?: boolean; lastGate?: string; findings?: Finding[]; rest?: number; direction?: string; fixPass?: { progress?: { before: number; after: number } }; extra?: string }): string {
   // The change is named on its own line, not in the tag: the instruction that starts a build reads the same
   // whether it is the first pass or one the human sent back.
   const pass = (o.findings ?? []).length
     ? [
-        findingsList(o.findings!, o.rest ?? 0, "The review of the last pass left these open"),
+        ...(o.fixPass
+          ? [
+              o.fixPass.progress
+                ? `The gate is green, and the follow-up review found the last pass made progress: ${o.fixPass.progress.after} of the ${o.fixPass.progress.before} open P0/P1 findings are left (any the fixes caused included). pb sends this pass on its own.`
+                : "The gate is green. pb's review found problems the tests don't show, and pb sends this pass on its own.",
+              "",
+            ]
+          : []),
+        findingsList(o.findings!, o.rest ?? 0, o.fixPass ? "Fix these" : "The review of the last pass left these open"),
         "",
         "The change is already built in the working tree, and the gate was green when these were written: fix them on top of it, don't start the change over.",
         "",
         FIX_INSTRUCTION,
         "",
-        "Add your own tests where the change needs more than the acceptance tests prove, then call pb_done: pb runs the gate and a follow-up review that checks these findings.",
+        o.fixPass
+          ? "Add your own tests where the change needs more than the acceptance tests prove, then call pb_done: pb runs the gate and a follow-up review of your fixes. pb sends another pass on its own while the open P0/P1 findings keep falling; when a pass leaves as many as it started with, pb stops for the human."
+          : "Add your own tests where the change needs more than the acceptance tests prove, then call pb_done: pb runs the gate and a follow-up review that checks these findings.",
         ...(o.direction ? ["", `The human's direction for this pass, which wins over the reviewer's wording where they differ: ${safeLine(o.direction)}`] : []),
       ].join("\n")
     : o.direction
@@ -212,7 +256,7 @@ export function builderPrompt(o: { lock: Lock; brief: string; runs?: Record<stri
       : `- Your shell runs freely inside the change's repositories. pb asks the human before a command that writes to a locked file, pb's state (\`.pi/\`), another repository or a system beyond this machine; when refused, don't look for another way: name it at pb_done. ${scratchHint(o.temp, "the human")}`,
     "- Make the locked tests pass, and keep the project's own build, tests and lint green. Add your own tests where the change needs more than the acceptance tests prove.",
     "- Edit an existing file with `edit`: pb refuses a `write` that rewrites an existing file of more than 200 lines.",
-    "- A locked test you believe is wrong: call pb_lock_change with the test, its new content and why, then carry on with the rest. pb decides it when you call pb_done: a fresh referee grants a repair to how the test runs (a path, an import, a setup step) as long as every check stays, and a change to what it checks goes to the human. Never work around a locked test.",
+    "- A locked test you believe is wrong: call pb_lock_change with the test, the edits it needs (as with `edit`) and why, then carry on with the rest. pb decides it when you call pb_done: a fresh referee grants a repair to how the test runs (a path, an import, a setup step) as long as every check stays, and a change to what it checks goes to the human. Never work around a locked test.",
     "- Don't ask questions: take the sensible reading, and name what you assumed when you call pb_done.",
     "- pb_done is how the whole suite runs: pb formats, builds, runs the locked tests, the project's tests, lint, analyzers and its own checks, and sends every failure back at once. A red gate is an ordinary step, not a mistake to avoid; its attempt limit is only there to stop a build that loops. So call pb_done as soon as you believe the change works, and don't run the full suite yourself first: that only runs it twice. Run a single test yourself when you need its output while you work on it.",
     ...(o.lastGate ? ["", `The last gate, from before this session:\n${o.lastGate}`] : []),
@@ -221,20 +265,6 @@ export function builderPrompt(o: { lock: Lock; brief: string; runs?: Record<stri
 }
 
 /** What pb_done answers with when the review left work for the builder: the hand-off, in the tool result. */
-export function findingsTask(o: { name: string; findings: Finding[]; rest: number; progress?: { before: number; after: number } }): string {
-  return [
-    o.progress
-      ? `The gate is green, and the follow-up review of ${o.name} found your fixes made progress: ${o.progress.after} of the ${o.progress.before} open P0/P1 findings are left (any the fixes caused included). pb sends this pass on its own.`
-      : `The gate is green. The review of ${o.name} found problems the tests don't show.`,
-    "",
-    findingsList(o.findings, o.rest, "Fix these"),
-    "",
-    FIX_INSTRUCTION,
-    "",
-    "When they are all handled, call pb_done again: pb runs the gate and a follow-up review of your fixes. pb sends another pass on its own while the open P0/P1 findings keep falling; when a pass leaves as many as it started with, pb stops for the human.",
-  ].join("\n");
-}
-
 /** Where the build stands, for a session that has just lost its own history. */
 export type BuildStage = "building" | "fixing" | "checked";
 
