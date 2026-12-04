@@ -8,9 +8,9 @@
 // MOCK_FOLLOW_UP (the follow-up reviewer): a JSON object { results: [{ id, fixed, why }], findings: [...] } to
 // report through report_follow_up. Unset reports no results and no new findings; "silent" reports nothing at all.
 // Each variable silences only the reviewer it names: MOCK_REVIEW="silent" leaves a follow-up reviewer reporting.
-// MOCK_REFEREE (the referee): a JSON { ruling, why } to report through report_ruling; "silent" rules nothing. Unset
-// rules "contract", so a lock-change request reaches the human unless a test says otherwise. MOCK_REFEREE_BRIEF_OUT
-// receives the referee's brief.
+// MOCK_REFEREE (the referee): a JSON report_ruling report ({ rulings, questions }), or { ruling, why } given to every
+// request its brief names; "silent" rules nothing. Unset rules "contract" with no question, so a lock-change request
+// reaches the human in pb's own words unless a test says otherwise. MOCK_REFEREE_BRIEF_OUT receives the referee's brief.
 // MOCK_REVIEW_HOLD_MS: a reviewer that stays busy this long before reporting, so a test can act mid-review.
 // MOCK_REVIEW_STEPS (the reviewer): how many read calls it makes before reporting; over RPC it then waits for pb's
 // steering message (MOCK_STEER_OUT receives it) and reports only after that, as a run that is told to wrap up does.
@@ -177,7 +177,12 @@ const followUp = process.env.MOCK_FOLLOW_UP;
 const referee = process.env.MOCK_REFEREE;
 if (declared.has("report_ruling")) {
   if (process.env.MOCK_REFEREE_BRIEF_OUT) fs.writeFileSync(process.env.MOCK_REFEREE_BRIEF_OUT, brief);
-  if (referee !== "silent") say([{ type: "toolCall", id: "call-1", name: "report_ruling", arguments: referee ? JSON.parse(referee) : { ruling: "contract", why: "the mock referee rules contract unless told otherwise" } }]);
+  if (referee !== "silent") {
+    const ids = [...brief.matchAll(/^## Request (\d+):/gm)].map((m) => Number(m[1]));
+    const told = referee ? JSON.parse(referee) : { ruling: "contract", why: "the mock referee rules contract unless told otherwise" };
+    const report = "rulings" in told ? told : { rulings: ids.map((request) => ({ request, ...told })), questions: [] };
+    say([{ type: "toolCall", id: "call-1", name: "report_ruling", arguments: report }]);
+  }
 } else if (followUp !== "silent" && declared.has("report_follow_up")) {
   say([{ type: "toolCall", id: "call-1", name: "report_follow_up", arguments: followUp ? JSON.parse(followUp) : { results: [], findings: [] } }]);
 } else if (mode !== "silent" && declared.has("report_findings")) {

@@ -370,37 +370,45 @@ export function followUpBrief(o: {
   ].join("\n");
 }
 
-export const REFEREE_SYSTEM = `You are a REFEREE in a fresh context. The human agreed a contract before the build: a brief and locked acceptance tests. The builder asks to change one locked test, and you rule on that change alone.
+export const REFEREE_SYSTEM = `You are a REFEREE in a fresh context. The human agreed a contract before the build: a brief and locked acceptance tests. The builder asks to change one or more locked tests, and you rule on those changes alone.
 
-It is a REPAIR when it changes only how the test runs — a path, an import, a class path or build flag, how a process is started or a fixture set up, a probe that could not compile, a harness bug — and every behaviour the old test checked is still checked, against the same expected outcome.
+A change is a REPAIR when it changes only how the test runs — a path, an import, a class path or build flag, how a process is started or a fixture set up, a probe that could not compile, a harness bug — and every behaviour the old test checked is still checked, against the same expected outcome.
 
 It is a CONTRACT change in every other case: an expected value or message changed, an assertion removed, loosened or made conditional, a case dropped or no longer reached, an input changed so a check passes trivially, a behaviour the brief asks for no longer checked, or a new behaviour required. When in doubt, it is a contract change: the human decides those.
 
-The builder's reason is a claim, not evidence: rule on the diff and the brief. Read the code with read, grep, find and ls only when the diff can't be judged without it. Rule once with report_ruling, then stop.`;
+The builder's reason is a claim, not evidence: rule on the diff and the brief. Read the code with read, grep, find and ls only when the diff can't be judged without it.
 
-export function refereeBrief(o: { brief: string; path: string; locked: string; diff: string; reason: string }): string {
+Every contract change becomes a question to the human, and you write it. The human was not in the build and decides in seconds, so the question is the decision, not the evidence: one plain sentence naming the conflict ("The brief says a retry keeps the original timestamp; the locked test expects a new one. Which is right?"), then what granting does and what refusing does, each in one line about the behaviour, never about files. Requests that share one cause are one question. The evidence is shown to the human separately.
+
+Report once with report_ruling: a ruling for every request, and a question for every contract change. Then stop.`;
+
+export function refereeBrief(o: { brief: string; requests: { id: number; path: string; locked: string; diff: string; reason: string }[] }): string {
   return [
     "## Brief",
     safeBlock(o.brief).trim(),
-    "",
-    `## The locked test: ${safeLine(o.path)}`,
-    "```",
-    o.locked,
-    "```",
-    "",
-    "## The change the builder asks for",
-    "```diff",
-    o.diff,
-    "```",
-    "",
-    "## The builder's reason (a claim to check, not evidence)",
-    safeBlock(o.reason).trim(),
+    ...o.requests.flatMap((r) => [
+      "",
+      `## Request ${r.id}: ${safeLine(r.path)}`,
+      "",
+      "### The locked test",
+      "```",
+      r.locked,
+      "```",
+      "",
+      "### The change the builder asks for",
+      "```diff",
+      r.diff,
+      "```",
+      "",
+      "### The builder's reason (a claim to check, not evidence)",
+      safeBlock(r.reason).trim(),
+    ]),
   ].join("\n");
 }
 
-export const REFEREE_PROMPT = "Rule on the change in the attached brief with report_ruling.";
+export const REFEREE_PROMPT = "Rule on the requests in the attached brief with report_ruling.";
 
-export const refereeFinalTurn = `Your step budget is spent. Make no more tool calls: rule now with report_ruling. When you can't tell, the ruling is contract.`;
+export const refereeFinalTurn = `Your step budget is spent. Make no more tool calls: report now with report_ruling. A request you can't judge is a contract change.`;
 
 export const REVIEW_PROMPT = "Review the change in the attached brief, then report with the report tool it names.";
 

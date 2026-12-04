@@ -88,7 +88,13 @@ const RENDERED: Record<string, string> = {
   "review-final-turn": reviewFinalTurn("report_findings"),
   "follow-up-final-turn": reviewFinalTurn("report_follow_up"),
   referee: REFEREE_SYSTEM,
-  "referee-brief": refereeBrief({ brief: BRIEF, path: "acceptance/cancel-order.mjs", locked: 'import { cancel } from "../src/order.mjs";\n', diff: '@@ -1 +1 @@\n-import { cancel } from "../src/order.mjs";\n+import { cancel } from "../src/order/index.mjs";', reason: "the module moved when the order code was split" }),
+  "referee-brief": refereeBrief({
+    brief: BRIEF,
+    requests: [
+      { id: 1, path: "acceptance/cancel-order.mjs", locked: 'import { cancel } from "../src/order.mjs";\n', diff: '@@ -1 +1 @@\n-import { cancel } from "../src/order.mjs";\n+import { cancel } from "../src/order/index.mjs";', reason: "the module moved when the order code was split" },
+      { id: 2, path: "acceptance/refund-order.mjs", locked: 'assert.equal(refund(order).status, "REFUNDED");\n', diff: '@@ -1 +1 @@\n-assert.equal(refund(order).status, "REFUNDED");\n+assert.equal(refund(order).status, "PENDING_REFUND");', reason: "refunds are asynchronous" },
+    ],
+  }),
   "referee-prompt": REFEREE_PROMPT,
   "referee-final-turn": refereeFinalTurn,
 };

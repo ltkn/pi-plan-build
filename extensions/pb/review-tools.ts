@@ -40,18 +40,33 @@ export const followUpSchema = Type.Object({
 });
 
 export const rulingSchema = Type.Object({
-  ruling: StringEnum(["repair", "contract"], { description: "repair: only how the test runs changes, and every behaviour it checked is still checked with the same expected outcome · contract: anything else" }),
-  why: Type.String({ maxLength: TEXT_LIMITS.refereeWhy, description: "one or two lines: the evidence in the diff" }),
+  rulings: Type.Array(
+    Type.Object({
+      request: Type.Integer({ description: "the request's number, from its heading in the brief" }),
+      ruling: StringEnum(["repair", "contract"], { description: "repair: only how the test runs changes, and every behaviour it checked is still checked with the same expected outcome · contract: anything else" }),
+      why: Type.String({ maxLength: TEXT_LIMITS.refereeWhy, description: "one or two lines: the evidence in the diff" }),
+    }),
+    { description: "one ruling per request" },
+  ),
+  questions: Type.Array(
+    Type.Object({
+      requests: Type.Array(Type.Integer(), { minItems: 1, description: "the contract requests this one answer decides: those with one cause go together" }),
+      question: Type.String({ maxLength: TEXT_LIMITS.refereeQuestion, description: "what the human must decide, in one plain sentence: the conflict, not the evidence" }),
+      grant: Type.String({ maxLength: TEXT_LIMITS.refereeOutcome, description: "what granting means for the behaviour, in one line" }),
+      refuse: Type.String({ maxLength: TEXT_LIMITS.refereeOutcome, description: "what refusing means for the behaviour, in one line: the builder must then meet the locked test" }),
+    }),
+    { description: "the human's questions: every request ruled contract appears in exactly one" },
+  ),
 });
 
 export default function reviewTools(pi: ExtensionAPI) {
   pi.registerTool({
     name: REFEREE_TOOL,
-    label: "Rule on a locked-test change",
-    description: "Rule once on the requested change to a locked test: repair or contract.",
+    label: "Rule on locked-test changes",
+    description: "Rule once on every requested change to a locked test (repair or contract), with the human's question for each contract change.",
     parameters: rulingSchema,
     async execute(_id, params) {
-      return { content: [{ type: "text", text: `Ruled: ${params.ruling}.` }], details: undefined };
+      return { content: [{ type: "text", text: `Ruled on ${params.rulings.length} request(s), ${params.questions.length} question(s) for the human.` }], details: undefined };
     },
   });
 

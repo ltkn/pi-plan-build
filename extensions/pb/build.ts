@@ -7,7 +7,8 @@
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
-import type { AgentToolResult, ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
+import { type AgentToolResult, type ExtensionAPI, type ExtensionContext, getMarkdownTheme } from "@earendil-works/pi-coding-agent";
+import { Markdown } from "@earendil-works/pi-tui";
 import { askEditor, askSelect } from "./ask.ts";
 import { type Active, type Finding, type Lock, type LockChangeRequest, type ReviewState, TEXT_LIMITS, appendLog, buildAuthority, changeDir, humanAuthority, liveElsewhere, markLiveSession, now, readActive, readGate, readLock, readReview, sha256, writeActive, writeGate, writeLock, writeReview } from "./change.ts";
 import { type Config, readConfig } from "./config.ts";
@@ -141,6 +142,8 @@ function ownBuild(ctx: ExtensionContext) {
 }
 
 export function registerBuild(pi: ExtensionAPI) {
+  // A lock-change question's evidence, rendered in the transcript: the human reads it there, the model never does.
+  pi.registerEntryRenderer<{ markdown?: unknown }>(LOCK_CHANGE_ENTRY, (entry) => (typeof entry.data?.markdown === "string" ? new Markdown(entry.data.markdown, 1, 1, getMarkdownTheme()) : undefined));
   pi.registerCommand(cmd("build"), {
     description: "While planning: lock the plan and build it. Then: build the locked change in a fresh session (--here: in this one); resumes a paused build, or sends the open findings to the builder again with your direction after it.",
     handler: async (args, ctx) => {
@@ -326,7 +329,7 @@ export function registerBuild(pi: ExtensionAPI) {
       let lock = change.lock;
       const pending = lock.requests.filter((r) => r.status === "pending");
       if (pending.length) {
-        lock = await decideLockChanges(ctx, lock, { brief: change.brief, config, thinking: pi.getThinkingLevel(), signal });
+        lock = await decideLockChanges(pi, ctx, lock, { brief: change.brief, config, thinking: pi.getThinkingLevel(), signal });
         writeLock(ctx.cwd, lock, buildAuthority(ownBuild(ctx).active, sessionOf(ctx)));
       }
       // The gate's own line while it runs; the where line comes back when it ends.
@@ -611,42 +614,71 @@ async function settleWithHuman(ctx: ExtensionContext, lock: Lock, result: GateRe
 const GRANT = "Grant";
 const REFUSE_CHANGE = "Refuse";
 const SHOW_WHOLE = "Show the whole change";
-/** How much of a request the dialog itself shows; the rest is one choice away, in the editor. */
-const DIALOG_DIFF_LINES = 40;
-const DIALOG_REASON_CHARS = 400;
+/** The transcript entry that holds a lock-change question's evidence: shown to the human, never sent to the model. */
+export const LOCK_CHANGE_ENTRY = "pb-lock-change";
+/** How much of each diff the transcript shows; the whole change is one choice away, in the editor. */
+const DETAIL_DIFF_LINES = 300;
+
+/** One decision for the human: the requests it settles, and the question and outcomes it is put as. */
+interface HumanQuestion {
+  requests: LockChangeRequest[];
+  question: string;
+  grant: string;
+  refuse: string;
+}
+
+/** What a request changes, counted by pb from the text alone: the one line of the dialog no model wrote. */
+function changeSize(locked: string, proposed: string, diff: string): string {
+  const changed = diff.split("\n").filter((l) => /^[+-]/.test(l)).length;
+  return `${changed} line${changed === 1 ? "" : "s"} changed; ${mechanicallyWeakens(locked, proposed) ?? "every case and assertion kept"}`;
+}
+
+/** A fence longer than any backtick run in the text, so no diff line can close it early. */
+const fenceFor = (text: string) => "`".repeat(Math.max(3, ...[...text.matchAll(/`+/g)].map((m) => m[0].length + 1)));
 
 /**
- * One lock-change request put to the human as a short dialog: the start of the builder's reason and the diff from
- * the locked file, not the whole new file. Whatever the dialog leaves out — the rest of the reason, the rest of the
- * diff, the new file whole with its hash — is in the editor behind "Show the whole change", so a grant is never of
- * bytes the human could not read. The locked file is the agreed contract, so the diff from it is the change asked for.
+ * One decision put to the human. The evidence — each request's builder reason, the referee's ruling and the diff —
+ * goes into the transcript first, where it renders and scrolls and never reaches the builder's model; the dialog
+ * holds only the decision: the question, what each answer does, and pb's own count of what changes. The new files
+ * whole, with their hashes, are one choice away in the editor, so a grant is never of bytes the human could not read.
  */
-async function askLockChange(ctx: ExtensionContext, lock: Lock, r: LockChangeRequest, escalated: string): Promise<string | undefined> {
-  const at = modelPath(ctx.cwd, r.path);
-  let locked = "";
-  try {
-    locked = at ? fs.readFileSync(absolutePath(at), "utf8") : "";
-  } catch {
-    // gone: the whole proposal is new lines
-  }
-  const diff = textDiff(locked, r.content).split("\n");
-  const reason = safeLine(r.reason);
-  const shortReason = reason.length > DIALOG_REASON_CHARS ? `${reason.slice(0, DIALOG_REASON_CHARS)}…` : reason;
-  const hidden = diff.length - DIALOG_DIFF_LINES;
-  const title = [
-    `Change the locked file ${safeLine(r.path)}? The builder says: ${shortReason}`,
-    safeLine(escalated),
+async function askLockChange(pi: ExtensionAPI, ctx: ExtensionContext, lock: Lock, q: HumanQuestion, lockedOf: Map<number, string>, notes: Map<number, string>): Promise<string | undefined> {
+  const shown = q.requests.map((r) => {
+    const locked = lockedOf.get(r.id) ?? "";
+    const diff = textDiff(locked, r.content);
+    return { r, diff, size: changeSize(locked, r.content, diff) };
+  });
+  const detail = [
+    `**pb · ${q.question}**`,
     "",
-    ...diff.slice(0, DIALOG_DIFF_LINES),
-    ...(hidden > 0 || shortReason !== reason ? ["", `… ${hidden > 0 ? `${hidden} more diff line${hidden === 1 ? "" : "s"}` : "the rest of the reason"}: "${SHOW_WHOLE}" shows everything`] : []),
+    `- Grant: ${q.grant}`,
+    `- Refuse: ${q.refuse}`,
+    ...shown.flatMap(({ r, diff, size }) => {
+      const lines = diff.split("\n");
+      const body = lines.slice(0, DETAIL_DIFF_LINES).join("\n") + (lines.length > DETAIL_DIFF_LINES ? `\n… ${lines.length - DETAIL_DIFF_LINES} more lines: "${SHOW_WHOLE}" in the dialog shows them` : "");
+      const fence = fenceFor(body);
+      return ["", `### ${safeLine(r.path)}`, "", size, "", `**pb's referee:** ${notes.get(r.id) ?? "no ruling"}`, "", "**The builder says:**", "", safeBlock(r.reason).trim(), "", `${fence}diff`, body, fence];
+    }),
   ].join("\n");
-  for (let shown = false; ; shown = true) {
+  pi.appendEntry(LOCK_CHANGE_ENTRY, { markdown: detail });
+  const files = shown.length === 1 ? "the locked test" : `${shown.length} locked tests`;
+  const title = [
+    q.question,
+    "",
+    `Grant: ${q.grant}`,
+    `Refuse: ${q.refuse}`,
+    "",
+    ...shown.map(({ r, size }) => `${safeLine(r.path)}: ${size}`),
+    "",
+    `The builder's reason, pb's referee and the diff of ${files} are above this dialog.`,
+  ].join("\n");
+  for (let read = false; ; read = true) {
     // Asked again after the human chose to read the whole change: the same question, not a new interruption.
-    const choice = await askSelect(ctx, { title, options: [GRANT, REFUSE_CHANGE, SHOW_WHOLE], body: `asks to change the locked file ${safeLine(r.path)}`, change: lock.name, ...(shown ? { requested: true } : {}) });
+    const choice = await askSelect(ctx, { title, options: [GRANT, REFUSE_CHANGE, SHOW_WHOLE], body: `asks to change ${shown.length === 1 ? `the locked file ${safeLine(shown[0].r.path)}` : `${shown.length} locked files`}`, change: lock.name, ...(read ? { requested: true } : {}) });
     if (choice !== SHOW_WHOLE) return choice;
     await askEditor(ctx, {
-      title: `The requested change to ${safeLine(r.path)} — read only: closing the editor changes nothing`,
-      prefill: [`The builder says:\n${safeBlock(r.reason).trim()}`, "", `The diff from the locked file:\n${diff.join("\n")}`, "", `The new file whole (${r.content.length} characters, sha256 ${sha256(r.content)}):\n${r.content}`].join("\n"),
+      title: `The requested change to ${files} — read only: closing the editor changes nothing`,
+      prefill: shown.map(({ r, diff }) => [`## ${safeLine(r.path)}`, "", `The builder says:\n${safeBlock(r.reason).trim()}`, "", `The diff from the locked file:\n${diff}`, "", `The new file whole (${r.content.length} characters, sha256 ${sha256(r.content)}):\n${r.content}`].join("\n")).join("\n\n"),
       body: "shows a requested change to a locked file",
       silent: true,
       requested: true,
@@ -654,49 +686,79 @@ async function askLockChange(ctx: ExtensionContext, lock: Lock, r: LockChangeReq
   }
 }
 
+/** A locked file as it stands, or nothing when it is gone: then the whole proposal is new lines. */
+function lockedText(cwd: string, shown: string): string {
+  const at = modelPath(cwd, shown);
+  try {
+    return at ? fs.readFileSync(absolutePath(at), "utf8") : "";
+  } catch {
+    return "";
+  }
+}
+
 /**
- * The human grants or refuses each pending lock-change request; a granted one is written and re-locked. The
- * request is re-validated at apply time against the *current* lock (`lockedPaths`, fixture closure), the target
- * is resolved with `modelPath` (no symlink), the file must still be exactly the locked bytes pb recorded, and
- * the write is atomic (temp + rename onto a re-resolved real path) so nothing can swap it for a link meanwhile.
+ * The pending lock-change requests, decided: the referee rules on all of them in one run and grants a repair; what is
+ * left goes to the human as questions — the referee's, where it wrote one, else pb's own — each answer settling every
+ * request it names. A granted one is written and re-locked. The request is re-validated at apply time against the
+ * *current* lock (`lockedPaths`, fixture closure), the target is resolved with `modelPath` (no symlink), the file must
+ * still be exactly the locked bytes pb recorded, and the write is atomic (temp + rename onto a re-resolved real path)
+ * so nothing can swap it for a link meanwhile.
  */
-async function decideLockChanges(ctx: ExtensionContext, lock: Lock, o: { brief: string; config: Config; thinking: string; signal?: AbortSignal }): Promise<Lock> {
-  const requests = [...lock.requests];
+async function decideLockChanges(pi: ExtensionAPI, ctx: ExtensionContext, lock: Lock, o: { brief: string; config: Config; thinking: string; signal?: AbortSignal }): Promise<Lock> {
+  const requests = lock.requests.map((r) => ({ ...r }));
   let tests = [...lock.tests];
   let fixtureFiles = [...lock.fixtureFiles];
-  for (const r of requests.filter((x) => x.status === "pending")) {
-    // The referee rules first: a repair to how the test runs is granted without the human. A change to what it
-    // checks, one that mechanically drops a case or an assertion, or a referee that never ruled, is the human's.
-    const at = modelPath(ctx.cwd, r.path);
-    let locked = "";
-    try {
-      locked = at ? fs.readFileSync(absolutePath(at), "utf8") : "";
-    } catch {
-      // gone: the referee sees the whole proposal as new
-    }
-    const weakens = mechanicallyWeakens(locked, r.content);
-    const ruling = weakens
-      ? undefined
-      : await runReferee({
-          cwd: ctx.cwd,
-          model: o.config.reviewer.model ?? (ctx.model ? `${ctx.model.provider}/${ctx.model.id}` : undefined),
-          thinking: o.config.reviewer.thinking ?? o.thinking,
-          brief: o.brief,
-          path: r.path,
-          locked,
-          proposed: r.content,
-          reason: r.reason,
-          sessionDir: path.join(changeDir(ctx.cwd, lock.name), "sessions"),
-          signal: o.signal,
-        });
+  const pending = requests.filter((x) => x.status === "pending");
+  if (!pending.length) return lock;
+  const lockedOf = new Map(pending.map((r) => [r.id, lockedText(ctx.cwd, r.path)]));
+  // What mechanically weakens a test never reaches the referee: no ruling could grant it.
+  const weakens = new Map(pending.flatMap((r) => {
+    const why = mechanicallyWeakens(lockedOf.get(r.id)!, r.content);
+    return why ? [[r.id, why] as const] : [];
+  }));
+  const judged = pending.filter((r) => !weakens.has(r.id));
+  const { rulings, questions } = judged.length
+    ? await runReferee({
+        cwd: ctx.cwd,
+        model: o.config.reviewer.model ?? (ctx.model ? `${ctx.model.provider}/${ctx.model.id}` : undefined),
+        thinking: o.config.reviewer.thinking ?? o.thinking,
+        brief: o.brief,
+        cases: judged.map((r) => ({ id: r.id, path: r.path, locked: lockedOf.get(r.id)!, proposed: r.content, reason: r.reason })),
+        sessionDir: path.join(changeDir(ctx.cwd, lock.name), "sessions"),
+        signal: o.signal,
+      })
+    : { rulings: new Map(), questions: [] };
+  const granted = new Set<number>();
+  const notes = new Map<number, string>();
+  for (const r of pending) {
+    const ruling = rulings.get(r.id);
     if (ruling) r.ruling = ruling.why;
-    if (ruling?.repair) r.decidedBy = "referee";
-    else if (!ctx.hasUI) continue;
-    else {
-      r.decidedBy = "human";
-      const escalated = weakens ? `pb sends this to you because ${weakens}.` : ruling ? `pb's referee judged it a change to the contract: ${ruling.why}` : "pb's referee gave no ruling, so this is yours.";
-      if ((await askLockChange(ctx, lock, r, escalated)) !== GRANT) { r.status = "refused"; continue; }
+    const weak = weakens.get(r.id);
+    if (weak) notes.set(r.id, `pb sends this to you because ${weak}.`);
+    else if (ruling?.repair) {
+      r.decidedBy = "referee";
+      granted.add(r.id);
+    } else notes.set(r.id, ruling ? `a change to the contract: ${ruling.why}` : "no ruling, so this is yours.");
+  }
+  // Without a UI, what is the human's stays pending.
+  if (ctx.hasUI) {
+    const byId = new Map(pending.map((r) => [r.id, r]));
+    const asked: HumanQuestion[] = questions.map((q) => ({ ...q, requests: q.requests.map((id) => byId.get(id)!) }));
+    const placed = new Set(questions.flatMap((q) => q.requests));
+    for (const r of pending)
+      if (!granted.has(r.id) && !placed.has(r.id))
+        asked.push({ requests: [r], question: `Change what the locked test ${safeLine(r.path)} checks? ${weakens.has(r.id) ? notes.get(r.id) : rulings.has(r.id) ? "pb's referee judged it a change to the contract." : "pb's referee gave no ruling, so this is yours."}`, grant: "the locked test becomes the builder's version", refuse: "the locked test stays as agreed, and the builder must meet it" });
+    for (const q of asked) {
+      for (const r of q.requests) r.decidedBy = "human";
+      const choice = await askLockChange(pi, ctx, lock, q, lockedOf, notes);
+      for (const r of q.requests) {
+        if (choice === GRANT) granted.add(r.id);
+        else r.status = "refused";
+      }
     }
+  }
+  for (const r of pending) {
+    if (!granted.has(r.id)) continue;
     // `lockedPaths` membership is re-checked on the write path, not only at `pb_lock_change` time.
     if (!lockedPaths(lock).has(r.path)) { r.status = "refused"; continue; }
     const fixture = lock.fixtures.find((f) => f.source === r.path || f.copies.includes(r.path));

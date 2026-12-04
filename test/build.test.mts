@@ -1,6 +1,7 @@
 /** The build session: its guards, lock-change requests, compaction, undo, commit, ownership, and changes across repositories. */
 import { workingSandbox } from "../extensions/pb/sandbox.ts";
 import assert from "node:assert/strict";
+import { initTheme } from "@earendil-works/pi-coding-agent";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
@@ -8,7 +9,7 @@ import { afterEach, test } from "node:test";
 import { type Finding, type Lock, TEXT_LIMITS, markLiveSession, forgetLiveSession } from "../extensions/pb/change.ts";
 import { CANCEL_IMPLEMENTATION, LOCK, ORDER_TEST, planAndLock, setup, sh, type ToolResult, withoutSandbox } from "./harness.mts";
 import { anotherPass } from "../extensions/pb/build.ts";
-import { mechanicallyWeakens } from "../extensions/pb/referee.ts";
+import { mechanicallyWeakens, readRulings } from "../extensions/pb/referee.ts";
 
 afterEach(() => delete process.env.MOCK_REVIEW);
 
@@ -79,9 +80,14 @@ test("build: a lock-change request waits for pb_done, and a granted one is writt
     await tool("write", { path: "src/order.mjs", content: CANCEL_IMPLEMENTATION });
     await tool("pb_done", {});
   });
-  assert.equal(t.selectTitles[0].split("\n")[0], "Change the locked file acceptance/order.mjs? The builder says: the message is wrong");
-  assert.match(t.selectTitles[0], /^-.*console\.log\("ok"\);$/m, "the dialog shows the diff from the locked test");
-  assert.match(t.selectTitles[0], /^\+.*console\.log\("cancelled"\);$/m);
+  assert.equal(t.selectTitles[0].split("\n")[0], "Change what the locked test acceptance/order.mjs checks? pb's referee judged it a change to the contract.", "with no question from the referee, pb asks in its own words");
+  assert.match(t.selectTitles[0], /^acceptance\/order\.mjs: 2 lines changed; every case and assertion kept$/m, "pb's own count of what changes");
+  assert.doesNotMatch(t.selectTitles[0], /console\.log/, "the dialog holds the decision, not the evidence");
+  const detail = t.entries.find((e) => e.customType === "pb-lock-change")?.data as { markdown: string };
+  assert.match(detail.markdown, /^-.*console\.log\("ok"\);$/m, "the transcript shows the diff from the locked test");
+  assert.match(detail.markdown, /^\+.*console\.log\("cancelled"\);$/m);
+  assert.match(detail.markdown, /\*\*The builder says:\*\*\n\nthe message is wrong/);
+  assert.ok(!t.posts.some((post) => post.includes("The builder says")), "the evidence is no message the model reads");
   assert.equal(t.read("acceptance/order.mjs"), fixedTest);
   const lock = t.state("order-cancel", "lock.json");
   assert.equal(lock.requests[0].status, "granted");
@@ -103,7 +109,6 @@ test("build: the human can read the whole locked-file change they approve, and o
   });
   assert.equal(t.selectTitles.length, 2, "asked again after the human read the whole change");
   assert.ok(t.selectTitles[0].split("\n").length < 50, "the dialog itself stays short");
-  assert.match(t.selectTitles[0], /more diff lines: "Show the whole change" shows everything/);
   assert.match(t.editorTexts[0], /characters, sha256 [0-9a-f]{64}/);
   assert.match(t.editorTexts[0], /\/\/ line 44/, "every approved line can be read before the grant");
   assert.equal(t.read("acceptance/order.mjs"), content);
@@ -141,7 +146,7 @@ test("build: a newer request for the same locked file replaces the one still wai
     await tool("pb_done", {});
   });
   assert.match(second, /Recorded request 2 for acceptance\/order\.mjs, replacing request 1\./);
-  assert.equal(t.selectTitles.filter((title) => title.startsWith("Change the locked file")).length, 1);
+  assert.equal(t.selectTitles.filter((title) => title.startsWith("Change what the locked test")).length, 1);
   assert.deepEqual(t.state("order-cancel", "lock.json").requests.map((r: { id: number; status: string }) => [r.id, r.status]), [[2, "granted"]]);
   assert.equal(t.read("acceptance/order.mjs"), fixedTest);
 });
@@ -186,13 +191,14 @@ test("referee: a repair to how a locked test runs is granted without stopping th
   assert.equal(t.state("order-cancel", "gate.json").last.ok, true, "the new hash holds at the gate");
   assert.match(t.lastPost(), /Changed without you — pb's referee judged this a repair to how a locked test runs, not to what it checks: acceptance\/order\.mjs \(only how the module is imported/);
   assert.match(t.lastPost(), /1 request to change a locked test \(1 granted, 1 by the referee\)/);
-  assert.match(refereeBrief ?? "", /## The locked test: acceptance\/order\.mjs[\s\S]*assert\.throws[\s\S]*## The change the builder asks for\n```diff\n@@[\s\S]*## The builder's reason \(a claim to check, not evidence\)\ntrust me/, "the brief, the locked test, the diff — and the reason as a claim");
+  assert.match(refereeBrief ?? "", /## Request 1: acceptance\/order\.mjs\n\n### The locked test[\s\S]*assert\.throws[\s\S]*### The change the builder asks for\n```diff\n@@[\s\S]*### The builder's reason \(a claim to check, not evidence\)\ntrust me/, "the brief, the locked test, the diff — and the reason as a claim");
   assert.doesNotMatch(refereeBrief ?? "", /\[pb:build\]/, "never the builder's conversation");
 });
 
 test("referee: a change to the contract, a silence, or a test that loses a check goes to the human, who is told why", async () => {
   const contract = await requestChange({ content: REPAIRED_TEST, select: ["Grant"], referee: JSON.stringify({ ruling: "contract", why: "the expected status changed" }) });
-  assert.match(contract.t.selectTitles[0], /\npb's referee judged it a change to the contract: the expected status changed\n/);
+  assert.match(contract.t.selectTitles[0], /^Change what the locked test acceptance\/order\.mjs checks\? pb's referee judged it a change to the contract\./);
+  assert.match((contract.t.entries[0]?.data as { markdown: string }).markdown, /\*\*pb's referee:\*\* a change to the contract: the expected status changed/, "its reason is in the evidence");
   assert.deepEqual([contract.request.status, contract.request.decidedBy], ["granted", "human"]);
 
   const silent = await requestChange({ content: REPAIRED_TEST, select: ["Refuse"], referee: "silent" });
@@ -204,6 +210,73 @@ test("referee: a change to the contract, a silence, or a test that loses a check
   assert.match(weakened.t.selectTitles[0], /pb sends this to you because it removes an assertion\./);
   assert.equal(weakened.refereeBrief, undefined, "no referee ran");
   assert.equal(weakened.t.read("acceptance/order.mjs"), ASSERTING_TEST);
+});
+
+test("referee: requests with one cause are one question in the referee's words, and one answer settles them all", async () => {
+  for (const answer of ["Grant", "Refuse"]) {
+    process.env.MOCK_REVIEW = "[]";
+    process.env.MOCK_REFEREE = JSON.stringify({
+      rulings: [{ request: 1, ruling: "contract", why: "the fixture's input changes" }, { request: 2, ruling: "contract", why: "same input, second test" }],
+      questions: [{ requests: [1, 2], question: "The brief says a pending order prints ok; both tests now expect cancelled. Which is right?", grant: "both tests expect cancelled", refuse: "the tests stay, and the code must print ok" }],
+    });
+    const t = setup();
+    t.answers.select.push(answer);
+    const fixed = ORDER_TEST.replace('console.log("ok");', 'console.log("cancelled");');
+    await planAndLock(t, async (text, tool) => {
+      if (!text.startsWith("[pb:build")) return;
+      await tool("pb_lock_change", { path: "acceptance/order.mjs", content: fixed, reason: "the message is wrong" });
+      await tool("pb_lock_change", { path: "acceptance/again.mjs", content: fixed, reason: "the same message, again" });
+      await tool("write", { path: "src/order.mjs", content: CANCEL_IMPLEMENTATION });
+      await tool("pb_done", {});
+    }, LOCK({ tests: [{ path: "acceptance/order.mjs", content: ORDER_TEST }, { path: "acceptance/again.mjs", content: ORDER_TEST }] }));
+    delete process.env.MOCK_REFEREE;
+    delete process.env.MOCK_REVIEW;
+    const asked = t.selectTitles.filter((title) => title.includes("Which is right?"));
+    assert.equal(asked.length, 1, `${answer}: one question for both files`);
+    assert.match(asked[0], /^The brief says a pending order prints ok; both tests now expect cancelled\. Which is right\?\n\nGrant: both tests expect cancelled\nRefuse: the tests stay, and the code must print ok\n\nacceptance\/order\.mjs: 2 lines changed; every case and assertion kept\nacceptance\/again\.mjs: 2 lines changed/);
+    assert.ok(asked[0].split("\n").length <= 10, "a decision, not a reading task");
+    const statuses = t.state("order-cancel", "lock.json").requests.map((r: { status: string; decidedBy: string }) => [r.status, r.decidedBy]);
+    assert.deepEqual(statuses, answer === "Grant" ? [["granted", "human"], ["granted", "human"]] : [["refused", "human"], ["refused", "human"]]);
+  }
+});
+
+test("referee: its report is read as hostile input — a question can't cover a repair, an unknown or an already asked request", () => {
+  const asked = new Set([1, 2, 3]);
+  const read = readRulings({
+    rulings: [
+      { request: 1, ruling: "repair", why: "harness" },
+      { request: 1, ruling: "contract", why: "a second word on 1" },
+      { request: 2, ruling: "contract", why: "changes what it checks" },
+      { request: 3, ruling: "contract", why: "x\u202Ey" },
+      { request: 9, ruling: "repair", why: "never asked" },
+      { request: 4, ruling: "maybe", why: "not a ruling" },
+    ],
+    questions: [
+      { requests: [1, 2, 9], question: "Which is right?", grant: "g", refuse: "r" },
+      { requests: [2], question: "Again?", grant: "g", refuse: "r" },
+      { requests: [3], question: "", grant: "g", refuse: "r" },
+      { requests: [3], question: `\u202E${"q".repeat(TEXT_LIMITS.refereeQuestion + 50)}`, grant: "g\u0007", refuse: "r" },
+    ],
+  }, asked);
+  assert.deepEqual([...read.rulings.keys()], [1, 2, 3], "only requests it was asked about");
+  assert.equal(read.rulings.get(1)?.repair, true, "the first word on a request is its ruling");
+  assert.doesNotMatch(read.rulings.get(3)?.why ?? "", /\u202E/, "no hidden characters reach a dialog");
+  assert.deepEqual(read.questions.map((q) => q.requests), [[2], [3]], "a repair, an unknown id and a request already asked are dropped; an empty question is no question");
+  assert.equal(read.questions[1].question.length, TEXT_LIMITS.refereeQuestion);
+  assert.match(read.questions[1].question, /^q+$/, "the question the human reads holds no hidden character");
+  assert.equal(read.questions[1].grant, "g");
+  assert.deepEqual(readRulings("nonsense", asked), { rulings: new Map(), questions: [] });
+});
+
+test("referee: the evidence is rendered as Markdown in the transcript", () => {
+  const t = setup();
+  const render = t.entryRenderers["pb-lock-change"] as (entry: { data: unknown }, o: unknown, theme: unknown) => { render: (width: number) => string[] } | undefined;
+  assert.equal(render({ data: { markdown: 42 } }, {}, {}), undefined, "an entry it can't read draws nothing");
+  initTheme();
+  const lines = render({ data: { markdown: "**Which is right?**\n\n```diff\n-ok\n+cancelled\n```" } }, {}, {})!.render(60).join("\n");
+  assert.match(lines, /Which is right\?/);
+  assert.doesNotMatch(lines, /\*\*/, "Markdown, not raw text");
+  assert.match(lines, /cancelled/);
 });
 
 test("referee: with nobody to ask, a repair is still granted and anything else waits for the human", async () => {

@@ -279,6 +279,10 @@ export const TEXT_LIMITS = {
   followUpWhy: 1_000,
   /** the referee's reason for its ruling on a lock-change request */
   refereeWhy: 1_000,
+  /** the referee's question to the human about a contract change: one plain sentence */
+  refereeQuestion: 400,
+  /** what granting, or refusing, that change does: one line each */
+  refereeOutcome: 300,
 } as const;
 
 const decodeRequest = (x: unknown): LockChangeRequest | undefined => {

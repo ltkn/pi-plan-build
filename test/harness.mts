@@ -81,6 +81,9 @@ export function setup(o: { config?: Record<string, unknown>; sibling?: boolean; 
   fs.writeFileSync(path.join(repo, ".pi/pb/config.json"), JSON.stringify({ commands: { ".": noCommands, "../web": noCommands }, ...(o.config ?? {}) }));
 
   const posts: string[] = [];
+  /** Transcript entries (`appendEntry`): shown to the human, never part of the model's context. */
+  const entries: { customType: string; data?: unknown }[] = [];
+  const entryRenderers: Record<string, unknown> = {};
   const notes: string[] = [];
   const instructions: string[] = [];
   const confirmTitles: string[] = [];
@@ -208,6 +211,8 @@ export function setup(o: { config?: Record<string, unknown>; sibling?: boolean; 
       registerShortcut: (key: string, opts: { handler: (ctx: any) => unknown }) => (self.shortcuts[key] = opts.handler),
       on: (e: string, h: (e: object, ctx: object) => unknown) => (self.handlers[e] ??= []).push(h),
       sendMessage: (m: { content: string; display?: boolean }) => void (m.display && posts.push(m.content)),
+      appendEntry: (customType: string, data?: unknown) => void entries.push({ customType, data }),
+      registerEntryRenderer: (customType: string, renderer: unknown) => void (entryRenderers[customType] = renderer),
       sendUserMessage: (text: string, opts?: { expandPromptTemplates?: boolean }) => {
         const [, command, args = ""] = text.match(/^\/(\S+)(?: ([\s\S]*))?$/) ?? [];
         if (opts?.expandPromptTemplates && command) {
@@ -293,6 +298,8 @@ export function setup(o: { config?: Record<string, unknown>; sibling?: boolean; 
     repo,
     sibling,
     posts,
+    entries,
+    entryRenderers,
     notes,
     instructions,
     confirmTitles,
