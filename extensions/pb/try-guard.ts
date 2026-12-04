@@ -97,7 +97,9 @@ export default function tryGuard(pi: ExtensionAPI) {
     if (ev.toolName !== "bash" && ev.toolName !== "powershell") return undefined;
     if (!settings || ev.toolName === "powershell") return { block: true, reason: "pb's guard has no settings for this shell, so this run has none." };
     const command = String(ev.input.command ?? "");
-    const risk = commandRisk(command, { cwd, writable, installs: true, credentials: true, env: scrubbedEnv(process.env, [TRY_GUARD_ENV], privateHome) });
+    // Inside a working sandbox a write lands where the kernel lets it, so no write target is read from text; what a
+    // sandbox can't contain (a remote write, the user's logins, an install, a credential file) is still asked.
+    const risk = commandRisk(command, { cwd, writable: sandbox ? "sandboxed" : writable, installs: true, credentials: true, env: scrubbedEnv(process.env, [TRY_GUARD_ENV], privateHome) });
     const choice = risk ? await ask(ctx, command, risk) : RUN;
     if (risk && choice === REFUSE) return refused(risk);
     const left = settings.runSec > 0 ? Math.max(1, Math.floor(settings.runSec - (Date.now() - started - waited) / 1000)) : undefined;

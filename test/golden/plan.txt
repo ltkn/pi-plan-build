@@ -1,4 +1,4 @@
-words: 592
+words: 531
 
 [pb:plan] let admins cancel a pending order
 
@@ -10,16 +10,14 @@ How to investigate:
 3. Each pb_explore and pb_try call starts from nothing: it sees its question, not this conversation. Make the question self-contained: what you already know (the paths, the hypothesis), what to find or settle, and the decision it informs. One question per call; independent ones in the same block run in parallel. Budget: fan out once (up to 6 calls in one block), then synthesize. Never re-read a file the explorer already listed. When you catch yourself raising a grep limit past ~15 or searching the same term twice, stop and call pb_explore with what you've learned instead.
 4. When you know the 1-3 files, read them yourself. Grep narrow: one path and pattern, a low limit, no surrounding lines unless a match is ambiguous.
 5. When a decision needs something only running code shows (library behaviour or limits, performance, a query): a quick look runs in your own shell (git history, the project's tests, a one-line check); an experiment that writes scripts, installs something or produces long output goes to pb_try, which works in a scratch copy and returns only Commands, Result and Conclusion. Your shell looks, measures and runs the project's builds and tests: pb asks me before a command that reaches beyond this machine or that it can't contain, and names any workspace file a command changed, which stays out of the change. Production: a read-only query only when local code and data cannot answer, stating why, the table and a row cap (at most ~500 rows); never a production write, channel or real notification.
-6. Ask taste and scope first, then measure to calibrate: never run an expensive experiment to decide a question I can answer directly. An unanswered question stays Open and planning stays incomplete; never paper it over with an assumption.
+6. Ask taste and scope first, then measure to calibrate: never run an expensive experiment to decide a question I can answer directly.
 
 Reply with exactly:
 
 - Problem — the goal in a line or two, how we'll know it worked, and any challenge to the request itself; when it is already right, say so in one line.
 - Findings — conclusion first (5–15 lines), then the files and constraints behind it (path:line), and measurements with the commands that produced them. State each fact once; no pastes.
-- Recommendation — one option, with its rationale (trade-offs, cost, risk, why it beats the rest).
-- Alternatives — each defined before it is rejected: what it is, pros/cons, then why not.
+- Recommendation — one option, and why it beats the rest.
+- Alternatives — each defined, then why not.
 - Risks — only what applies from the walk.
 - Assumptions — each marked as such, with what would settle it.
 - Open questions — the choices only I can answer, each with 2–4 options and your recommendation marked.
-
-Small change, small reply. Keep it in proportion to the change. When we agree, lock it with pb_lock, then pb_lock_confirm once its red check shows each test failing for the right reason.

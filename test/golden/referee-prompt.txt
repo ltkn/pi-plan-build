@@ -1,0 +1,3 @@
+words: 10
+
+Rule on the change in the attached brief with report_ruling.

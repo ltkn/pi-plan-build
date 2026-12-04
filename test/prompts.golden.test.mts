@@ -11,6 +11,8 @@ import type { Finding, Lock } from "../extensions/pb/change.ts";
 import {
   EXPLORER_SYSTEM,
   FOLLOW_UP_SYSTEM,
+  REFEREE_PROMPT,
+  REFEREE_SYSTEM,
   REVIEWER_SYSTEM,
   builderPrompt,
   compactionSummary,
@@ -19,6 +21,8 @@ import {
   followUpBrief,
   planPrompt,
   plannerSection,
+  refereeBrief,
+  refereeFinalTurn,
   reviewBrief,
   reviewFinalTurn,
   trierSystem,
@@ -55,6 +59,14 @@ const RENDERED: Record<string, string> = {
   plan: planPrompt("let admins cancel a pending order"),
   builder: builderPrompt({ lock: LOCK, brief: BRIEF, temp: TEMP }),
   "builder-sandboxed": builderPrompt({ lock: LOCK, brief: BRIEF, temp: TEMP, sandboxed: true }),
+  // A locked test in the project's own framework: the builder is told how to run it alone, and that the suite proves it.
+  "builder-native-sandboxed": builderPrompt({
+    lock: { ...LOCK, tests: [{ path: "src/test/java/ark/orders/OrderCancelTest.java", sha256: "2".repeat(64), native: { runner: "maven", cases: 3, target: "ark.orders.OrderCancelTest" } }], fixtures: [] },
+    brief: BRIEF,
+    runs: { "src/test/java/ark/orders/OrderCancelTest.java": "./mvnw -B -q test -Dtest=ark.orders.OrderCancelTest -Dsurefire.failIfNoSpecifiedTests=false" },
+    temp: TEMP,
+    sandboxed: true,
+  }),
   "builder-fix-pass": builderPrompt({ lock: LOCK, brief: BRIEF, temp: TEMP, findings: OPEN, rest: 3, direction: DIRECTION }),
   "findings-task": findingsTask({ name: "order-cancel", findings: OPEN, rest: 3 }),
   compaction: compactionSummary({ lock: LOCK, changed: ["src/order/cancel.ts"], lastGate: "Gate: RED — 1 problem", pendingRequests: [], stage: "fixing", findings: FINDINGS, rest: 3, direction: DIRECTION }),
@@ -62,20 +74,25 @@ const RENDERED: Record<string, string> = {
   "follow-up-reviewer": FOLLOW_UP_SYSTEM,
   explorer: EXPLORER_SYSTEM,
   "explorer-brief": explorerBrief("where are orders cancelled?", 40, "order-cancel"),
-  trier: trierSystem(TEMP),
+  trier: trierSystem(TEMP, false),
+  "trier-sandboxed": trierSystem(TEMP, true),
   "trier-brief": tryBrief("does cancel throw on a shipped order?", "Limits: a command stops after 1800s.", 40, "order-cancel"),
   "review-brief": reviewBrief({ title: LOCK.title, brief: BRIEF, lockedTests: LOCK.tests.map((t) => t.path), gate: "Gate: GREEN", diff: "+ cancel()", steps: 60 }),
   "follow-up-brief": followUpBrief({ title: LOCK.title, brief: BRIEF, findings: OPEN, gate: "Gate: GREEN", fixDiff: "+ guard the transition", referenceDiff: "+ the whole change", steps: 20 }),
   // The message pb sends when a reviewer's steps run out: it is that run's last chance to report.
   "review-final-turn": reviewFinalTurn("report_findings"),
   "follow-up-final-turn": reviewFinalTurn("report_follow_up"),
+  referee: REFEREE_SYSTEM,
+  "referee-brief": refereeBrief({ brief: BRIEF, path: "acceptance/cancel-order.mjs", locked: 'import { cancel } from "../src/order.mjs";\n', diff: '@@ -1 +1 @@\n-import { cancel } from "../src/order.mjs";\n+import { cancel } from "../src/order/index.mjs";', reason: "the module moved when the order code was split" }),
+  "referee-prompt": REFEREE_PROMPT,
+  "referee-final-turn": refereeFinalTurn,
 };
 
 test("scratch hint: a temp directory that isn't a plain line is not named", () => {
   // What the session is told must be the directory the guard reads as temp, so a path that would be shown as
   // something else than given goes unnamed: an unquoted question stays, a false promise of freedom doesn't.
   const odd = "/tmp/two  spaces";
-  const text = trierSystem(odd);
+  const text = trierSystem(odd, false);
   assert.equal(text.includes(odd), false, "the path shown is never one the session may not write");
   assert.match(text, /Write scratch files in the system temp directory, and give commands literal arguments/);
 });
@@ -86,7 +103,11 @@ for (const [name, text] of Object.entries(RENDERED)) {
   if (!text.includes("Write scratch files")) continue;
   test(`scratch hint: ${name} says who is asked`, () => {
     // Inside the sandbox no path is read from text, so the hint promises the boundary instead of a question.
-    if (name.endsWith("-sandboxed")) assert.match(text, /Write scratch files under \S+\. Your shell runs in a sandbox: [^\n]*"Operation not permitted"/);
+    if (name.endsWith("-sandboxed")) {
+      assert.match(text, /Write scratch files under \S+\./);
+      assert.match(text, /Your shell runs in a sandbox: [^\n]*"Operation not permitted"/);
+      assert.doesNotMatch(text, /asks (me|the human) about\./, "inside the sandbox no path is a question");
+    }
     else assert.match(text, /Write scratch files at a fixed path under \S+, [^\n]*asks (me|the human) about\./);
   });
 }

@@ -736,7 +736,7 @@ test("build: a fix pass is sent ten findings at most, most severe first; pb send
   });
   assert.equal(replies[0].text.match(/The reviewer:/g)?.length, 10, "ten findings, and no more");
   assert.match(replies[0].text, /1\. \[P0 bug\][\s\S]*2\. \[P1 bug\]/, "most severe first");
-  assert.match(replies[0].text, /5 more open P0\/P1 findings are in pb's report and were not sent to you/);
+  assert.match(replies[0].text, /5 more open P0\/P1 findings are in pb's report, not in this pass: pb sends them in a later pass/);
   assert.doesNotMatch(replies[0].text, /order breaks when 1[0-4]/, "the rest are not this pass's task");
   assert.match(replies[1].text, /found your fixes made progress: 5 of the 15 open P0\/P1 findings are left[\s\S]*pb sends this pass on its own/, "15 open became 5: progress, so no pause");
   assert.match(replies[1].text, /11\. \[P1 bug\][\s\S]*15\. \[P1 bug\]/, "the five not yet sent");

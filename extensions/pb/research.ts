@@ -8,7 +8,8 @@ import { readConfig } from "./config.ts";
 import { EXPLORER_SYSTEM, explorerBrief, trierSystem, tryBrief } from "./prompts.ts";
 import { type Dialog, type RunResult, runFresh } from "./runner.ts";
 import { Type } from "./schema.ts";
-import { TRY_GUARD_ENV, TRY_GUARD_EXTENSION, type TryGuardSettings } from "./try-guard.ts";
+import { workingSandbox } from "./sandbox.ts";
+import { TRY_GUARD_ENV, TRY_GUARD_EXTENSION, type TryGuardSettings, trySandboxRoots } from "./try-guard.ts";
 import { git, linkInstalls, projectRepo, split0, tryGit } from "./workspace.ts";
 import { workspaceSiblings } from "./session.ts";
 
@@ -302,7 +303,7 @@ export function registerResearch(pi: ExtensionAPI) {
     name: "pb_try",
     label: "Try",
     description:
-      "Settle a question by running code in a fresh context: library behaviour or limits, performance, how the project's own code or tests behave, a query. The trier writes and runs scripts in a scratch copy of the workspace with the installed dependencies linked in, and back come Commands, Result and Conclusion. It asks the human before a write to a system outside this machine, a command using their logins (a database, cloud or cluster), or a change outside the copy. It sees only the goal, not this conversation: say what you already know (paths, the hypothesis, the commands that matter) and what the result will decide. Bound the goal: a run gets maxResearchSteps tool calls (40 by default) and one wall clock (tryTimeoutSec, 1 hour by default). One question per call; several calls run in parallel.",
+      "Settle a question by running code in a fresh context: library behaviour or limits, performance, how the project's own code or tests behave, a query. The trier writes and runs scripts in a scratch copy of the workspace with the installed dependencies linked in, and back come Commands, Result and Conclusion. It asks the human before a write to a system outside this machine or a command using their logins (a database, cloud or cluster); a write outside the copy is refused by the OS sandbox where the machine has one, and asked about where it doesn't. It sees only the goal, not this conversation: say what you already know (paths, the hypothesis, the commands that matter) and what the result will decide. Bound the goal: a run gets maxResearchSteps tool calls (40 by default) and one wall clock (tryTimeoutSec, 1 hour by default). One question per call; several calls run in parallel.",
     parameters: Type.Object({ goal: Type.String({ description: "the question to settle by running code, self-contained: what you already know and what the result decides, specific enough to settle in one go" }) }),
     executionMode: "parallel",
     async execute(_id, params, signal, onUpdate, ctx) {
@@ -334,7 +335,8 @@ export function registerResearch(pi: ExtensionAPI) {
         r = await runFresh({
           cwd: copy.project,
           role: "trier",
-          systemPrompt: trierSystem(os.tmpdir()),
+          // The same sandbox the guard will find in the trier's process: the prompt says what its shell can write.
+          systemPrompt: trierSystem(os.tmpdir(), workingSandbox(trySandboxRoots(copy.project), settings.protect) !== undefined),
           brief: tryBrief(params.goal, limits, config.maxResearchSteps, context(ctx.cwd)),
           prompt: "Settle the goal below.",
           tools: ["read", "grep", "find", "ls", "write", "edit", "bash"],

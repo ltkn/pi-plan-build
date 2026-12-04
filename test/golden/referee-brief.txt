@@ -1,0 +1,26 @@
+words: 96
+
+## Brief
+# Admins can cancel a pending order
+
+## Goal
+A pending order can be cancelled by an admin; any other order refuses with 409.
+
+## Decisions
+- 409 for a non-pending order: the client shows its message.
+
+## The locked test: acceptance/cancel-order.mjs
+```
+import { cancel } from "../src/order.mjs";
+
+```
+
+## The change the builder asks for
+```diff
+@@ -1 +1 @@
+-import { cancel } from "../src/order.mjs";
++import { cancel } from "../src/order/index.mjs";
+```
+
+## The builder's reason (a claim to check, not evidence)
+the module moved when the order code was split

@@ -12,7 +12,7 @@ import { sandboxCommand } from "../extensions/pb/shell-rules.ts";
 import tryGuard, { REFUSE, RUN, RUN_WITH_LOGINS, TRY_GUARD_ENV, TRY_GUARD_EXTENSION, trySandboxRoots, tryWritableRoots } from "../extensions/pb/try-guard.ts";
 import { workingSandbox } from "../extensions/pb/sandbox.ts";
 import { realLanding, tempRoots, writableIn } from "../extensions/pb/workspace.ts";
-import { setup, sh } from "./harness.mts";
+import { setup, sh, withoutSandbox } from "./harness.mts";
 import { tempDir } from "./temp.mts";
 
 afterEach(() => {
@@ -208,8 +208,11 @@ test("try guard: what no rule names runs in an OS sandbox that cannot write to t
   assert.equal(fs.existsSync(path.join(real, "src/hidden.txt")), false, "the real workspace was not written");
   assert.match(await run(`node -e "require('fs').writeFileSync(process.argv[1], 'x')" ${scratch}/ok.txt`), /exit=0/);
   assert.equal(fs.readFileSync(path.join(scratch, "ok.txt"), "utf8"), "x", "the temp directory is the trier's");
-  // Named by the rules and approved by the human: it goes where they let it.
-  await run(`touch ${real}/src/approved.txt`, RUN);
+  // Inside the sandbox a write path is never a question: a write outside the copy simply fails.
+  assert.match(await run(`touch ${real}/src/unasked.txt`), /exit=[1-9]/);
+  assert.equal(fs.existsSync(path.join(real, "src/unasked.txt")), false);
+  // Named by the rules (git configured from the environment) and approved with the human's logins: it runs outside.
+  await run(`GIT_DIR=/nonexistent touch ${real}/src/approved.txt`, RUN_WITH_LOGINS);
   assert.equal(fs.existsSync(path.join(real, "src/approved.txt")), true);
 });
 
@@ -240,7 +243,7 @@ test("try guard: without settings no shell at all; with them no credentials, and
   assert.equal(input.timeout, 30);
 });
 
-test("try guard: a risky step is put to the human; with nobody to answer it is refused, and logins are lent only when approved", async () => {
+test("try guard: without a sandbox, a risky step is put to the human; with nobody to answer it is refused, and logins are lent only when approved", withoutSandbox(async () => {
   const real = fs.realpathSync(tempDir("pb-real-ws-"));
   process.env[TRY_GUARD_ENV] = JSON.stringify({ commandSec: 0, runSec: 0, protect: [real] });
   process.env.GH_TOKEN = "gh-secret";
@@ -277,7 +280,7 @@ test("try guard: a risky step is put to the human; with nobody to answer it is r
   const rm: Record<string, unknown> = { command: `rm -f ${outside}` };
   assert.equal(await call(rm), undefined);
   assert.match(String(rm.command), /^unset /, "approved without logins: still scrubbed");
-});
+}));
 
 test("try: a question from the experiment reaches the human in the session that asked, and their answer goes back", async () => {
   const sent: [string, string][] = [];
@@ -654,7 +657,7 @@ test("try: a copy follows submodules only so deep", async () => {
   assert.equal(fs.existsSync(path.join(copy, "next/next/next/next")), false, "and the copy stops one level before it stops being a workspace");
 });
 
-test("try guard: the temp directory the trier's prompt names is its own; one a command builds is asked about", async () => {
+test("try guard: without a sandbox, the temp directory the trier's prompt names is its own; one a command builds is asked about", withoutSandbox(async () => {
   process.env[TRY_GUARD_ENV] = JSON.stringify({ commandSec: 0, runSec: 0, protect: [] });
   const handlers: Record<string, (e: any, ctx: any) => any> = {};
   tryGuard({ on: (event: string, h: (e: any, ctx: any) => any) => (handlers[event] = h) } as never);
@@ -666,13 +669,24 @@ test("try guard: the temp directory the trier's prompt names is its own; one a c
   assert.equal(await call(writeAt(scratch.replace(os.tmpdir(), path.join(os.tmpdir(), "deeper", "still-temp")))), undefined, "and a folder under it is still temp");
   assert.match((await call(mktemp))?.reason ?? "", /did not approve a change to a path pb can't read from the command's text/, "mktemp stays a question");
   assert.match((await call(`git diff $(git merge-base HEAD main)`))?.reason ?? "", /did not approve git with arguments pb can't read from the command's text/, "and so does a git command that builds its own revision");
+}));
+
+test("try: in the sandbox, the trier is told what its shell can write, and that no path is a question", { skip: !sandboxed && "this machine has no working sandbox-exec or bwrap" }, async () => {
+  const t = setup();
+  process.env.MOCK_SYSTEM_OUT = path.join(t.workspace, "system.txt");
+  await t.tool("pb_try", { goal: "does cancel throw on a shipped order?" });
+  const system = fs.readFileSync(process.env.MOCK_SYSTEM_OUT, "utf8");
+  delete process.env.MOCK_SYSTEM_OUT;
+  assert.ok(system.includes(`Write scratch files under ${os.tmpdir()}.`));
+  assert.match(system, /Your shell runs in a sandbox: it can write the copy and the temp directory, never anything outside them/);
+  assert.doesNotMatch(system, /asks the human about\./, "the old text rule is not promised");
 });
 
-test("try: the trier's prompt names the temp directory its guard reads as temp, never a variable", async () => {
+test("try: without a sandbox, the trier's prompt names the temp directory its guard reads as temp, never a variable", withoutSandbox(async () => {
   const t = setup();
   process.env.MOCK_SYSTEM_OUT = path.join(t.workspace, "system.txt");
   await t.tool("pb_try", { goal: "does cancel throw on a shipped order?" });
   const system = fs.readFileSync(process.env.MOCK_SYSTEM_OUT, "utf8");
   assert.ok(system.includes(`at a fixed path under ${os.tmpdir()},`), "the prompt names the directory the guard reads as temp");
   assert.equal(system.includes("$TMPDIR"), false, "never a variable a machine may not hold");
-});
+}));
