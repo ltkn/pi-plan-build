@@ -428,7 +428,7 @@ export function registerPlan(pi: ExtensionAPI) {
       name: Type.String({ description: "the change's name: lowercase letters, digits and hyphens" }),
       title: Type.String({ description: "one line" }),
       brief: Type.String({ description: "markdown: ## Goal, ## Decisions, ## Out of scope, ## Not covered by tests, ## Pointers, ## Facts" }),
-      tests: Type.Array(Type.Object({ path: Type.String({ description: "a new standalone Node script, e.g. acceptance/<behaviour>.mjs: from the project root, or ../<repo>/<path>; pb runs it as `node <path>`" }), content: Type.String() })),
+      tests: Type.Array(Type.Object({ path: Type.String({ description: "a new file, from the project root or ../<repo>/<path>: a test in the project's own framework where pb reads its runner's report (src/test/java/<package>/<Behaviour>Test.java, tests/<behaviour>.rs, src/<module>.test.ts), else a standalone Node script, acceptance/<behaviour>.mjs, run as `node <path>`" }), content: Type.String() })),
       fixtures: Type.Optional(Type.Array(Type.Object({ source: Type.String(), copies: Type.Array(Type.String()), content: Type.String() }))),
       repos: Type.Optional(Type.Array(Type.String({ description: "../<name>" }))),
     }),

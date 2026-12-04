@@ -196,3 +196,8 @@ test("locked tests: end to end, a native locked test the suite stops running tur
     assert.match(reports[1], /test\/order-cancel\.test\.mjs: the project's test command reported 0 passed cases of the 2 it declares: it did not run it at all/, "accepted or not, a suite that no longer runs the contract can't prove it");
     delete process.env.MOCK_REVIEW;
   }));
+
+test("locked tests: pb_lock's schema offers both forms, the project's own framework first, so the model isn't steered to Node scripts", () => {
+  const description = setup().toolDefinition("pb_lock").parameters.properties.tests.items.properties.path.description as string;
+  assert.match(description, /project's own framework[\s\S]*Test\.java[\s\S]*tests\/<behaviour>\.rs[\s\S]*\.test\.ts[\s\S]*else a standalone Node script/);
+});
