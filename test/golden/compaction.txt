@@ -1,4 +1,4 @@
-words: 246
+words: 273
 
 [pb] This build session was compacted. Where the build of order-cancel (Admins can cancel a pending order) stands:
 
@@ -25,7 +25,7 @@ The review ran and these findings are open — this session is the fix pass:
 
 3 more open P0/P1 findings are in pb's report, not in this pass: pb sends them in a later pass, so fix these first — one pass at a time is what fixes well.
 
-Fix each one: for a bug, add a regression test wherever a test can cover it; for a gap, add the missing test. Never change a locked test to make a finding go away — if one is wrong, call pb_lock_change and carry on.
+Fix each one the cleanest way, even when that means refactoring code the change touches rather than patching the symptom: the reviewer's fix is where to start, not a limit. For a bug, add a regression test wherever a test can cover it; for a gap, add the missing test. Never change a locked test to make a finding go away — if one is wrong, call pb_lock_change and carry on.
 
 The human's direction for this pass: keep the API as it is
 

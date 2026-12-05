@@ -1,0 +1,49 @@
+words: 619
+
+[pb:revise] the audit row should name who cancelled
+
+Change: order-cancel — Admins can cancel a pending order
+Where it stands: PASS (1 P2 open)
+
+I reopened the plan of this change. Investigate as you like, but don't change the project's files: the fix pass builds what we record.
+
+## The brief, as locked
+
+# Admins can cancel a pending order
+
+## Goal
+A pending order can be cancelled by an admin; any other order refuses with 409.
+
+## Decisions
+- 409 for a non-pending order: the client shows its message.
+
+## The locked acceptance tests
+
+- acceptance/cancel-order.mjs
+- ../web/acceptance/cancel-order.mjs
+
+## What the build changed
+
+- src/order/cancel.ts
+- acceptance/order-cancel.test.ts
+
+## The review's open findings, by pb's id
+
+2. [P2 gap] src/order/cancel.ts:20 — the audit row is never checked
+   The reviewer: assert the audit row the handler writes, through the real endpoint
+
+How to investigate:
+1. Check the project map in AGENTS.md first, if it has one: its whole-project headings, then the area notes for the folders you touch; explore only what they don't answer.
+2. For a broad or multi-file look (where things live, how a similar feature is built, the conventions, what calls what), call pb_explore: it answers from a separate context, so this one stays lean. Searching the whole repository for a common term goes to pb_explore, not a direct grep; grep directly only within named files or folders.
+3. Each pb_explore and pb_try call starts from nothing: it sees its question, not this conversation. Make the question self-contained: what you already know (the paths, the hypothesis), what to find or settle, and the decision it informs. One question per call; independent ones in the same block run in parallel. Budget: fan out once (up to 6 calls in one block), then synthesize. Never re-read a file the explorer already listed. When you catch yourself raising a grep limit past ~15 or searching the same term twice, stop and call pb_explore with what you've learned instead.
+4. When you know the 1-3 files, read them yourself. Grep narrow: one path and pattern, a low limit, no surrounding lines unless a match is ambiguous.
+5. When a decision needs something only running code shows (library behaviour or limits, performance, a query): a quick look runs in your own shell (git history, the project's existing tests, a one-line check). Anything you would have to write to run — a probe class, a scratch script, a compile check, a draft test — goes to pb_try, which works in a scratch copy and returns only Commands, Result and Conclusion; so does an install or a run with long output. Never draft the acceptance tests yourself: pb_lock has them written. Your shell looks, measures and runs the project's builds and tests: pb asks me before a command that reaches beyond this machine or that it can't contain, and names any workspace file a command changed. Production: a read-only query only when local code and data cannot answer, stating why, the table and a row cap (at most ~500 rows); never a production write, channel or real notification.
+6. Ask taste and scope first, then measure to calibrate: never run an expensive experiment to decide a question I can answer directly.
+
+Reply with exactly:
+
+- Problem — what is wrong and why, grounded in the code (path:line); when nothing is, say so in one line.
+- Options — each defined, with what it costs and what it risks.
+- Recommendation — one option, and why it beats the rest.
+- What it changes — the decisions the brief gains, and any acceptance test added or changed.
+- Open questions — the choices only I can answer, each with 2–4 options and your recommendation marked.

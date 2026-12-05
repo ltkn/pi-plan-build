@@ -25,6 +25,9 @@ import {
   WRITER_PROMPT,
   planPrompt,
   plannerSection,
+  reviseNowPrompt,
+  revisePrompt,
+  reviserSection,
   refereeBrief,
   refereeFinalTurn,
   reviewBrief,
@@ -77,7 +80,13 @@ const RENDERED: Record<string, string> = {
   "writer-final-turn": writerFinalTurn,
   "lock-now": lockNowPrompt(),
   "lock-now-direction": lockNowPrompt(DIRECTION),
+  // Reopening a built change's plan: the reviser's role, its first message, and the human's /pb:build there.
+  "reviser-section": reviserSection(undefined, TEMP, false),
+  "reviser-section-sandboxed": reviserSection(undefined, TEMP, true),
+  revise: revisePrompt({ what: "the audit row should name who cancelled", lock: LOCK, brief: BRIEF, state: "PASS (1 P2 open)", changed: ["src/order/cancel.ts", "acceptance/order-cancel.test.ts"], findings: FINDINGS.slice(1) }),
+  "revise-now": reviseNowPrompt(DIRECTION),
   "builder-direction": builderPrompt({ lock: LOCK, brief: BRIEF, temp: TEMP, direction: DIRECTION }),
+  "builder-direction-others": builderPrompt({ lock: LOCK, brief: BRIEF, temp: TEMP, others: FINDINGS.slice(1), built: true, direction: "fix 2" }),
   builder: builderPrompt({ lock: LOCK, brief: BRIEF, temp: TEMP }),
   "builder-sandboxed": builderPrompt({ lock: LOCK, brief: BRIEF, temp: TEMP, sandboxed: true }),
   // A locked test in the project's own framework: the builder is told how to run it alone, and that the suite proves it.

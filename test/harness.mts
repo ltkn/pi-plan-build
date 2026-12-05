@@ -134,7 +134,7 @@ export function setup(o: { config?: Record<string, unknown>; sibling?: boolean; 
     // A test locks with the files it wants (`LOCK({ tests })`): the planner sends their behaviours, and the mock test
     // writer (test/mock-pi.mjs) writes exactly those files.
     let params = rawParams;
-    if (name === "pb_lock" && Array.isArray(rawParams.tests)) {
+    if ((name === "pb_lock" || name === "pb_revise") && Array.isArray(rawParams.tests)) {
       const { tests, ...rest } = rawParams as { tests: { path: string; content: string }[] };
       process.env.MOCK_WRITER_TESTS = JSON.stringify(tests);
       params = { ...rest, behaviours: tests.map((t) => `the behaviour ${t.path} proves`) };

@@ -10,13 +10,13 @@ import * as path from "node:path";
 import { type AgentToolResult, type ExtensionAPI, type ExtensionContext, getMarkdownTheme } from "@earendil-works/pi-coding-agent";
 import { Markdown } from "@earendil-works/pi-tui";
 import { askEditor, askSelect } from "./ask.ts";
-import { type Active, type Finding, type Lock, type LockChangeRequest, type ReviewState, TEXT_LIMITS, appendLog, buildAuthority, changeDir, humanAuthority, liveElsewhere, markLiveSession, now, readActive, readGate, readLock, readReview, sha256, writeActive, writeGate, writeLock, writeReview } from "./change.ts";
+import { type Active, type Finding, type Lock, type LockChangeRequest, type ReviewState, TEXT_LIMITS, appendLog, buildAuthority, changeDir, humanAuthority, liveElsewhere, lockedFileOf, markLiveSession, now, readActive, readGate, readLock, readReview, sha256, writeActive, writeGate, writeLock, writeReview } from "./change.ts";
 import { type Config, readConfig } from "./config.ts";
 import { type GateResult, changedCommandInputs, gateJudgesTree, gatePaused, gateProgress, gateReport, gotFurther, humanOnly, runGate } from "./gate.ts";
 import { progressOrWhere, refreshWhere } from "./footer.ts";
 import { capText, safeBlock, safeLine } from "./markdown.ts";
-import { type BuildStage, builderPrompt, compactionSummary, lockNowPrompt } from "./prompts.ts";
-import { finalReport, findingsForBuilder, hasJudgedBaseline, openBlocking, reviewJudged, sentOpen, silenceOf, verdictOf } from "./report.ts";
+import { type BuildStage, builderPrompt, compactionSummary, lockNowPrompt, reviseNowPrompt } from "./prompts.ts";
+import { finalReport, findingsForBuilder, hasJudgedBaseline, notBlockingOpen, openBlocking, reviewJudged, sentOpen, sentToCheck, silenceOf, verdictOf } from "./report.ts";
 import { mergeFollowUp, runReviewer } from "./review.ts";
 import { Type } from "./schema.ts";
 import { type FixPass, activeChange, changeRepos, cmd, dispatchAfterRun, hasRole, post, requestLock, requireRole, sessionOf, takeFixPass, workspaceSiblings } from "./session.ts";
@@ -80,7 +80,7 @@ const REFUSE_IT = "Refuse";
 
 export const text = (t: string, terminate = false): AgentToolResult<undefined> => ({ content: [{ type: "text", text: t }], details: undefined, ...(terminate ? { terminate: true } : {}) });
 
-const lockedPaths = (lock: Lock) => new Set([...lock.tests, ...lock.fixtureFiles].map((f) => f.path));
+export const lockedPaths = (lock: Lock) => new Set([...lock.tests, ...lock.fixtureFiles].map((f) => f.path));
 
 const lineCount = (file: string): number => {
   try {
@@ -116,8 +116,9 @@ function gateCommands(cwd: string, lock: Lock): string[] {
 }
 
 /**
- * The human's /pb:build during planning: planning is over. The planner is asked to lock, and only now may it
- * (`requestLock`); the confirmed lock then dispatches this same command, flags and direction kept, to build.
+ * The human's /pb:build during planning: planning is over. The planner is asked to lock — or, revising a locked
+ * change, to record the revision — and only now may it (`requestLock`); the confirmed lock then dispatches this
+ * same command, flags and direction kept, to build.
  */
 function askToLock(pi: ExtensionAPI, ctx: ExtensionContext, active: Active, here: boolean, said: string[]) {
   const session = sessionOf(ctx);
@@ -130,7 +131,7 @@ function askToLock(pi: ExtensionAPI, ctx: ExtensionContext, active: Active, here
   if (direction && direction.length > MAX_DIRECTION_CHARS)
     return ctx.ui.notify(`Your direction is ${direction.length} characters; pb takes up to ${MAX_DIRECTION_CHARS}. Shorten it, or point the builder at a file that holds the rest.`, "warning");
   requestLock(session!, [`/${cmd("build")}`, ...(here ? ["--here"] : []), ...(direction ? [direction] : [])].join(" "));
-  pi.sendUserMessage(lockNowPrompt(direction));
+  pi.sendUserMessage(active.revising ? reviseNowPrompt(direction) : lockNowPrompt(direction));
 }
 
 /** How many edits one lock-change request may carry: a repair is a few; more is a rewrite, sent whole. */
@@ -141,7 +142,7 @@ const MAX_REQUEST_EDITS = 50;
  * the whole file: each edit's text must occur exactly once in the file as the edits before it leave it. The edits
  * apply to the locked bytes the lock recorded and nothing else — a file changed outside a grant is refused.
  */
-function editLocked(cwd: string, lock: Lock, shown: string, edits: { oldText: string; newText: string }[]): string {
+export function editLocked(cwd: string, lock: Lock, shown: string, edits: { oldText: string; newText: string }[]): string {
   const recorded = [...lock.tests, ...lock.fixtureFiles].find((t) => t.path === shown)?.sha256;
   const at = modelPath(cwd, shown);
   let text: string;
@@ -161,6 +162,9 @@ function editLocked(cwd: string, lock: Lock, shown: string, edits: { oldText: st
   });
   return text;
 }
+
+/** A build ends whatever revision of the plan was open: its session is gone, or it recorded the revision already. */
+const withoutRevision = ({ revising: _revising, ...active }: Active): Active => active;
 
 /** The build's state, for the session that owns it; anything else is refused. */
 function ownBuild(ctx: ExtensionContext) {
@@ -183,6 +187,7 @@ export function registerBuild(pi: ExtensionAPI) {
       const said = words.filter((w) => w !== "--here");
       const active = readActive(ctx.cwd);
       if (active && !active.name && active.planning) return askToLock(pi, ctx, active, here, said);
+      if (active?.revising && hasRole(active, sessionOf(ctx), "planning")) return askToLock(pi, ctx, active, here, said);
       if (!active?.name) return ctx.ui.notify(`Nothing is locked to build. Plan it first: /${cmd("plan")} <what>.`, "warning");
       const lock = readLock(ctx.cwd, active.name);
       if (!lock) return ctx.ui.notify(`${active.name}'s lock is missing or broken (.pi/pb/changes/${active.name}/lock.json).`, "error");
@@ -211,11 +216,15 @@ export function registerBuild(pi: ExtensionAPI) {
       const open = handed
         ? { items: handed, rest: Math.max(0, openBlocking(review!.findings, lock).length - handed.length) }
         : hasJudgedBaseline(review) ? findingsForBuilder(review.findings, lock) : { items: [], rest: 0 };
+      // The human's direction may name any finding of the review by its id, so the builder sees the ones no pass is
+      // sent on pb's own too; the P2s among them join what the follow-up review checks.
+      const others = direction && !handed && hasJudgedBaseline(review) ? notBlockingOpen(review.findings, lock) : [];
+      const sending = [...open.items, ...others.filter((f) => !lockedFileOf(f, lock))].map((f) => f.id);
       // This pass is now the one that was sent these findings: the follow-up review, the compaction summary and
       // the report all read that fact back from the review, so it is written here rather than recomputed.
       // The human acted, so pb's own passes count afresh from here; pb's own pass keeps the count it was sent with.
-      if (!handed && hasJudgedBaseline(review) && open.items.length && ((review.sent ?? []).join() !== open.items.map((f) => f.id).join() || review.autoPasses))
-        writeReview(ctx.cwd, active.name, { ...review, sent: open.items.map((f) => f.id), autoPasses: 0 }, humanAuthority(session));
+      if (!handed && hasJudgedBaseline(review) && sending.length && ((review.sent ?? []).join() !== sending.join() || review.autoPasses))
+        writeReview(ctx.cwd, active.name, { ...review, sent: sending, autoPasses: 0 }, humanAuthority(session));
       const prompt = builderPrompt({
         lock,
         brief,
@@ -225,13 +234,15 @@ export function registerBuild(pi: ExtensionAPI) {
         lastGate: gate.last && !gate.last.ok ? gateReport(gate.last) : undefined,
         findings: open.items,
         rest: open.rest,
+        ...(others.length ? { others } : {}),
+        ...(gate.last ? { built: true } : {}),
         ...(handed ? { fixPass } : {}),
         ...(direction ? { direction } : {}),
         extra: config.extra.build,
       });
       if (here) {
         markLiveSession(session);
-        writeActive(ctx.cwd, { ...active, build: session, pid: process.pid }, humanAuthority(session));
+        writeActive(ctx.cwd, { ...withoutRevision(active), build: session, pid: process.pid }, humanAuthority(session));
         pi.sendUserMessage(prompt);
         return;
       }
@@ -246,7 +257,7 @@ export function registerBuild(pi: ExtensionAPI) {
             return;
           }
           markLiveSession(buildSession);
-          writeActive(next.cwd, { ...current, build: buildSession, pid: process.pid }, humanAuthority(buildSession));
+          writeActive(next.cwd, { ...withoutRevision(current), build: buildSession, pid: process.pid }, humanAuthority(buildSession));
           // Its own footer, from the state written here: the session start drew it a moment before this session
           // owned the change, so it said another session held it.
           refreshWhere(next);
@@ -510,6 +521,8 @@ async function afterGreenGate(
   // What the builder was actually sent, read back from the record of the hand-off: a finding it never received
   // (a P2, a question about the contract, one over the cap) is neither this pass's to fix nor the follow-up's to judge.
   const handed = judged ? sentOpen(judged, o.lock) : [];
+  // The follow-up checks those, and the P2s a human's direction gave the builder: neither is ever counted as owed.
+  const checked = judged ? sentToCheck(judged, o.lock) : [];
   const run = await runReviewer({
     cwd: ctx.cwd,
     config: o.config,
@@ -521,7 +534,7 @@ async function afterGreenGate(
     gate: gateReport(o.gate),
     repos,
     snapshots: o.gate.snapshots,
-    ...(judged ? { check: { findings: handed, from: judged.reviewedSnapshots } } : {}),
+    ...(judged ? { check: { findings: checked, from: judged.reviewedSnapshots } } : {}),
     sessionDir: path.join(changeDir(ctx.cwd, o.name), "sessions"),
     signal: o.signal,
     onActivity: (line) => status(`review · ${line}`),
@@ -531,7 +544,7 @@ async function afterGreenGate(
     ctx.ui.notify("The review was stopped before it reported: pb kept the green gate and recorded no review.", "warning");
     return text("The human stopped the review. pb kept the green gate and recorded nothing — call pb_done again only when asked to. Stop here.", true);
   }
-  const merged = judged ? mergeFollowUp(judged.findings, handed, run) : { findings: run.findings, results: run.results };
+  const merged = judged ? mergeFollowUp(judged.findings, checked, run) : { findings: run.findings, results: run.results };
   // The full review's findings go back to the builder now. After a follow-up review, another pass goes back on
   // pb's own only while the passes make progress (`anotherPass`); otherwise the human decides whether to go again.
   const open = followUp ? { items: handed.filter((f) => merged.findings.some((m) => m.id === f.id && m.status === "open")), rest: 0 } : findingsForBuilder(merged.findings, o.lock);
@@ -600,10 +613,13 @@ async function afterGreenGate(
     : followUp
       ? left
         ? `The follow-up review left ${left} P0/P1 finding${left === 1 ? "" : "s"} open, so the verdict is CHANGES NEEDED and the build pauses for the human: ${pause}`
-        : `The gate is green, the follow-up review found nothing still open, and pb posted the report for the human. Stop here.`
-      : `The gate is green and the review left nothing for you to fix: pb posted the report for the human. Stop here.`;
+        : `The gate is green, the follow-up review found nothing still open, and pb posted the report for the human. ${QUIET_END}`
+      : `The gate is green and the review left nothing for you to fix: pb posted the report for the human. ${QUIET_END}`;
   return text(ending, true);
 }
+
+/** The human reads pb's report, with each finding's id and priority: a builder that retells it only blurs them. */
+const QUIET_END = "Stop here, and don't restate the report: if you add anything, one line, naming findings by pb's id.";
 
 /** Fix passes pb sends on its own in a row: progress is the rule, this only bounds a count that falls by one a pass. */
 const MAX_AUTO_FIX_PASSES = 3;
@@ -656,7 +672,7 @@ async function settleWithHuman(ctx: ExtensionContext, lock: Lock, result: GateRe
   return next;
 }
 
-const GRANT = "Grant";
+export const GRANT = "Grant";
 const REFUSE_CHANGE = "Refuse";
 const SHOW_WHOLE = "Show the whole change";
 /** The transcript entry that holds a lock-change question's evidence: shown to the human, never sent to the model. */
@@ -665,7 +681,7 @@ export const LOCK_CHANGE_ENTRY = "pb-lock-change";
 const DETAIL_DIFF_LINES = 300;
 
 /** One decision for the human: the requests it settles, and the question and outcomes it is put as. */
-interface HumanQuestion {
+export interface HumanQuestion {
   requests: LockChangeRequest[];
   question: string;
   grant: string;
@@ -687,7 +703,9 @@ const fenceFor = (text: string) => "`".repeat(Math.max(3, ...[...text.matchAll(/
  * holds only the decision: the question, what each answer does, and pb's own count of what changes. The new files
  * whole, with their hashes, are one choice away in the editor, so a grant is never of bytes the human could not read.
  */
-async function askLockChange(pi: ExtensionAPI, ctx: ExtensionContext, lock: Lock, q: HumanQuestion, lockedOf: Map<number, string>, notes: Map<number, string>): Promise<string | undefined> {
+export async function askLockChange(pi: ExtensionAPI, ctx: ExtensionContext, lock: Lock, q: HumanQuestion, lockedOf: Map<number, string>, notes: Map<number, string>, author: "builder" | "planner" = "builder"): Promise<string | undefined> {
+  // A builder's request went past pb's referee; a revision's comes from the planner the human was just talking to.
+  const refereed = author === "builder";
   const shown = q.requests.map((r) => {
     const locked = lockedOf.get(r.id) ?? "";
     const diff = textDiff(locked, r.content);
@@ -702,7 +720,7 @@ async function askLockChange(pi: ExtensionAPI, ctx: ExtensionContext, lock: Lock
       const lines = diff.split("\n");
       const body = lines.slice(0, DETAIL_DIFF_LINES).join("\n") + (lines.length > DETAIL_DIFF_LINES ? `\n… ${lines.length - DETAIL_DIFF_LINES} more lines: "${SHOW_WHOLE}" in the dialog shows them` : "");
       const fence = fenceFor(body);
-      return ["", `### ${safeLine(r.path)}`, "", size, "", `**pb's referee:** ${notes.get(r.id) ?? "no ruling"}`, "", "**The builder says:**", "", safeBlock(r.reason).trim(), "", `${fence}diff`, body, fence];
+      return ["", `### ${safeLine(r.path)}`, "", size, ...(refereed ? ["", `**pb's referee:** ${notes.get(r.id) ?? "no ruling"}`] : []), "", `**The ${author} says:**`, "", safeBlock(r.reason).trim(), "", `${fence}diff`, body, fence];
     }),
   ].join("\n");
   pi.appendEntry(LOCK_CHANGE_ENTRY, { markdown: detail });
@@ -715,7 +733,7 @@ async function askLockChange(pi: ExtensionAPI, ctx: ExtensionContext, lock: Lock
     "",
     ...shown.map(({ r, size }) => `${safeLine(r.path)}: ${size}`),
     "",
-    `The builder's reason, pb's referee and the diff of ${files} are above this dialog.`,
+    `The ${author}'s reason${refereed ? ", pb's referee" : ""} and the diff of ${files} are above this dialog.`,
   ].join("\n");
   for (let read = false; ; read = true) {
     // Asked again after the human chose to read the whole change: the same question, not a new interruption.
@@ -723,7 +741,7 @@ async function askLockChange(pi: ExtensionAPI, ctx: ExtensionContext, lock: Lock
     if (choice !== SHOW_WHOLE) return choice;
     await askEditor(ctx, {
       title: `The requested change to ${files} — read only: closing the editor changes nothing`,
-      prefill: shown.map(({ r, diff }) => [`## ${safeLine(r.path)}`, "", `The builder says:\n${safeBlock(r.reason).trim()}`, "", `The diff from the locked file:\n${diff}`, "", `The new file whole (${r.content.length} characters, sha256 ${sha256(r.content)}):\n${r.content}`].join("\n")).join("\n\n"),
+      prefill: shown.map(({ r, diff }) => [`## ${safeLine(r.path)}`, "", `The ${author} says:\n${safeBlock(r.reason).trim()}`, "", `The diff from the locked file:\n${diff}`, "", `The new file whole (${r.content.length} characters, sha256 ${sha256(r.content)}):\n${r.content}`].join("\n")).join("\n\n"),
       body: "shows a requested change to a locked file",
       silent: true,
       requested: true,
@@ -732,7 +750,7 @@ async function askLockChange(pi: ExtensionAPI, ctx: ExtensionContext, lock: Lock
 }
 
 /** A locked file as it stands, or nothing when it is gone: then the whole proposal is new lines. */
-function lockedText(cwd: string, shown: string): string {
+export function lockedText(cwd: string, shown: string): string {
   const at = modelPath(cwd, shown);
   try {
     return at ? fs.readFileSync(absolutePath(at), "utf8") : "";

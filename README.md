@@ -59,8 +59,18 @@ Add `.pi/` to your `.gitignore`. pb keeps its run state there. v1 stays installa
 /pb:build                                    when you're happy: the planner locks the tests (each shown failing), then the build starts
 /pb:status                                   where it stands, and what's next
 /pb:build keep the public API                after CHANGES NEEDED: one more pass at what's open, your words included
+/pb:build fix 2 and 3                        a P2 is yours to send: name it by its id
+/pb:plan the fallback shouldn't ping anyone  rethink part of the change: its plan reopens, then /pb:build records the decision and fixes it
 /pb:commit                                   when the report says so
 ```
+
+**Rethinking part of a built change.** A review finding, or anything else about the result, sometimes needs a
+discussion before a fix. `/pb:plan <what bothers you>` on a locked change reopens its plan in a fresh session: the
+planner sees the brief, the locked tests, what the build changed and the review's open findings, and works as in
+planning (it reads, explores and runs experiments, and changes no file). When you're happy, `/pb:build` there has it
+record the revision: the decisions are added to the brief as "Revision N", new acceptance tests are written and shown
+failing as at the lock, and a change to an existing locked test is shown to you as a diff to grant or refuse. Then
+a fix pass builds it in a fresh session, and the follow-up review judges it against the revised brief.
 
 For a change you make with plain Pi: `/pb:check` runs the gate on it, `/pb:review <what it should do>`
 attacks it.
@@ -69,8 +79,8 @@ attacks it.
 
 | Command | What it does |
 |---|---|
-| `/pb:plan <what>` | plan a change; the workspace stays untouched until the plan is locked |
-| `/pb:plan off` | leave planning before the lock: plain Pi again, with the conversation kept; a bare `/pb:plan` plans on from there |
+| `/pb:plan <what>` | plan a change; the workspace stays untouched until the plan is locked. On a locked change it reopens that change's plan instead (`--new <what>` starts a different change) |
+| `/pb:plan off` | leave planning before the lock: plain Pi again, with the conversation kept; a bare `/pb:plan` plans on from there. While revising, it drops the revision |
 | `/pb:build [direction]` | while planning: end it, lock the tests and build, your words going to the planner and the builder; then: build the locked change in a fresh session (`--here`: in this one); with findings open it sends the builder one more pass, and your words after the flags direct that pass |
 | `/pb:check` | run the gate now, on the change or on any uncommitted change |
 | `/pb:review [intent]` | the adversarial review, of the change or of any uncommitted change |

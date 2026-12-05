@@ -623,7 +623,7 @@ test("build: a green gate runs the review inside pb_done, and a PASS ends the bu
   assert.match(replies[0].text, /left nothing for you to fix/);
   assert.equal(replies[0].terminate, true, "the tool result ends the builder's turn by itself: there is nothing left to do");
   assert.match(t.lastPost(), /order-cancel — PASS/);
-  assert.match(t.lastPost(), /Next: \/pb:commit ships it, \/pb:undo puts it back\./);
+  assert.match(t.lastPost(), /Next: \/pb:commit ships it, \/pb:plan <what bothers you> to rethink it first, \/pb:undo puts it back — e\.g\. \/pb:plan /);
 });
 
 test("build: the review's P0 and P1 findings start a fix pass in a fresh session; a P2 stays in the human's reading", async () => {
@@ -718,7 +718,7 @@ test("build: a finding still open after the follow-up review reads CHANGES NEEDE
   assert.match(replies[2].text, /already reviewed: pb's report stands/);
   assert.equal(replies[2].terminate, true);
   assert.equal(reviews(t), 2, "a third pb_done on the same tree starts no review of its own");
-  assert.match(t.lastPost(), /CHANGES NEEDED[\s\S]*Next: \/pb:build \[direction\] for one more pass, \/pb:undo puts it back, or \/pb:commit anyway/);
+  assert.match(t.lastPost(), /CHANGES NEEDED[\s\S]*Next: \/pb:build \[direction\] for one more pass, \/pb:plan <what bothers you> to rethink it first, \/pb:undo puts it back, or \/pb:commit anyway/);
 });
 
 test("build: a full review that never reported leaves the change owing one: the next pb_done reviews again", async () => {
@@ -852,6 +852,51 @@ test("build: a follow-up report naming an unknown id, a P2 id or an id it never 
   assert.equal(review.verdict, "PASS", "a P2 left open is the human's reading, not a blocked build");
 });
 
+test("build: a P2 left at PASS is the human's to send: the report says how, and a direction naming it reaches the builder and the follow-up", async () => {
+  process.env.MOCK_REVIEW = JSON.stringify([NICE_TO_HAVE]);
+  process.env.MOCK_FOLLOW_UP = JSON.stringify({ results: [{ id: 1, fixed: true, why: "a test asserts cancelledBy" }], findings: [] });
+  const t = setup();
+  const turns: string[] = [];
+  const replies: ToolResult[] = [];
+  await planAndLock(t, passes(turns, async (_text, tool) => {
+    await tool("write", { path: "src/order.mjs", content: CANCEL_IMPLEMENTATION });
+    replies.push(await tool("pb_done", {}));
+  }, async (_text, tool) => {
+    await tool("edit", { path: "src/order.mjs", edits: [{ oldText: 'status: "CANCELLED" }', newText: 'status: "CANCELLED", cancelledBy: order.by }' }] });
+    replies.push(await tool("pb_done", {}));
+  }));
+  assert.equal(turns.length, 1, "a P2 never starts a pass on its own");
+  assert.match(replies[0].text, /don't restate the report/, "the builder leaves the findings to pb's report, ids and priorities included");
+  const report = t.lastPost();
+  assert.match(report, /1\. \[P2 gap\] src\/order\.mjs:3 nothing checks who cancelled the order — open — no test covers it yet\n   The reviewer: assert cancelledBy in a test of the real entry point\n/, "with the fix the human is asked to agree to");
+  assert.match(report, /Not blocking — P2 1 is yours to weigh: `\/pb:build fix 1` has a fresh builder fix the ones you name, by id/);
+  assert.match(report, /To rethink something first — a finding, or anything else about the change — `\/pb:plan <what bothers you>` reopens its plan in a fresh session/);
+  assert.match(report, /Next: \/pb:commit ships it, \/pb:build <direction> to act on a P2 first, \/pb:plan <what bothers you> to rethink it first, \/pb:undo puts it back — e\.g\. /);
+
+  await t.run("build", "fix 1");
+  await until(() => turns.length === 2 && replies.length === 2);
+  assert.match(turns[1], /The human's direction for this build: fix 1/);
+  assert.match(turns[1], /work on one only where the human's direction names it/);
+  assert.match(turns[1], /1\. \[P2 gap\] src\/order\.mjs:3 — nothing checks who cancelled the order/, "the builder sees the finding the direction names");
+  const review = t.state("order-cancel", "findings.json");
+  assert.deepEqual(review.findings.map((f: Finding) => [f.id, f.status]), [[1, "fixed"]], "the follow-up checked the P2 the builder was given");
+  assert.equal(review.verdict, "PASS");
+});
+
+test("build: /pb:build without a direction at PASS sends no P2: nothing names one", async () => {
+  process.env.MOCK_REVIEW = JSON.stringify([NICE_TO_HAVE]);
+  const t = setup();
+  const turns: string[] = [];
+  await planAndLock(t, passes(turns, async (_text, tool) => {
+    await tool("write", { path: "src/order.mjs", content: CANCEL_IMPLEMENTATION });
+    await tool("pb_done", {});
+  }));
+  await t.run("build");
+  await until(() => turns.length === 2);
+  assert.doesNotMatch(turns[1], /nothing checks who cancelled/);
+  assert.equal(t.state("order-cancel", "findings.json").sent, undefined, "and records nothing as sent");
+});
+
 test("build: a contract finding is listed for the human, never sent to the builder, and never blocks the verdict", async () => {
   process.env.MOCK_REVIEW = JSON.stringify([CONTRACT]);
   const t = setup();
@@ -956,7 +1001,7 @@ test("status: a build paused by the follow-up review says so and names /pb:build
   assert.match(t.lastPost(), /pb · order-cancel\*\* — reviewed · CHANGES NEEDED/);
   assert.match(t.lastPost(), /^Gate: GREEN/m);
   assert.match(t.lastPost(), /Findings: 1 \(1 open\)/);
-  assert.match(t.lastPost(), /Next: \/pb:build \[direction\] for one more pass, \/pb:undo puts it back, or \/pb:commit anyway — e\.g\. \/pb:build fix 1 and 3, leave 2\./, "with one generic example of what to type");
+  assert.match(t.lastPost(), /Next: \/pb:build \[direction\] for one more pass, \/pb:plan <what bothers you> to rethink it first, \/pb:undo puts it back, or \/pb:commit anyway — e\.g\. \/pb:build fix 1 and 3, leave 2\./, "with one generic example of what to type");
 });
 
 test("build: Esc mid-follow-up advances nothing, so the retry still checks the fix it was shown", async () => {
@@ -1116,7 +1161,7 @@ test("build: the compaction summary says which stage the fix pass is at and list
   assert.match(compacted, /The review ran and these findings are open — this session is the fix pass:/);
   assert.match(compacted, /1\. \[P1 bug\] src\/order\.mjs:2 — a cancelled order can be cancelled again/);
   assert.match(compacted, /The reviewer: refuse it; add a test that cancels twice/);
-  assert.match(compacted, /Fix each one: for a bug, add a regression test/, "the summary says what to do with them, not only that they exist");
+  assert.match(compacted, /Fix each one the cleanest way, even when that means refactoring code the change touches[\s\S]*For a bug, add a regression test/, "the summary says what to do with them, not only that they exist");
   assert.doesNotMatch(compacted, /nothing checks who cancelled/, "the summary lists what this pass owes, not what the human reads");
   assert.match(compacted, /Gate: GREEN/);
 });

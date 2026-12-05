@@ -1,0 +1,5 @@
+words: 73
+
+[pb:lock] I typed /pb:build: the revision is settled. Record what we agreed, the Decided list as it stands, as the revision rules say: call pb_revise, and when it wrote new tests, read why each one fails, then call pb_lock_confirm. If a choice only I can make is still open, ask it in one short question instead.
+
+My direction for the fix pass, which reaches the builder too: keep the API as it is

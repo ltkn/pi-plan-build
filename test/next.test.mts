@@ -178,7 +178,7 @@ test("next: nothing open is PASS; a reviewer that said nothing is no verdict; a 
     await tool("write", { path: "src/order.mjs", content: CANCEL_IMPLEMENTATION });
     await tool("pb_done", {});
   });
-  assert.deepEqual(here(passed), { change: "order-cancel", state: "PASS", next: "/pb:commit ships it, /pb:undo puts it back", command: "/pb:commit" });
+  assert.deepEqual(here(passed), { change: "order-cancel", state: "PASS", next: "/pb:commit ships it, /pb:plan <what bothers you> to rethink it first, /pb:undo puts it back", command: "/pb:commit", example: "/pb:plan the fallback path should not ping anyone" });
 
   process.env.MOCK_REVIEW = "silent";
   const silent = setup();

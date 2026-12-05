@@ -3,7 +3,7 @@
  * what became of each finding, the lock-change requests, and the next step. The verdict is pb's, never a
  * model's: no PASS over a red gate, and no verdict from a review that never reported.
  */
-import { type Finding, type FollowUpResult, type Lock, type ReviewState, type Verdict, lockedFileOf, readGate, readLock, readLog, readReview } from "./change.ts";
+import { type Finding, type FollowUpResult, type Lock, type ReviewState, type Verdict, lockedFileOf, readBrief, readGate, readLock, readLog, readReview } from "./change.ts";
 import { gateReport } from "./gate.ts";
 import { safeLine } from "./markdown.ts";
 import { nextStep, whereNow } from "./next.ts";
@@ -47,9 +47,25 @@ export function findingsForBuilder(findings: Finding[], lock: Lock | undefined):
 }
 
 /**
- * What this pass owes: the findings it was sent (`ReviewState.sent`) that are still open. The follow-up review
- * judges exactly these, and a compacted session is told exactly these — a builder is never judged against, or
- * asked to fix, a finding it was never given.
+ * The review's open findings no pass is ever sent on pb's own: the P2s, and the questions about the contract. A
+ * `/pb:build` with the human's direction shows them to the builder, so the direction can name one by its id.
+ */
+export const notBlockingOpen = (findings: Finding[], lock: Lock | undefined): Finding[] =>
+  findings.filter((f) => f.status === "open" && (!blockingOpen(f) || (lock && lockedFileOf(f, lock)))).sort((a, b) => a.id - b.id);
+
+/**
+ * What a follow-up review checks: every finding the builder was sent that is still open — the P0/P1 it owes, and
+ * the P2s a direction gave it — except a question about the contract, which only a grant or a refusal settles.
+ */
+export const sentToCheck = (review: ReviewState, lock: Lock | undefined): Finding[] => {
+  const sent = review.sent ?? [];
+  return review.findings.filter((f) => f.status === "open" && sent.includes(f.id) && !(lock && lockedFileOf(f, lock))).sort((a, b) => RANK[a.priority] - RANK[b.priority] || a.id - b.id);
+};
+
+/**
+ * What this pass owes: the P0/P1 findings it was sent (`ReviewState.sent`) that are still open. A compacted session
+ * is told exactly these and the loop counts exactly these — a builder is never judged against, or asked to fix, a
+ * finding it was never given; the follow-up review also checks the P2s it was given (`sentToCheck`).
  */
 export const sentOpen = (review: ReviewState, lock: Lock | undefined): Finding[] => {
   const sent = review.sent ?? [];
@@ -61,7 +77,11 @@ const statusText = (f: Finding, why: string | undefined): string =>
 
 export function findingsReport(findings: Finding[], followUp?: { results: FollowUpResult[] } | undefined): string[] {
   const why = new Map((followUp?.results ?? []).map((r) => [r.id, r.why]));
-  return findings.map((f) => `${f.id}. [${f.priority} ${f.kind}]${f.file ? ` ${safeLine(f.file)}${f.line ? `:${f.line}` : ""}` : ""} ${safeLine(f.title)} — ${statusText(f, f.status === "fixed" ? why.get(f.id) : undefined)}`);
+  // An open finding carries the reviewer's recommended fix: the human decides whether to send it, so they read it.
+  return findings.flatMap((f) => [
+    `${f.id}. [${f.priority} ${f.kind}]${f.file ? ` ${safeLine(f.file)}${f.line ? `:${f.line}` : ""}` : ""} ${safeLine(f.title)} — ${statusText(f, f.status === "fixed" ? why.get(f.id) : undefined)}`,
+    ...(f.status === "open" ? [`   The reviewer: ${safeLine(f.detail)}`] : []),
+  ]);
 }
 
 /** The verdict now: a fix pass that closed every P0/P1 turns CHANGES NEEDED into PASS. */
@@ -161,7 +181,22 @@ export function finalReport(cwd: string, name: string, session: string | undefin
   ];
   if (review?.followUp) lines.push("", "Fixes checked by a follow-up review and the gate.");
   if (review) lines.push("", review.findings.length ? `The review (${review.at}):` : "The review found nothing.", ...findingsReport(review.findings, review.followUp));
+  // A P2 never holds the build, so pb sends it nowhere on its own: the human says which, if any, this change fixes.
+  const polish = gateOk ? open.filter((f) => f.priority === "P2" && !lockedFileOf(f, lock)) : [];
+  if (polish.length) {
+    const ids = polish.map((f) => f.id);
+    lines.push(
+      "",
+      `Not blocking — ${ids.length === 1 ? `P2 ${ids[0]} is` : `P2s ${ids.join(", ")} are`} yours to weigh: \`/${cmd("build")} fix ${ids.slice(0, 2).join(" and ")}\` has a fresh builder fix the ones you name, by id, and the follow-up review checks them.`,
+    );
+  }
+  // What the human can do with a judged change, beyond the one next step: rethinking part of it is planning again.
+  if (gateOk && review && review.verdict !== "NO VERDICT")
+    lines.push("", `To rethink something first — a finding, or anything else about the change — \`/${cmd("plan")} <what bothers you>\` reopens its plan in a fresh session: settle it with the planner, then \`/${cmd("build")}\` there adds the decision to the brief (and any test change, with your grant) and starts the fix pass.`);
   if (unsent) lines.push("", `${unsent} open P0/P1 finding${unsent === 1 ? " was" : "s were"} not sent to the builder: \`/${cmd("build")}\` sends the next ones, ${MAX_FINDINGS_FOR_BUILDER} at most in one pass.`);
+  // A revision changed the plan after the lock: the human commits a change whose brief says so, and the report too.
+  const revisions = [...(readBrief(cwd, name) ?? "").matchAll(/^## Revision (\d+)\b/gm)].length;
+  if (revisions) lines.push("", `The plan was revised ${revisions === 1 ? "once" : `${revisions} times`} after the lock: the brief's Revision ${revisions === 1 ? "section says" : "sections say"} what was decided.`);
   if (lock.passingAtLock.length) lines.push("", `Locked while still passing: ${lock.passingAtLock.map(safeLine).join(", ")}.`);
   const refereed = lock.requests.filter((r) => r.status === "granted" && r.decidedBy === "referee");
   if (refereed.length)
@@ -169,7 +204,7 @@ export function finalReport(cwd: string, name: string, session: string | undefin
   if (pending.length) lines.push("", `Lock-change requests nobody decided (no UI): ${pending.map((r) => `${safeLine(r.path)} — ${safeLine(r.reason)}`).join("; ")}. \`/${cmd("build")}\` asks again.`);
   if (gate.assumed?.length) lines.push("", `The builder assumed: ${gate.assumed.map(safeLine).join("; ")}.`);
   if (contract.length)
-    lines.push("", `Your call — ${contract.length === 1 ? "this finding questions" : "these findings question"} the locked contract: ${contract.map((f) => `${f.id} (${safeLine(f.file ?? "")})`).join(", ")}. If you agree, \`/${cmd("build")}\` has the builder propose the change to the locked file with pb_lock_change, and you decide it; if not, the contract stands.`);
+    lines.push("", `Your call — ${contract.length === 1 ? "this finding questions" : "these findings question"} the locked contract: ${contract.map((f) => `${f.id} (${safeLine(f.file ?? "")})`).join(", ")}. If you agree, name it — \`/${cmd("build")} propose the change ${contract[0].id} asks for\` — and the builder proposes the change to the locked file with pb_lock_change, which you decide; if not, the contract stands.`);
   const cost = costLine(cwd, name, lock);
   if (cost) lines.push("", cost);
   // The same derivation the footer and /pb:status read, so a report, a status line and the line under your

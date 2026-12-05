@@ -849,7 +849,7 @@ test("flow: a new plan replaces the abandoned change's gate copy", async () => {
   const warm = gateWorkspaceRoot(t.repo, "order-cancel");
   assert.equal(fs.existsSync(warm), true);
   t.answers.confirm.push(true);
-  await t.run("plan", "a second change");
+  await t.run("plan", "--new a second change");
   assert.match(t.confirmBodies[0], /order-cancel is still active/);
   assert.equal(fs.existsSync(warm), false, "an abandoned change leaves no build cache behind");
 });

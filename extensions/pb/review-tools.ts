@@ -22,7 +22,7 @@ const findingSchema = Type.Object({
   file: Type.Optional(Type.String({ maxLength: TEXT_LIMITS.findingFile, description: "path from the project root; a sibling repository's as ../<repo>/<path>" })),
   line: Type.Optional(Type.Number()),
   title: Type.String({ maxLength: TEXT_LIMITS.findingTitle, description: "the problem in one sentence, with its concrete consequence" }),
-  detail: Type.String({ maxLength: TEXT_LIMITS.findingDetail, description: "what breaks and the single change you would make, concrete enough to apply without asking; for a bug, name the regression test worth having" }),
+  detail: Type.String({ maxLength: TEXT_LIMITS.findingDetail, description: "what breaks and the fix you recommend: the cleanest one, even when it means refactoring what the change touches rather than patching the symptom, concrete enough to apply without asking; for a bug, name the regression test worth having" }),
 });
 
 export const findingsSchema = Type.Object({

@@ -33,6 +33,10 @@ const PLAN_EXAMPLE = `/${cmd("plan")} add rate limiting to the login endpoint`;
 const BUILD_EXAMPLE = `/${cmd("build")} fix 1 and 3, leave 2`;
 const REVIEW_EXAMPLE = `/${cmd("review")} focus on the rollback path`;
 
+/** Reopening the plan of a built change, worded the same wherever a next step offers it. */
+const REVISE = `/${cmd("plan")} <what bothers you> to rethink it`;
+const REVISE_EXAMPLE = `/${cmd("plan")} the fallback path should not ping anyone`;
+
 /** While the builder works nothing waits for the human; /pb:build only resumes a builder that stopped. */
 const BUILDING = `the builder works until pb_done; /${cmd("build")} if it stops`;
 
@@ -60,6 +64,11 @@ export function whereNow(cwd: string, session: string | undefined): Where {
   const lock = readLock(cwd, name);
   if (!lock) return { change: name, state: "its lock can't be read", next: `fix or remove ${STATE_DIR}/changes/${name}/lock.json, or /${cmd("plan")} <what> starts again`, example: PLAN_EXAMPLE };
   const held = liveElsewhere(active, session);
+  // A reopened plan: the session revising it is the one with something to type; anywhere else it is held there. A
+  // revision whose session is gone holds nothing: the change stands where its files say.
+  if (active.revising && roleOf(active, session) === "planning")
+    return { change: name, state: "revising", next: `/${cmd("build")} when you are happy with it: the brief gains the revision and a fix pass builds it; /${cmd("plan")} off drops it`, command: `/${cmd("build")}` };
+  if (active.revising && held) return step(name, "revising", "", undefined, undefined, held);
   const gate = readGate(cwd, name);
   const review = readReview(cwd, name);
   const gateOk = !!gate.last?.ok;
@@ -109,14 +118,16 @@ function whereGreen(name: string, review: ReviewState | undefined, lock: Lock, h
     const questions = review.findings.filter((f) => f.status === "open" && lockedFileOf(f, lock)).length;
     const polish = review.findings.filter((f) => f.status === "open" && f.priority === "P2").length;
     const note = questions ? `: ${questions} question${questions === 1 ? "" : "s"} about the contract` : polish ? ` (${polish} P2 open)` : "";
-    return step(name, `PASS${note}`, `/${cmd("commit")} ships it, /${cmd("undo")} puts it back`, cmd("commit"), undefined, held);
+    // A finding that doesn't block is still the human's to send: a direction naming it by its id does.
+    const fixFirst = questions || polish ? `, /${cmd("build")} <direction> to act on ${questions ? "one" : "a P2"} first` : "";
+    return step(name, `PASS${note}`, `/${cmd("commit")} ships it${fixFirst}, ${REVISE} first, /${cmd("undo")} puts it back`, cmd("commit"), fixFirst ? BUILD_EXAMPLE : REVISE_EXAMPLE, held);
   }
   // CHANGES NEEDED: whose hands the work is in changes only the words — the human's next command is the same.
   if (review.followUp)
-    return step(name, `CHANGES NEEDED after a fix pass: ${openWords(open.length)}`, `/${cmd("build")} [direction] for one more pass, /${cmd("undo")} puts it back, or /${cmd("commit")} anyway`, cmd("build"), BUILD_EXAMPLE, held);
+    return step(name, `CHANGES NEEDED after a fix pass: ${openWords(open.length)}`, `/${cmd("build")} [direction] for one more pass, ${REVISE} first, /${cmd("undo")} puts it back, or /${cmd("commit")} anyway`, cmd("build"), BUILD_EXAMPLE, held);
   // pb's own fix pass runs in its build session: nothing is the human's to type while it works.
   if (sentOpen(review, lock).length) return step(name, `fixing: ${openWords(open.length)}`, BUILDING, undefined, undefined, held);
-  return step(name, `CHANGES NEEDED: ${openWords(open.length)}`, `/${cmd("build")} sends them to the builder, or /${cmd("commit")} anyway`, cmd("build"), BUILD_EXAMPLE, held);
+  return step(name, `CHANGES NEEDED: ${openWords(open.length)}`, `/${cmd("build")} sends them to the builder, ${REVISE} first, or /${cmd("commit")} anyway`, cmd("build"), BUILD_EXAMPLE, held);
 }
 
 /** One step. Where a live session elsewhere holds the change, the next move is not yours to type. */

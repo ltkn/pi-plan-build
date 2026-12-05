@@ -2,7 +2,8 @@
  * pi-plan-build (pb): plan a change with Pi, lock its acceptance tests, then build it in one loop where pb
  * runs the gate and a fresh reviewer attacks the result.
  *
- *   /pb:plan <what>        plan together; the workspace stays untouched until the plan is locked
+ *   /pb:plan <what>        plan together; the workspace stays untouched until the plan is locked. On a locked
+ *                          change, reopens its plan (a revision: pb_revise, then a fix pass); --new starts another
  *   /pb:build [direction]  build the locked change in a fresh session (also resumes a paused build, or starts
  *                          one more fix pass with your direction for the open findings)
  *   /pb:check              run the gate now, on the change or any uncommitted change

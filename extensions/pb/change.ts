@@ -170,6 +170,8 @@ export interface Active {
   planningTrees?: Record<string, string>;
   /** red-run rounds the planner spent rewriting tests that already passed */
   lockRounds?: number;
+  /** the locked change's plan is reopened: `planning` is the session revising it, and no session builds meanwhile */
+  revising?: true;
 }
 
 export const now = (): string => new Date().toISOString().replace("T", " ").slice(0, 19);
@@ -517,6 +519,8 @@ export function readActive(cwd: string): Active | undefined {
   const planningTrees = raw.planningTrees === undefined ? undefined : recordOf(raw.planningTrees, (v) => (isCommit(v) ? v : undefined));
   if (raw.planningTrees !== undefined && planningTrees === undefined) return undefined;
   if (raw.lockRounds !== undefined && !(typeof raw.lockRounds === "number" && Number.isInteger(raw.lockRounds) && raw.lockRounds >= 0)) return undefined;
+  // A revision is of a locked change, by a planning session: anything else is not a state pb writes.
+  if (raw.revising !== undefined && !(raw.revising === true && isString(raw.name) && isString(raw.planning))) return undefined;
   return {
     ...(isString(raw.name) ? { name: raw.name } : {}),
     ...(isString(raw.planning) ? { planning: raw.planning } : {}),
@@ -526,6 +530,7 @@ export function readActive(cwd: string): Active | undefined {
     ...(isString(raw.planningSnapshot) ? { planningSnapshot: raw.planningSnapshot } : {}),
     ...(planningTrees ? { planningTrees } : {}),
     ...(typeof raw.lockRounds === "number" ? { lockRounds: raw.lockRounds } : {}),
+    ...(raw.revising === true ? { revising: true as const } : {}),
   };
 }
 

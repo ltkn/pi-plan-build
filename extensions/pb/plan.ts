@@ -7,34 +7,44 @@
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
-import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
+import type { AgentToolResult, ExtensionAPI, ExtensionCommandContext, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { askConfirm, askSelect } from "./ask.ts";
-import { type Active, type LockedFile, STATE_DIR, TEXT_LIMITS, activeUnreadable, appendLog, changeDir, clearActive, humanAuthority, isLiveSession, liveElsewhere, markLiveSession, now, planningAuthority, processAlive, readActive, readLock, sha256, writeActive, writeBrief, writeJson, writeLock } from "./change.ts";
+import { type Active, type Lock, type LockChangeRequest, type LockedFile, STATE_DIR, TEXT_LIMITS, activeUnreadable, appendLog, changeDir, clearActive, humanAuthority, isLiveSession, liveElsewhere, markLiveSession, now, planningAuthority, processAlive, readActive, readBrief, readLock, readReview, sha256, writeActive, writeBrief, writeJson, writeLock } from "./change.ts";
 import { argvCommand, commandText, outcomeOf, outputSummary, runCommand, shellCommand } from "./command.ts";
 import { type NativeLock, casesOfLocked, classifyLockedTest, proveLocked, redCheckCommand } from "./locked-tests.ts";
-import { readConfig } from "./config.ts";
+import { type Config, readConfig } from "./config.ts";
 import { isTestPath } from "./diff-checks.ts";
 import { runTests } from "./gate.ts";
 import { removeGateWorkspace } from "./gate-workspace.ts";
+import { refreshWhere } from "./footer.ts";
+import { whereNow } from "./next.ts";
 import { packageScript } from "./manifest.ts";
 import { safeBlock, safeLine } from "./markdown.ts";
 import { KEBAB_NAME } from "./names.ts";
-import { PLANNER_SECTION, planPrompt, plannerSection } from "./prompts.ts";
+import { PLANNER_SECTION, planPrompt, plannerSection, revisePrompt, reviserSection } from "./prompts.ts";
 import { Type } from "./schema.ts";
-import { cmd, dispatchAfterRun, forgetLockRequest, hasRole, lockRequested, post, requireRole, sessionOf, workspaceSiblings } from "./session.ts";
+import { changeRepos, cmd, dispatchAfterRun, forgetLockRequest, hasRole, lockRequested, post, requireRole, sessionOf, workspaceSiblings } from "./session.ts";
 import { lockedTestCommand, describeLockedTest, testTitlesOf } from "./test-spec.ts";
 import { cacheDirs, workingSandbox } from "./sandbox.ts";
-import { type Sandbox, Decisions, EXECUTION_TOOLS, commandCap, commandRisk, sandboxCommand } from "./shell-rules.ts";
+import { type Sandbox, Decisions, EXECUTION_TOOLS, commandCap, commandRisk, hasHiddenControl, sandboxCommand } from "./shell-rules.ts";
+import { GRANT, askLockChange, editLocked, lockedPaths, lockedText } from "./build.ts";
 import { stackCommands } from "./stack.ts";
 import { writeTests } from "./test-writer.ts";
 import { cannotLoad, testsFailed } from "./test-reports.ts";
-import { type Located, type Repo, PROJECT, absolutePath, changedFiles, locate, parseShownPath, projectRepo, repoByName, shownPath, siblingRepo, snapshot, tempRoots, treeId, writableIn } from "./workspace.ts";
+import { type Located, type Repo, PROJECT, absolutePath, changedFiles, locate, modelPath, parseShownPath, projectRepo, repoByName, shownPath, siblingRepo, snapshot, tempRoots, treeId, writableIn } from "./workspace.ts";
 
 const MAX_TEST_FILES = 12;
 /** One behaviour the writer turns into a test: a line, not a specification. */
 const MAX_BEHAVIOUR_CHARS = 1_000;
 const MAX_FIXTURES = 6;
 const MAX_BRIEF_CHARS = 40_000;
+/** Revision sessions whose planner model is still to be set, on their own first turn. */
+const plannerModelOwed = new Set<string>();
+
+/** What the human says bothers them, as the revision's first line: the conversation carries the rest. */
+const MAX_REVISION_WORDS = 4_000;
+/** One revision's decisions: a few paragraphs, not a second brief. */
+const MAX_DECISIONS_CHARS = 10_000;
 const MAX_RED_ROUNDS = 2;
 const RUN_IT = "Run it";
 const REFUSE_IT = "Refuse";
@@ -74,10 +84,13 @@ class Written {
   private states: { file: string; previous: string | null }[] = [];
   private readonly record: string;
   private readonly session?: string;
+  /** a revision of a locked change: its lock exists before it commits, and it rewrites locked files in the workspace */
+  private readonly revision: boolean;
 
-  constructor(record: string, session?: string) {
+  constructor(record: string, session?: string, revision = false) {
     this.record = record;
     this.session = session;
+    this.revision = revision;
   }
 
   write(file: string, content: string) {
@@ -162,11 +175,11 @@ class Written {
 
   /** Persist that the lock committed: recovery then leaves the journal's files and state alone, forever. */
   committed() {
-    writeJson(this.record, { files: this.files, dirs: this.dirs, states: this.states, pid: process.pid, session: this.session, committed: true });
+    writeJson(this.record, { files: this.files, dirs: this.dirs, states: this.states, pid: process.pid, session: this.session, ...(this.revision ? { revision: true } : {}), committed: true });
   }
 
   private save() {
-    writeJson(this.record, { files: this.files, dirs: this.dirs, states: this.states, pid: process.pid, session: this.session });
+    writeJson(this.record, { files: this.files, dirs: this.dirs, states: this.states, pid: process.pid, session: this.session, ...(this.revision ? { revision: true } : {}) });
   }
 }
 
@@ -176,7 +189,7 @@ const pendingLockRecord = (cwd: string) => path.join(cwd, STATE_DIR, "lock-pendi
 export function recoverPendingLock(cwd: string, session?: string): string | undefined {
   const record = pendingLockRecord(cwd);
   if (!fs.existsSync(record)) return undefined;
-  let data: { files?: { file?: unknown; sha256?: unknown }[]; dirs?: unknown[]; states?: { file?: unknown; previous?: unknown }[]; pid?: unknown; session?: unknown; committed?: unknown };
+  let data: { files?: { file?: unknown; sha256?: unknown }[]; dirs?: unknown[]; states?: { file?: unknown; previous?: unknown }[]; pid?: unknown; session?: unknown; committed?: unknown; revision?: unknown };
   try {
     data = JSON.parse(fs.readFileSync(record, "utf8"));
   } catch {
@@ -190,9 +203,11 @@ export function recoverPendingLock(cwd: string, session?: string): string | unde
     fs.rmSync(record, { force: true });
     return undefined;
   }
-  // A crash after the lock was committed but before the record was cleared: those files belong to the change.
+  // A crash after the lock was committed but before the record was cleared: those files belong to the change. A
+  // revision's change was locked before it began, so only its journal's own mark (above) says it committed.
+  const revision = data.revision === true;
   const active = readActive(cwd);
-  const committed = active?.name ? readLock(cwd, active.name) : undefined;
+  const committed = !revision && active?.name ? readLock(cwd, active.name) : undefined;
   const owned = new Set([...(committed?.tests ?? []), ...(committed?.fixtureFiles ?? [])].map((f) => f.sha256));
   const kept: string[] = [];
   let removed = 0;
@@ -234,7 +249,9 @@ export function recoverPendingLock(cwd: string, session?: string): string | unde
       if (!s || typeof s.file !== "string" || (s.previous !== null && typeof s.previous !== "string")) continue;
       const abs = path.resolve(s.file);
       const rel = path.relative(stateRoot, abs);
-      if (!rel || rel.startsWith("..") || path.isAbsolute(rel)) continue;
+      // pb's own state, or — for a revision, which rewrites locked files — a file inside the workspace's repositories.
+      const inState = !!rel && !rel.startsWith("..") && !path.isAbsolute(rel);
+      if (!inState && !(revision && locate(cwd, abs))) continue;
       try {
         if (s.previous === null) fs.rmSync(abs, { force: true });
         else {
@@ -272,7 +289,16 @@ function stopPlanning(ctx: ExtensionContext) {
   if (activeUnreadable(ctx.cwd)) return ctx.ui.notify(`pb's state can't be read: fix or remove ${STATE_DIR}/active.json.`, "warning");
   const active = readActive(ctx.cwd);
   if (!active?.planning && !active?.name) return ctx.ui.notify("Not planning: there is nothing to turn off.", "info");
-  if (active.name) return ctx.ui.notify(`${active.name} is locked, so its plan is over: /${cmd("build")} builds it, /${cmd("commit")} ends it, or /${cmd("plan")} <what> starts another.`, "warning");
+  if (active.revising) {
+    if (liveElsewhere(active, sessionOf(ctx))) return ctx.ui.notify("The revision is being worked on in another session: turn it off there.", "warning");
+    discardStagedLock(active.planning);
+    if (active.planning) forgetLockRequest(active.planning);
+    const { revising: _revising, ...rest } = active;
+    writeActive(ctx.cwd, rest, humanAuthority(sessionOf(ctx)));
+    appendLog(ctx.cwd, { type: "revise-off", change: active.name });
+    return ctx.ui.notify(`The revision is dropped: ${active.name} is as it was. /${cmd("build")} goes on with it, /${cmd("plan")} <what> reopens its plan.`, "info");
+  }
+  if (active.name) return ctx.ui.notify(`${active.name} is locked, so its plan is over: /${cmd("build")} builds it, /${cmd("commit")} ends it, /${cmd("plan")} <what> reopens its plan, or /${cmd("plan")} --new <what> starts another.`, "warning");
   if (liveElsewhere(active, sessionOf(ctx))) return ctx.ui.notify("The plan is being worked on in another session: turn it off there.", "warning");
   discardStagedLock(active.planning);
   if (active.planning) forgetLockRequest(active.planning);
@@ -288,6 +314,7 @@ function stopPlanning(ctx: ExtensionContext) {
  * owns the files, so a Pi that stops meanwhile leaves nothing behind (`recoverPendingLock`).
  */
 interface StagedLock {
+  kind: "lock";
   written: Written;
   name: string;
   title: string;
@@ -302,7 +329,22 @@ interface StagedLock {
   trees: Map<string, string | undefined>;
 }
 
-const stagedLocks = new Map<string, StagedLock>();
+/**
+ * A revision of a locked change, staged like a lock: the decisions the brief gains, the new tests already written
+ * and red-checked, and the changes to locked files the human decides at the confirm.
+ */
+interface StagedRevision {
+  kind: "revision";
+  written: Written;
+  name: string;
+  decisions: string;
+  tests: LockFile[];
+  passing: string[];
+  changes: { path: string; content: string; reason: string }[];
+  trees: Map<string, string | undefined>;
+}
+
+const stagedLocks = new Map<string, StagedLock | StagedRevision>();
 
 /** Puts back what a staged lock wrote: a new pb_lock, a new plan or `/pb:plan off` replaces it. */
 function discardStagedLock(session: string | undefined): void {
@@ -310,6 +352,287 @@ function discardStagedLock(session: string | undefined): void {
   if (!staged) return;
   stagedLocks.delete(session!);
   staged.written.rollback();
+}
+
+type ParseNew = (shown: unknown, what: string, content: string) => LockFile | undefined;
+
+/**
+ * The one rule for a file the lock writes: a path `parseShownPath` accepts, named once, new, and of a size pb
+ * stores; in a revision also inside one of the change's repositories, which were fixed at the lock.
+ */
+function newFileParser(cwd: string, problems: string[], within?: Set<string>): ParseNew {
+  const seen = new Set<string>();
+  return (shown, what, content) => {
+    const at = parseShownPath(cwd, shown);
+    if (!at) return void problems.push(`${what} "${safeLine(String(shown)).slice(0, 100)}": not a path in the project or a repository beside it`);
+    const s = shownPath(at.repo.name, at.rel);
+    if (seen.has(s)) return void problems.push(`${what} ${s}: named twice`);
+    seen.add(s);
+    if (within && !within.has(at.repo.name)) return void problems.push(`${what} ${s}: not in one of the change's repositories, which were fixed at the lock`);
+    if (fs.existsSync(absolutePath(at))) return void problems.push(`${what} ${s}: exists already; acceptance tests and fixtures go in new files of their own`);
+    if (!content || content.length > TEXT_LIMITS.lockedFile) return void problems.push(`${what} ${s}: content must be 1 to ${TEXT_LIMITS.lockedFile} characters`);
+    return { at, shown: s, content };
+  };
+}
+
+/**
+ * The acceptance tests a fresh test writer wrote from the brief and the behaviours, each a file the lock may take:
+ * one source for `pb_lock` and `pb_revise`. Throws, naming every problem, when there is nothing to lock as it is.
+ */
+async function testsFromWriter(
+  pi: ExtensionAPI,
+  ctx: ExtensionContext,
+  config: Config,
+  o: { brief: string; behaviours: string[]; notes?: string; fixtures: LockFile[]; signal?: AbortSignal; onUpdate?: (r: AgentToolResult<undefined>) => void; parseNew: ParseNew; problems: string[]; tool: string },
+): Promise<{ tests: LockFile[]; behaviourOf: Map<string, number | undefined>; note?: string }> {
+  const { problems } = o;
+  // The tests are written in a fresh context, from the brief and the behaviours: the conversation keeps its room
+  // for the plan, and a behaviour the brief can't carry shows up now rather than in the build.
+  const wrote = await writeTests({
+    ctx,
+    config,
+    model: ctx.model ? `${ctx.model.provider}/${ctx.model.id}` : undefined,
+    thinking: pi.getThinkingLevel(),
+    brief: o.brief,
+    behaviours: o.behaviours,
+    ...(o.notes ? { notes: o.notes } : {}),
+    fixtures: o.fixtures.map((f) => ({ path: f.shown, content: f.content })),
+    signal: o.signal,
+    sessionDir: path.join(ctx.cwd, STATE_DIR, "research"),
+    onUpdate: o.onUpdate,
+  });
+  const writerNote = wrote.note ? `\nThe test writer's note: ${wrote.note}` : "";
+  if (wrote.problem) throw new Error(`Not locked: ${wrote.problem}.${writerNote}\nCall ${o.tool} again, with notes for the writer if the behaviours or the brief need more.`);
+  if (wrote.tests.length > MAX_TEST_FILES) problems.push(`tests: the writer wrote ${wrote.tests.length} files; at most ${MAX_TEST_FILES}`);
+  const tests = wrote.tests.slice(0, MAX_TEST_FILES).flatMap((t) => {
+    const f = o.parseNew(t.path, "test", t.content);
+    if (!f) return [];
+    // A file named like the project's own tests is one of them, proven from its runner's report; anything else
+    // is a standalone Node script, run as `node <file>`.
+    const form = classifyLockedTest({ repo: f.at.repo, rel: f.at.rel, content: f.content, testCommand: stackCommands(f.at.repo.root, f.at.repo.name, config).test, isTestPath: isTestPath(f.at.rel) });
+    if (form.kind === "refused") return void problems.push(`test ${f.shown}: ${form.reason}`), [];
+    if (form.kind === "native") return [{ ...f, native: form.lock }];
+    if (!ACCEPTANCE_FILE.test(f.at.rel) || !lockedTestCommand(f.at.rel)) return void problems.push(`test ${f.shown}: an acceptance test outside the project's own test folders is a Node script pb runs as \`node <file>\` (.mjs, .cjs, .js, .mts, .cts or .ts)`), [];
+    return [f];
+  });
+  if (problems.length) throw new Error(`Not locked: the test writer's files can't be locked as they are:\n${problems.map((p) => `- ${p}`).join("\n")}${writerNote}\nCall ${o.tool} again with notes telling the writer what to change.`);
+  return { tests, behaviourOf: new Map(wrote.tests.map((t) => [t.path, t.behaviour])), ...(wrote.note ? { note: wrote.note } : {}) };
+}
+
+/**
+ * Writes the tests into the working tree and runs each one on its own, as the gate will: one that passes already
+ * tests nothing new, and one that can't run is never red, whatever it would assert. Every test is run before any is
+ * refused, so one call names every problem instead of one per resend. Throws when one can't run at all.
+ */
+async function redCheck(config: Config, tests: LockFile[], written: Written, writerNote: string, tool: string, signal?: AbortSignal): Promise<{ passing: string[]; red: string[] }> {
+  for (const t of tests) written.write(absolutePath(t.at), t.content);
+  for (const repo of new Set(tests.map((t) => t.at.repo))) {
+    const mine = tests.filter((t) => t.at.repo === repo).map((t) => t.at.rel);
+    for (const command of stackCommands(repo.root, repo.name, config).formatFor(mine)) await runCommand(shellCommand(command), repo.root, { timeoutSec: config.gateTimeoutSec, signal });
+  }
+  written.refresh();
+
+  // Each acceptance test on its own, as the gate will run it: one that passes already tests nothing new, and
+  // one that can't run is never red, whatever it would assert. Every test is run before any is refused, so one
+  // call names every problem instead of one per resend.
+  const passing: string[] = [];
+  const unrunnable: string[] = [];
+  const red: string[] = [];
+  // Native tests run once per repository and runner, with the command pb renders, and are judged by what the
+  // runner's report attributes to each: a test whose cases all pass already tests nothing new.
+  const native = tests.filter((t) => t.native);
+  for (const key of new Set(native.map((t) => `${t.at.repo.name}\0${t.native!.runner}`))) {
+    const group = native.filter((t) => `${t.at.repo.name}\0${t.native!.runner}` === key);
+    const { repo } = group[0].at;
+    const testCommand = stackCommands(repo.root, repo.name, config).test ?? "";
+    const command = redCheckCommand(group[0].native!.runner, group.map((t) => ({ rel: t.at.rel, lock: t.native! })), testCommand);
+    if (!command) {
+      unrunnable.push(`${group.map((t) => t.shown).join(", ")}: pb can't render a command that runs only these`);
+      continue;
+    }
+    const r = await runTests(command, repo, config.gateTimeoutSec, signal);
+    if (r.result.timedOut || r.result.aborted) {
+      unrunnable.push(`${group.map((t) => t.shown).join(", ")}: \`${commandText(command)}\` ${r.result.timedOut ? "timed out" : "was stopped"}, which proves nothing about the tests; make them run quickly`);
+      continue;
+    }
+    const report = r.reported ? { passed: r.passed ?? [], failures: r.failures ?? [], cases: r.cases ?? [] } : undefined;
+    for (const t of group) {
+      const proof = proveLocked(report, t.at.rel, t.native!, t.shown);
+      if (proof.passed) passing.push(t.shown);
+      // Without a case of its own, the run's output is the evidence: a compile error, a missing class.
+      else red.push(`- ${t.shown} (\`${commandText(command)}\`): ${proof.problem}${casesOfLocked(report, t.at.rel, t.native!).length ? "" : `\n${outputSummary(r.result.output, RED_EVIDENCE_CHARS).replace(/^/gm, "    ")}`}`);
+    }
+  }
+  for (const t of tests.filter((x) => !x.native)) {
+    const command = lockedTestCommand(t.at.rel)!;
+    const r = await runTests(argvCommand(command.command, command.argv), t.at.repo, config.gateTimeoutSec, signal);
+    const where = t.at.repo.name === PROJECT ? "" : ` in ${t.at.repo.name}`;
+    const broken = r.result.timedOut || r.result.aborted ? undefined : cannotLoad(r.result.output, t.at.rel);
+    if (r.result.timedOut || r.result.aborted) unrunnable.push(`${t.shown}: \`${command.command}\`${where} ${r.result.timedOut ? "timed out" : "was stopped"}, which proves nothing about the test; make it run quickly`);
+    else if (broken) unrunnable.push(`${t.shown} can't run under \`node ${t.at.rel}\`${where}: ${broken}`);
+    else if (!testsFailed(r.result, r.failures)) passing.push(t.shown);
+    else red.push(`- ${t.shown}: ${outcomeOf(r.result)}\n${outputSummary(r.result.output, RED_EVIDENCE_CHARS).replace(/^/gm, "    ")}`);
+  }
+  if (unrunnable.length)
+    throw new Error(`Not locked:\n${unrunnable.map((u) => `- ${u}`).join("\n")}${writerNote}\nAn acceptance test must load, finish and fail on what it asserts: call ${tool} again with notes telling the writer what to fix.`);
+  return { passing, red };
+}
+
+/** A round of tests that already pass is sent back to be rewritten, twice at most; after that they lock as they are. */
+function refuseStillPassing(cwd: string, active: Active, session: string, passing: string[], tool: string): void {
+  const rounds = (active.lockRounds ?? 0) + (passing.length ? 1 : 0);
+  if (passing.length && rounds <= MAX_RED_ROUNDS) {
+    writeActive(cwd, { ...active, lockRounds: rounds }, planningAuthority(active, session));
+    throw new Error(`Not locked: these tests already pass, so they don't test the change: ${passing.join(", ")}. Call ${tool} again with notes saying what each must catch that the code doesn't do yet, or drop its behaviour (round ${rounds} of ${MAX_RED_ROUNDS}).`);
+  }
+}
+
+/** What the planner reads after a red check: why each test fails, so a test broken by its own setup is caught now. */
+function redReport(o: { tests: LockFile[]; red: string[]; passing: string[]; behaviourOf: Map<string, number | undefined>; note?: string; adds: string; tool: string }): string {
+  return [
+    `Red check: a fresh test writer wrote ${o.tests.length} test file${o.tests.length === 1 ? "" : "s"} from the brief and your behaviours, and pb ran each one as the gate will. Nothing is locked yet. Why each one fails now:`,
+    ...o.red,
+    ...(o.behaviourOf.size ? ["", `Which behaviour each proves: ${o.tests.map((t) => `${t.shown} → ${o.behaviourOf.get(t.shown) ?? "?"}`).join(", ")}.`] : []),
+    ...(o.note ? ["", `The test writer's note: ${o.note}`] : []),
+    ...(o.passing.length ? [`Still passing after ${MAX_RED_ROUNDS} rewrites (locked anyway if you confirm; the review is told): ${o.passing.join(", ")}.`] : []),
+    "",
+    `If every failure above is the behaviour ${o.adds}, call pb_lock_confirm. If a test fails on its own setup instead — a path, a class path, a probe that doesn't compile, a server that never starts, an assertion on the wrong output — it can never pass: call ${o.tool} again with notes telling the writer what to change. Read a test file only when its failure doesn't say enough.`,
+  ].join("\n");
+}
+
+/** The number the brief's next revision takes: one more than the last "## Revision N" it holds. */
+const nextRevision = (brief: string): number => Math.max(0, ...[...brief.matchAll(/^## Revision (\d+)\b/gm)].map((m) => Number(m[1]))) + 1;
+
+/** Each repository of the change by its working tree now: a revision is recorded on exactly the tree it was checked on. */
+const changeTrees = (cwd: string, lock: Lock): Map<string, string | undefined> =>
+  new Map(lock.repos.map((r) => {
+    const repo = repoByName(cwd, r.name);
+    return [r.name, repo ? treeId(repo) : undefined];
+  }));
+
+/**
+ * Records a staged revision once the human has granted every change to a locked file it carries: the brief gains
+ * "Revision N", the new tests join `lock.tests`, each changed locked file is written and re-hashed with the grant
+ * recorded as the human's, and the fix pass is dispatched. Every write is journaled, so a refusal, a failure or a
+ * Pi killed halfway puts all of it back.
+ */
+async function applyRevision(pi: ExtensionAPI, ctx: ExtensionContext, active: Active, session: string, staged: StagedRevision): Promise<AgentToolResult<undefined>> {
+  const { written } = staged;
+  try {
+    const lock = readLock(ctx.cwd, staged.name);
+    if (!lock) throw new Error(`${staged.name}'s lock can't be read.`);
+    const shownOf = new Map(staged.tests.map((t) => [absolutePath(t.at), t.shown]));
+    const moved = written.changed().map((file) => shownOf.get(file) ?? file);
+    if (moved.length) throw new Error(`Not revised: ${moved.join(", ")} changed after the red check; call pb_revise again.`);
+    const now_ = changeTrees(ctx.cwd, lock);
+    const drifted = [...staged.trees].filter(([name, tree]) => now_.get(name) !== tree).map(([name]) => (name === PROJECT ? "the project" : name));
+    if (drifted.length) throw new Error(`Not revised: ${drifted.join(", ")} changed after the red check; call pb_revise again.`);
+
+    // A change to what a locked test checks is the human's alone: each is put to them, with its diff, before anything is written.
+    if (staged.changes.length && !ctx.hasUI) throw new Error("Not revised: a change to a locked test needs the human's grant, and there is no UI to ask. Record the revision without lockedChanges.");
+    const nextId = Math.max(0, ...lock.requests.map((r) => r.id)) + 1;
+    const requests: LockChangeRequest[] = staged.changes.map((c, i) => ({ id: nextId + i, path: c.path, reason: c.reason, content: c.content, status: "granted", at: now(), decidedBy: "human" }));
+    for (const r of requests) {
+      const choice = await askLockChange(pi, ctx, lock, { requests: [r], question: `The revision changes what the locked test ${safeLine(r.path)} checks. Grant it?`, grant: "the locked test becomes the revised version, and the fix pass must meet it", refuse: "nothing of the revision is recorded, and the planner asks what you want instead" }, new Map([[r.id, lockedText(ctx.cwd, r.path)]]), new Map(), "planner");
+      if (choice !== GRANT) {
+        forgetLockRequest(session);
+        throw new Error(`Not revised: the human refused the change to ${r.path}. Ask what they want instead; their /${cmd("build")} records the revision again.`);
+      }
+    }
+
+    let tests = [...lock.tests];
+    let fixtureFiles = [...lock.fixtureFiles];
+    for (const r of requests) {
+      // A fixture is one contract in several places: its source and every copy change together.
+      const fixture = lock.fixtures.find((f) => f.source === r.path || f.copies.includes(r.path));
+      for (const shown of fixture ? [fixture.source, ...fixture.copies] : [r.path]) {
+        const at = modelPath(ctx.cwd, shown);
+        const recorded = [...tests, ...fixtureFiles].find((t) => t.path === shown)?.sha256;
+        if (!at || !recorded) throw new Error(`Not revised: ${shown} is no longer a locked file pb can write.`);
+        const file = absolutePath(at);
+        if (sha256(fs.readFileSync(file)) !== recorded) throw new Error(`Not revised: ${shown} is no longer the locked file pb recorded.`);
+        written.track(file);
+        const tmp = `${file}.${process.pid}.pb.tmp`;
+        fs.writeFileSync(tmp, r.content);
+        fs.renameSync(tmp, file);
+        const hash = sha256(r.content);
+        tests = tests.map((t) => (t.path === shown ? { ...t, sha256: hash } : t));
+        fixtureFiles = fixtureFiles.map((t) => (t.path === shown ? { ...t, sha256: hash } : t));
+      }
+    }
+    for (const t of staged.tests) tests.push({ path: t.shown, sha256: sha256(fs.readFileSync(absolutePath(t.at))), ...(t.native ? { native: t.native } : {}) });
+
+    const briefFile = path.join(changeDir(ctx.cwd, lock.name), "brief.md");
+    const brief = readBrief(ctx.cwd, lock.name) ?? "";
+    const revision = nextRevision(brief);
+    written.track(briefFile);
+    written.track(path.join(changeDir(ctx.cwd, lock.name), "lock.json"));
+    written.track(path.join(ctx.cwd, STATE_DIR, "active.json"));
+    writeBrief(ctx.cwd, lock.name, `${brief.trimEnd()}\n\n## Revision ${revision} (${now()})\n\n${staged.decisions}\n`);
+    writeLock(ctx.cwd, { ...lock, tests, fixtureFiles, passingAtLock: [...lock.passingAtLock, ...staged.passing], requests: [...lock.requests, ...requests] }, planningAuthority(active, session));
+    const { revising: _revising, ...rest } = active;
+    writeActive(ctx.cwd, { ...rest, lockRounds: 0 }, planningAuthority(active, session));
+    written.committed();
+    written.done();
+    appendLog(ctx.cwd, { type: "revise", change: lock.name, revision, tests: staged.tests.length, lockedChanges: requests.length });
+    post(
+      pi,
+      [
+        `**pb · revision ${revision} of ${lock.name} recorded** in its brief${staged.tests.length ? `, with ${staged.tests.length} new locked test${staged.tests.length === 1 ? "" : "s"}: ${staged.tests.map((t) => t.shown).join(", ")}` : ""}.`,
+        ...(requests.length ? [`Locked tests changed with your grant: ${requests.map((r) => r.path).join(", ")}.`] : []),
+        "The fix pass starts in a fresh session.",
+      ].join("\n"),
+    );
+    // The human's /pb:build, flags and direction kept, with what this pass is for: the revision at the brief's end.
+    dispatchAfterRun(session, `${lockRequested(session) ?? `/${cmd("build")}`} (pb: this pass builds revision ${revision}, at the end of the brief)`);
+    forgetLockRequest(session);
+    return { content: [{ type: "text", text: `Recorded as revision ${revision}. pb starts the fix pass in a fresh session: stop here.` }], details: undefined, terminate: true };
+  } catch (e) {
+    written.rollback();
+    throw e;
+  }
+}
+
+/**
+ * `/pb:plan <what>` on a locked change: its plan reopens in a fresh session, which plans as planning does — no file
+ * written, the same shell rules — with the change as it stands in its first message. No session builds meanwhile;
+ * the human's `/pb:build` there has the planner record the revision, or `/pb:plan off` drops it.
+ */
+async function startRevision(ctx: ExtensionCommandContext, active: Active, what: string) {
+  const name = active.name!;
+  const lock = readLock(ctx.cwd, name)!;
+  if (!what) return ctx.ui.notify(`${name} is locked: /${cmd("plan")} <what bothers you> reopens its plan, /${cmd("plan")} --new <what> starts a different change.`, "info");
+  const words = safeLine(what);
+  if (words.length > MAX_REVISION_WORDS) return ctx.ui.notify(`Say what bothers you in up to ${MAX_REVISION_WORDS} characters; the planner asks for the rest.`, "warning");
+  const review = readReview(ctx.cwd, name);
+  const where = whereNow(ctx.cwd, sessionOf(ctx));
+  const changed = changeRepos(ctx.cwd, lock).flatMap(({ repo, base }) => {
+    const current = snapshot(repo, "pb: revision");
+    return current ? changedFiles(repo, base, current).filter((f) => !f.startsWith(".pi/")).map((f) => shownPath(repo.name, f)) : [];
+  });
+  const prompt = revisePrompt({ what: words, lock, brief: readBrief(ctx.cwd, name) ?? "", state: where.state, changed, findings: review?.findings.filter((f) => f.status === "open") ?? [] });
+  const parent = sessionOf(ctx);
+  const result = await ctx.newSession({
+    ...(parent ? { parentSession: parent } : {}),
+    withSession: async (next) => {
+      const current = readActive(next.cwd);
+      if (current?.name !== name) return;
+      const session = sessionOf(next);
+      if (!session) return next.ui.notify("pb needs a saved session to revise in.", "warning");
+      discardStagedLock(current.planning);
+      if (current.planning) forgetLockRequest(current.planning);
+      markLiveSession(session);
+      // The build's session no longer owns the change: nothing builds while its plan is open.
+      const { build: _build, ...rest } = current;
+      writeActive(next.cwd, { ...rest, planning: session, pid: process.pid, lockRounds: 0, revising: true }, humanAuthority(session));
+      appendLog(next.cwd, { type: "revise-start", change: name });
+      refreshWhere(next);
+      // The planner's model is set by the new session itself, on its first turn: this command's `pi` is the old one's.
+      plannerModelOwed.add(session);
+      await next.sendUserMessage(prompt);
+    },
+  });
+  if (result.cancelled) ctx.ui.notify("The revision was not started.", "warning");
 }
 
 /** How much of one failing test's output the red check shows: enough for its first error, for up to 12 tests. */
@@ -327,19 +650,23 @@ function planningSandbox(cwd: string): Sandbox | undefined {
 
 export function registerPlan(pi: ExtensionAPI) {
   pi.registerCommand(cmd("plan"), {
-    description: `Plan a change with Pi. The project's files stay untouched; /pb:build locks its acceptance tests and starts the build when you are happy with it. "off" leaves planning; no argument plans on in this conversation.`,
+    description: `Plan a change with Pi. The project's files stay untouched; /pb:build locks its acceptance tests and starts the build when you are happy with it. On a locked change, reopens its plan in a fresh session (--new <what> starts a different change instead). "off" leaves planning; no argument plans on in this conversation.`,
     handler: async (args, ctx) => {
-      const what = args.trim();
-      if (what === "off") return stopPlanning(ctx);
+      const words = args.trim().split(/\s+/).filter(Boolean);
+      const fresh = words[0] === "--new";
+      const what = (fresh ? words.slice(1) : words).join(" ");
+      if (what === "off" && !fresh) return stopPlanning(ctx);
       if (!ctx.isIdle()) return ctx.ui.notify("Pi is busy: wait for the current turn to finish.", "warning");
       const session = sessionOf(ctx);
       if (!session) return ctx.ui.notify("pb needs a saved session to plan in.", "warning");
       const active = readActive(ctx.cwd);
       if (active && liveElsewhere(active, session)) return ctx.ui.notify(`Another session is working on ${active.name ?? "a plan"} in this project.`, "warning");
-      if (!what && hasRole(active, session, "planning")) return ctx.ui.notify(`This session is already planning: /${cmd("plan")} off leaves it.`, "info");
+      if (!what && hasRole(active, session, "planning")) return ctx.ui.notify(`This session is already ${active?.revising ? "revising" : "planning"}: /${cmd("plan")} off leaves it.`, "info");
+      // On a locked change, the plan is reopened rather than replaced: what was built stays, and the brief gains a revision.
+      if (active?.name && !fresh && readLock(ctx.cwd, active.name)) return startRevision(ctx, active, what);
       if (active?.name) {
         if (!ctx.hasUI) return ctx.ui.notify(`${active.name} is still active: commit it with /${cmd("commit")} first.`, "warning");
-        const ok = await askConfirm(ctx, { title: `Start a new plan?`, message: `${active.name} is still active. A new plan leaves its files as they are, and pb stops tracking it.`, body: "asks whether to start a new plan", change: active.name, requested: true });
+        const ok = await askConfirm(ctx, { title: `Start a new plan?`, message: `${active.name} is still active. A new plan leaves its files as they are, and pb stops tracking it. To rethink part of ${active.name} instead, /${cmd("plan")} <what> without --new reopens its plan.`, body: "asks whether to start a new plan", change: active.name, requested: true });
         if (!ok) return;
         // The abandoned change keeps its files and its warm gate copy has no build left to speed up.
         removeGateWorkspace(ctx.cwd, active.name);
@@ -366,9 +693,13 @@ export function registerPlan(pi: ExtensionAPI) {
 
   // The planner's role is a system-prompt section on every planning turn, so it holds through a long
   // discussion; Pi patches only a changed section, so the cached prefix survives turn to turn.
-  pi.on("before_agent_start", (e, ctx) => {
+  pi.on("before_agent_start", async (e, ctx) => {
     const sections = e.systemPromptOptions.sections as Record<string, string>;
-    if (hasRole(readActive(ctx.cwd), sessionOf(ctx), "planning")) sections[PLANNER_SECTION] = plannerSection(readConfig(ctx.cwd).config.extra.plan, os.tmpdir(), planningSandbox(ctx.cwd) !== undefined);
+    const active = readActive(ctx.cwd);
+    const session = sessionOf(ctx);
+    if (session && plannerModelOwed.delete(session)) await applyPlannerModel(pi, ctx, readConfig(ctx.cwd).config.planner);
+    if (hasRole(active, sessionOf(ctx), "planning"))
+      sections[PLANNER_SECTION] = (active?.revising ? reviserSection : plannerSection)(readConfig(ctx.cwd).config.extra.plan, os.tmpdir(), planningSandbox(ctx.cwd) !== undefined);
     else delete sections[PLANNER_SECTION];
   });
 
@@ -419,7 +750,10 @@ export function registerPlan(pi: ExtensionAPI) {
       return changedFiles(repo, was, now).filter((f) => !f.startsWith(".pi/")).map((f) => shownPath(repo.name, f));
     });
     if (!changed.length) return undefined;
-    const note = `\n\n[pb] This command changed files in the workspace: ${changed.slice(0, 20).join(", ")}${changed.length > 20 ? ` and ${changed.length - 20} more` : ""}. Planning leaves the workspace as it is: say so to the human; pb keeps these out of the change.`;
+    const list = `${changed.slice(0, 20).join(", ")}${changed.length > 20 ? ` and ${changed.length - 20} more` : ""}`;
+    const note = readActive(ctx.cwd)?.revising
+      ? `\n\n[pb] This command changed files in the workspace: ${list}. Revising leaves the workspace as it is: say so to the human; these changes are in the change now, where the gate and the review will see them, and /${cmd("undo")} is how they go back.`
+      : `\n\n[pb] This command changed files in the workspace: ${list}. Planning leaves the workspace as it is: say so to the human; pb keeps these out of the change.`;
     return { content: [...ev.content, { type: "text" as const, text: note }] };
   });
 
@@ -441,6 +775,7 @@ export function registerPlan(pi: ExtensionAPI) {
       const active = readActive(ctx.cwd);
       if (!active) throw new Error(`No active plan: start one with /${cmd("plan")} <what>.`);
       requireRole(active, session, "planning");
+      if (active.revising) throw new Error(`${active.name} is locked: a revision is recorded with pb_revise.`);
       if (active.name && readLock(ctx.cwd, active.name)) throw new Error(`${active.name} is already locked: it is the build's now.`);
       // Only the human ends planning: agreeing in the conversation is not the go signal, their /pb:build is.
       if (!lockRequested(session!)) throw new Error(`Not yet: the human locks the plan by typing /${cmd("build")} when they are happy with it, and pb then asks you to lock. Until then answer and refine; when you think the plan is ready, say so and that /${cmd("build")} locks it.`);
@@ -459,17 +794,7 @@ export function registerPlan(pi: ExtensionAPI) {
       const goal = brief.match(/^##\s+Goal\s*\n([\s\S]*?)(?=^##\s|$(?![\s\S]))/m)?.[1]?.trim();
       if (!goal) problems.push("brief: a ## Goal section with the goal in a few lines");
 
-      const seen = new Set<string>();
-      const parseNew = (shown: unknown, what: string, content: string): LockFile | undefined => {
-        const at = parseShownPath(ctx.cwd, shown);
-        if (!at) return void problems.push(`${what} "${safeLine(String(shown)).slice(0, 100)}": not a path in the project or a repository beside it`);
-        const s = shownPath(at.repo.name, at.rel);
-        if (seen.has(s)) return void problems.push(`${what} ${s}: named twice`);
-        seen.add(s);
-        if (fs.existsSync(absolutePath(at))) return void problems.push(`${what} ${s}: exists already; acceptance tests and fixtures go in new files of their own`);
-        if (!content || content.length > TEXT_LIMITS.lockedFile) return void problems.push(`${what} ${s}: content must be 1 to ${TEXT_LIMITS.lockedFile} characters`);
-        return { at, shown: s, content };
-      };
+      const parseNew = newFileParser(ctx.cwd, problems);
       const behaviours = params.behaviours.map((b) => safeLine(b)).filter(Boolean);
       if (!behaviours.length || behaviours.length > MAX_TEST_FILES || behaviours.some((b) => b.length > MAX_BEHAVIOUR_CHARS)) problems.push(`behaviours: 1 to ${MAX_TEST_FILES} lines of at most ${MAX_BEHAVIOUR_CHARS} characters`);
       if ((params.fixtures ?? []).length > MAX_FIXTURES) problems.push(`fixtures: at most ${MAX_FIXTURES}`);
@@ -487,37 +812,8 @@ export function registerPlan(pi: ExtensionAPI) {
       });
       if (problems.length) throw new Error(`Not locked:\n${problems.map((p) => `- ${p}`).join("\n")}`);
 
-      // The tests are written in a fresh context, from the brief and the behaviours: this conversation keeps its room
-      // for the plan, and a behaviour the brief can't carry shows up now rather than in the build.
-      const wrote = await writeTests({
-        ctx,
-        config,
-        model: ctx.model ? `${ctx.model.provider}/${ctx.model.id}` : undefined,
-        thinking: pi.getThinkingLevel(),
-        brief,
-        behaviours,
-        ...(params.notes ? { notes: params.notes } : {}),
-        fixtures: fixtures.flatMap((x) => [x.source, ...x.copies]).map((f) => ({ path: f.shown, content: f.content })),
-        signal,
-        sessionDir: path.join(ctx.cwd, STATE_DIR, "research"),
-        onUpdate,
-      });
-      const writerNote = wrote.note ? `\nThe test writer's note: ${wrote.note}` : "";
-      if (wrote.problem) throw new Error(`Not locked: ${wrote.problem}.${writerNote}\nCall pb_lock again, with notes for the writer if the behaviours or the brief need more.`);
-      const behaviourOf = new Map(wrote.tests.map((t) => [t.path, t.behaviour]));
-      if (wrote.tests.length > MAX_TEST_FILES) problems.push(`tests: the writer wrote ${wrote.tests.length} files; at most ${MAX_TEST_FILES}`);
-      const tests = wrote.tests.slice(0, MAX_TEST_FILES).flatMap((t) => {
-        const f = parseNew(t.path, "test", t.content);
-        if (!f) return [];
-        // A file named like the project's own tests is one of them, proven from its runner's report; anything else
-        // is a standalone Node script, run as `node <file>`.
-        const form = classifyLockedTest({ repo: f.at.repo, rel: f.at.rel, content: f.content, testCommand: stackCommands(f.at.repo.root, f.at.repo.name, config).test, isTestPath: isTestPath(f.at.rel) });
-        if (form.kind === "refused") return void problems.push(`test ${f.shown}: ${form.reason}`), [];
-        if (form.kind === "native") return [{ ...f, native: form.lock }];
-        if (!ACCEPTANCE_FILE.test(f.at.rel) || !lockedTestCommand(f.at.rel)) return void problems.push(`test ${f.shown}: an acceptance test outside the project's own test folders is a Node script pb runs as \`node <file>\` (.mjs, .cjs, .js, .mts, .cts or .ts)`), [];
-        return [f];
-      });
-      if (problems.length) throw new Error(`Not locked: the test writer's files can't be locked as they are:\n${problems.map((p) => `- ${p}`).join("\n")}${writerNote}\nCall pb_lock again with notes telling the writer what to change.`);
+      const { tests, behaviourOf, note } = await testsFromWriter(pi, ctx, config, { brief, behaviours, ...(params.notes ? { notes: params.notes } : {}), fixtures: fixtures.flatMap((x) => [x.source, ...x.copies]), signal, onUpdate, parseNew, problems, tool: "pb_lock" });
+      const writerNote = note ? `\nThe test writer's note: ${note}` : "";
 
       // The change's repositories, each measured from a snapshot taken before pb writes anything.
       const repos = new Map<string, Repo>([[PROJECT, projectRepo(ctx.cwd)]]);
@@ -541,74 +837,12 @@ export function registerPlan(pi: ExtensionAPI) {
       const written = new Written(pendingLockRecord(ctx.cwd), session);
       try {
         for (const x of fixtures) for (const f of [x.source, ...x.copies]) written.write(absolutePath(f.at), f.content);
-        for (const t of tests) written.write(absolutePath(t.at), t.content);
-        for (const repo of new Set(tests.map((t) => t.at.repo))) {
-          const mine = tests.filter((t) => t.at.repo === repo).map((t) => t.at.rel);
-          for (const command of stackCommands(repo.root, repo.name, config).formatFor(mine)) await runCommand(shellCommand(command), repo.root, { timeoutSec: config.gateTimeoutSec, signal });
-        }
-        written.refresh();
-
-        // Each acceptance test on its own, as the gate will run it: one that passes already tests nothing new, and
-        // one that can't run is never red, whatever it would assert. Every test is run before any is refused, so one
-        // call names every problem instead of one per resend.
-        const passing: string[] = [];
-        const unrunnable: string[] = [];
-        const red: string[] = [];
-        // Native tests run once per repository and runner, with the command pb renders, and are judged by what the
-        // runner's report attributes to each: a test whose cases all pass already tests nothing new.
-        const native = tests.filter((t) => t.native);
-        for (const key of new Set(native.map((t) => `${t.at.repo.name}\0${t.native!.runner}`))) {
-          const group = native.filter((t) => `${t.at.repo.name}\0${t.native!.runner}` === key);
-          const { repo } = group[0].at;
-          const testCommand = stackCommands(repo.root, repo.name, config).test ?? "";
-          const command = redCheckCommand(group[0].native!.runner, group.map((t) => ({ rel: t.at.rel, lock: t.native! })), testCommand);
-          if (!command) {
-            unrunnable.push(`${group.map((t) => t.shown).join(", ")}: pb can't render a command that runs only these`);
-            continue;
-          }
-          const r = await runTests(command, repo, config.gateTimeoutSec, signal);
-          if (r.result.timedOut || r.result.aborted) {
-            unrunnable.push(`${group.map((t) => t.shown).join(", ")}: \`${commandText(command)}\` ${r.result.timedOut ? "timed out" : "was stopped"}, which proves nothing about the tests; make them run quickly`);
-            continue;
-          }
-          const report = r.reported ? { passed: r.passed ?? [], failures: r.failures ?? [], cases: r.cases ?? [] } : undefined;
-          for (const t of group) {
-            const proof = proveLocked(report, t.at.rel, t.native!, t.shown);
-            if (proof.passed) passing.push(t.shown);
-            // Without a case of its own, the run's output is the evidence: a compile error, a missing class.
-            else red.push(`- ${t.shown} (\`${commandText(command)}\`): ${proof.problem}${casesOfLocked(report, t.at.rel, t.native!).length ? "" : `\n${outputSummary(r.result.output, RED_EVIDENCE_CHARS).replace(/^/gm, "    ")}`}`);
-          }
-        }
-        for (const t of tests.filter((x) => !x.native)) {
-          const command = lockedTestCommand(t.at.rel)!;
-          const r = await runTests(argvCommand(command.command, command.argv), t.at.repo, config.gateTimeoutSec, signal);
-          const where = t.at.repo.name === PROJECT ? "" : ` in ${t.at.repo.name}`;
-          const broken = r.result.timedOut || r.result.aborted ? undefined : cannotLoad(r.result.output, t.at.rel);
-          if (r.result.timedOut || r.result.aborted) unrunnable.push(`${t.shown}: \`${command.command}\`${where} ${r.result.timedOut ? "timed out" : "was stopped"}, which proves nothing about the test; make it run quickly`);
-          else if (broken) unrunnable.push(`${t.shown} can't run under \`node ${t.at.rel}\`${where}: ${broken}`);
-          else if (!testsFailed(r.result, r.failures)) passing.push(t.shown);
-          else red.push(`- ${t.shown}: ${outcomeOf(r.result)}\n${outputSummary(r.result.output, RED_EVIDENCE_CHARS).replace(/^/gm, "    ")}`);
-        }
-        if (unrunnable.length)
-          throw new Error(`Not locked:\n${unrunnable.map((u) => `- ${u}`).join("\n")}${writerNote}\nAn acceptance test must load, finish and fail on what it asserts: call pb_lock again with notes telling the writer what to fix.`);
-        const rounds = (active.lockRounds ?? 0) + (passing.length ? 1 : 0);
-        if (passing.length && rounds <= MAX_RED_ROUNDS) {
-          writeActive(ctx.cwd, { ...active, lockRounds: rounds }, planningAuthority(active, session));
-          throw new Error(`Not locked: these tests already pass, so they don't test the change: ${passing.join(", ")}. Call pb_lock again with notes saying what each must catch that the code doesn't do yet, or drop its behaviour (round ${rounds} of ${MAX_RED_ROUNDS}).`);
-        }
+        const { passing, red } = await redCheck(config, tests, written, writerNote, "pb_lock", signal);
+        refuseStillPassing(ctx.cwd, active, session!, passing, "pb_lock");
 
         // Not locked yet: the planner reads why each test fails, while a test broken by its own setup can still be fixed.
-        stagedLocks.set(session!, { written, name, title, brief, tests, fixtures, repos, bases, commandInputs, passing, trees: new Map([...repos.values()].map((r) => [r.name, treeId(r)])) });
-        const report = [
-          `Red check: a fresh test writer wrote ${tests.length} test file${tests.length === 1 ? "" : "s"} from the brief and your behaviours, and pb ran each one as the gate will. Nothing is locked yet. Why each one fails now:`,
-          ...red,
-          ...(behaviourOf.size ? ["", `Which behaviour each proves: ${tests.map((t) => `${t.shown} → ${behaviourOf.get(t.shown) ?? "?"}`).join(", ")}.`] : []),
-          ...(wrote.note ? ["", `The test writer's note: ${wrote.note}`] : []),
-          ...(passing.length ? [`Still passing after ${MAX_RED_ROUNDS} rewrites (locked anyway if you confirm; the review is told): ${passing.join(", ")}.`] : []),
-          "",
-          "If every failure above is the behaviour this change adds, call pb_lock_confirm. If a test fails on its own setup instead — a path, a class path, a probe that doesn't compile, a server that never starts, an assertion on the wrong output — it can never pass: call pb_lock again with notes telling the writer what to change. Read a test file only when its failure doesn't say enough.",
-        ].join("\n");
-        return { content: [{ type: "text", text: report }], details: undefined };
+        stagedLocks.set(session!, { kind: "lock", written, name, title, brief, tests, fixtures, repos, bases, commandInputs, passing, trees: new Map([...repos.values()].map((r) => [r.name, treeId(r)])) });
+        return { content: [{ type: "text", text: redReport({ tests, red, passing, behaviourOf, note, adds: "this change adds", tool: "pb_lock" }) }], details: undefined };
       } catch (e) {
         written.rollback();
         throw e;
@@ -626,9 +860,11 @@ export function registerPlan(pi: ExtensionAPI) {
       const active = readActive(ctx.cwd);
       if (!active) throw new Error(`No active plan: start one with /${cmd("plan")} <what>.`);
       requireRole(active, session, "planning");
-      const staged = stagedLocks.get(session!);
-      if (!staged) throw new Error("Nothing is waiting to be locked: call pb_lock with the tests.");
+      const waiting = stagedLocks.get(session!);
+      if (!waiting) throw new Error(`Nothing is waiting to be locked: ${active.revising ? "call pb_revise first" : "call pb_lock with the tests"}.`);
       stagedLocks.delete(session!);
+      if (waiting.kind === "revision") return applyRevision(pi, ctx, active, session!, waiting);
+      const staged = waiting;
       const { config } = readConfig(ctx.cwd);
       const { written, name, title, brief, tests, fixtures, repos, bases, commandInputs, passing } = staged;
       try {
@@ -706,6 +942,85 @@ export function registerPlan(pi: ExtensionAPI) {
           forgetLockRequest(session);
         }
         return { content: [{ type: "text", text: "Locked. pb starts the build in a fresh session: stop here." }], details: undefined, terminate: true };
+      } catch (e) {
+        written.rollback();
+        throw e;
+      }
+    },
+  });
+
+  pi.registerTool({
+    name: "pb_revise",
+    label: "Record the revision",
+    description: "Only while revising a locked change, once pb asks you to record it (the human typed /pb:build): the decisions the brief gains, new acceptance tests, changes to locked ones. Follow the revision rules of your instructions.",
+    parameters: Type.Object({
+      decisions: Type.String({ minLength: 1, maxLength: MAX_DECISIONS_CHARS, description: "markdown, no headings: what was settled and why, for a builder who wasn't in this conversation, naming the review findings it settles by id" }),
+      behaviours: Type.Optional(Type.Array(Type.String({ minLength: 1, maxLength: MAX_BEHAVIOUR_CHARS, description: "one new acceptance test: the behaviour it proves, through which entry point, the input and the expected outcome" }), { minItems: 1, maxItems: MAX_TEST_FILES, description: "new acceptance tests, which a fresh test writer writes from the brief, this revision and these lines" })),
+      notes: Type.Optional(Type.String({ maxLength: TEXT_LIMITS.requestReason, description: "on a second call: what the last red check showed and what the writer must change" })),
+      lockedChanges: Type.Optional(Type.Array(Type.Object({
+        path: Type.String({ description: "the locked test or fixture, as the lock lists it" }),
+        edits: Type.Optional(Type.Array(Type.Object({ oldText: Type.String({ minLength: 1 }), newText: Type.String() }), { minItems: 1, maxItems: 50, description: "the change, applied in order to the locked file, as with edit" })),
+        content: Type.Optional(Type.String({ minLength: 1, maxLength: TEXT_LIMITS.lockedFile, description: "instead of edits, for a rewrite: the whole new content" })),
+        reason: Type.String({ minLength: 1, maxLength: TEXT_LIMITS.requestReason, description: "why it changes: the decision behind it" }),
+      }), { minItems: 1, maxItems: MAX_TEST_FILES, description: "changes to what locked tests check: the human grants or refuses each" })),
+    }),
+    async execute(_id, params, signal, onUpdate, ctx) {
+      const session = sessionOf(ctx);
+      const active = readActive(ctx.cwd);
+      if (!active?.revising || !active.name) throw new Error(`Not revising: pb_revise records a revision of a locked change, which /${cmd("plan")} <what> on that change opens.`);
+      requireRole(active, session, "planning");
+      // Only the human ends a revision, as they end planning.
+      if (!lockRequested(session!)) throw new Error(`Not yet: the human ends the revision by typing /${cmd("build")} when they are happy with it, and pb then asks you to record it. Until then answer and refine.`);
+      const lock = readLock(ctx.cwd, active.name);
+      if (!lock) throw new Error(`${active.name}'s lock can't be read.`);
+      const { config } = readConfig(ctx.cwd);
+      discardStagedLock(session);
+
+      const problems: string[] = [];
+      // The decisions join the brief under pb's own heading: a heading of theirs would read as a section of the plan.
+      const decisions = safeBlock(params.decisions).replace(/^#{1,6}[ \t]+(.*)$/gm, "**$1**").trim();
+      if (!decisions || decisions.length > MAX_DECISIONS_CHARS) problems.push(`decisions: 1 to ${MAX_DECISIONS_CHARS} characters`);
+      const behaviours = (params.behaviours ?? []).map((b) => safeLine(b)).filter(Boolean);
+      if (behaviours.length > MAX_TEST_FILES || behaviours.some((b) => b.length > MAX_BEHAVIOUR_CHARS)) problems.push(`behaviours: at most ${MAX_TEST_FILES} lines of at most ${MAX_BEHAVIOUR_CHARS} characters`);
+      const changes: StagedRevision["changes"] = [];
+      for (const c of params.lockedChanges ?? []) {
+        const at = parseShownPath(ctx.cwd, c.path);
+        const shown = at ? shownPath(at.repo.name, at.rel) : safeLine(c.path).slice(0, 100);
+        if (!at || !lockedPaths(lock).has(shown)) { problems.push(`lockedChanges ${shown}: not a locked file of ${lock.name}`); continue; }
+        if (changes.some((x) => x.path === shown)) { problems.push(`lockedChanges ${shown}: named twice`); continue; }
+        const reason = safeLine(c.reason);
+        if (!reason || reason.length > TEXT_LIMITS.requestReason) { problems.push(`lockedChanges ${shown}: a reason of 1 to ${TEXT_LIMITS.requestReason} characters`); continue; }
+        if ((c.edits === undefined) === (c.content === undefined)) { problems.push(`lockedChanges ${shown}: either edits or the whole new content, not both`); continue; }
+        let content: string;
+        try {
+          content = c.edits ? editLocked(ctx.cwd, lock, shown, c.edits) : c.content!;
+        } catch (e) {
+          problems.push(`lockedChanges ${String((e as Error).message)}`);
+          continue;
+        }
+        if (!content || content.length > TEXT_LIMITS.lockedFile) { problems.push(`lockedChanges ${shown}: content must be 1 to ${TEXT_LIMITS.lockedFile} characters`); continue; }
+        // The human grants the text they see: a control character that repaints the dialog would forge the grant.
+        if (hasHiddenControl(content)) { problems.push(`lockedChanges ${shown}: no control characters other than newlines, tabs and carriage returns`); continue; }
+        changes.push({ path: shown, content, reason });
+      }
+      if (problems.length) throw new Error(`Not revised:\n${problems.map((p) => `- ${p}`).join("\n")}`);
+
+      const revision = nextRevision(readBrief(ctx.cwd, lock.name) ?? "");
+      const repos = new Set(lock.repos.map((r) => r.name));
+      const written = new Written(pendingLockRecord(ctx.cwd), session, true);
+      try {
+        if (!behaviours.length) {
+          const staged: StagedRevision = { kind: "revision", written, name: lock.name, decisions, tests: [], passing: [], changes, trees: changeTrees(ctx.cwd, lock) };
+          return await applyRevision(pi, ctx, active, session!, staged);
+        }
+        // The writer reads the brief with this revision in it: what the new tests prove is what the fix pass builds.
+        const brief = `${readBrief(ctx.cwd, lock.name) ?? ""}\n\n## Revision ${revision} (proposed)\n\n${decisions}`;
+        const { tests, behaviourOf, note } = await testsFromWriter(pi, ctx, config, { brief, behaviours, ...(params.notes ? { notes: params.notes } : {}), fixtures: [], signal, onUpdate, parseNew: newFileParser(ctx.cwd, problems, repos), problems, tool: "pb_revise" });
+        const { passing, red } = await redCheck(config, tests, written, note ? `\nThe test writer's note: ${note}` : "", "pb_revise", signal);
+        refuseStillPassing(ctx.cwd, active, session!, passing, "pb_revise");
+        stagedLocks.set(session!, { kind: "revision", written, name: lock.name, decisions, tests, passing, changes, trees: changeTrees(ctx.cwd, lock) });
+        const report = redReport({ tests, red, passing, behaviourOf, note, adds: "the fix pass adds", tool: "pb_revise" });
+        return { content: [{ type: "text", text: changes.length ? `${report}\n\nAt pb_lock_confirm the human also decides the changes to ${changes.map((c) => c.path).join(", ")}.` : report }], details: undefined };
       } catch (e) {
         written.rollback();
         throw e;
