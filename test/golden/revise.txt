@@ -1,4 +1,4 @@
-words: 619
+words: 634
 
 [pb:revise] the audit row should name who cancelled
 
@@ -43,7 +43,7 @@ How to investigate:
 Reply with exactly:
 
 - Problem — what is wrong and why, grounded in the code (path:line); when nothing is, say so in one line.
-- Options — each defined, with what it costs and what it risks.
-- Recommendation — one option, and why it beats the rest.
+- Options — each defined, with what it costs and what it risks; a patch or workaround named as one, with the debt it leaves.
+- Recommendation — one option, the cleanest design, and why it beats the rest.
 - What it changes — the decisions the brief gains, and any acceptance test added or changed.
 - Open questions — the choices only I can answer, each with 2–4 options and your recommendation marked.

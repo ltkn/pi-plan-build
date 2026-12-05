@@ -1,4 +1,4 @@
-words: 557
+words: 572
 
 [pb:plan] let admins cancel a pending order
 
@@ -16,8 +16,8 @@ Reply with exactly:
 
 - Problem — the goal in a line or two, how we'll know it worked, and any challenge to the request itself; when it is already right, say so in one line.
 - Findings — conclusion first (5–15 lines), then the files and constraints behind it (path:line), and measurements with the commands that produced them. State each fact once; no pastes.
-- Recommendation — one option, and why it beats the rest.
-- Alternatives — each defined, then why not.
+- Recommendation — one option, the cleanest design, and why it beats the rest.
+- Alternatives — each defined, then why not; a patch or workaround named as one, with the debt it leaves.
 - Risks — only what applies from the walk.
 - Assumptions — each marked as such, with what would settle it.
 - Open questions — the choices only I can answer, each with 2–4 options and your recommendation marked.
