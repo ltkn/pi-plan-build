@@ -1,5 +1,6 @@
 /** The pure rules, attacked from the input side: paths, names, shell commands, config, findings, verdicts, reports, the editor. */
 import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
@@ -243,6 +244,56 @@ test("commands: argv is data, never shell text", async () => {
     assert.equal(r.ok, true);
     assert.equal(r.output, argument, "the substitution and backticks arrived as one argument");
     assert.equal(fs.existsSync(marker), false, "nothing in the argument was executed");
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+const hasPython3 = spawnSync("python3", ["--version"], { stdio: "ignore" }).status === 0;
+const daemonScript = (main: string) => `import os,sys,time\npid = os.fork()\nif pid == 0:\n    os.setsid()\n    time.sleep(6)\nelse:\n    ${main}\n`;
+
+test("commands: a daemonised grandchild holding stdout does not hold the command, its timeout or its output", { skip: (process.platform === "win32" || !hasPython3) && "needs POSIX fork/setsid and python3" }, async () => {
+  const dir = tempDir("pb-daemon-");
+  try {
+    const started = Date.now();
+    const r = await runCommand(argvCommand("python3 daemon", ["python3", "-c", daemonScript("print('main-done', flush=True)")]), dir, { timeoutSec: 2 });
+    const ms = Date.now() - started;
+    assert.equal(r.exitCode, 0);
+    assert.equal(r.timedOut, false, "the main process exited inside the deadline; a grandchild holding stdout is not the command timing out");
+    assert.equal(r.ok, true);
+    assert.match(r.output, /main-done/);
+    assert.match(r.output, /output cut: the command exited but a child still holds its output/, "the cut tail is named, not silent");
+    assert.ok(ms < 4000, `returned on the main process's exit plus the drain grace, not the sleeper's 6s (took ${ms}ms)`);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("commands: Esc resolves a command whose daemonised grandchild holds stdout", { skip: (process.platform === "win32" || !hasPython3) && "needs POSIX fork/setsid and python3" }, async () => {
+  const dir = tempDir("pb-daemon-abort-");
+  try {
+    const ac = new AbortController();
+    const started = Date.now();
+    const abort = setTimeout(() => ac.abort(), 300);
+    const r = await runCommand(argvCommand("python3 daemon", ["python3", "-c", daemonScript("print('ready', flush=True)\n    time.sleep(30)")]), dir, { timeoutSec: 0, signal: ac.signal });
+    clearTimeout(abort);
+    const ms = Date.now() - started;
+    assert.equal(r.aborted, true);
+    assert.equal(r.ok, false);
+    assert.match(r.output, /ready/);
+    assert.ok(ms < 4000, `Esc landed on the main process's exit plus the drain grace, with no deadline to wait for (took ${ms}ms)`);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("commands: a fast-exiting chatty process loses none of its tail to the drain", async () => {
+  const dir = tempDir("pb-chatty-");
+  try {
+    const r = await runCommand(argvCommand("node chatty", [process.execPath, "-e", "for (let i = 0; i < 20000; i++) process.stdout.write(`line ${i}\\n`)"]), dir, { timeoutSec: 30 });
+    assert.equal(r.ok, true);
+    assert.match(r.output, /^line 0\n/, "the head is kept");
+    assert.match(r.output, /line 19999\n$/, "and the tail, past the pipe buffer, arrives whole");
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }

@@ -361,7 +361,17 @@ Suggested picking order is at the end. Nothing here is implemented yet.
   mid-build remains trusted — documented residual.
   **Proof:** harness write/edit/shell into `node_modules/...` refused/asked.
 
-- [ ] **GATE-4 · P1 — Daemonised grandchild defeats timeout and Esc** ✓
+- [x] **GATE-4 · P1 — Daemonised grandchild defeats timeout and Esc** ✓
+  **Done (exit+drain design as analysed):** `runCommand` resolves on the
+  main process's `exit`; streams already ended resolve at once, streams
+  still open drain for 250ms then are destroyed with a marker line in the
+  output and the process group put down (SIGKILL, best-effort).
+  `timedOut`/`aborted` are decided by whether the main process had
+  exited, not by when resolution happens — which also removes the false
+  timeout for a main process that exits in time under a chatty
+  grandchild. Escalation timer is stored and cleared at resolution.
+  Residual: a `setsid` daemon survives (unreachable by group kill); it no
+  longer blocks the gate, the timeout, or Esc.
   `command.ts:49–97` resolves on `close` (stdio EOF). Verified: main exits 0
   instantly, `setsid` grandchild inherits stdout and sleeps 6s →
   `runCommand(timeoutSec:2)` returns at 6070ms, `timedOut=true, ok=false`.
