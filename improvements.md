@@ -167,7 +167,12 @@ Suggested picking order is at the end. Nothing here is implemented yet.
   golden snapshots will change (reviewable diff, by design).
   **Proof:** prompt golden tests + a 40-finding fixture.
 
-- [ ] **COST-8 · P2 — Explorer/trier: no final-turn steer, uncapped returns, split re-asks**
+- [x] **COST-8 · P2 — Explorer/trier: no final-turn steer, uncapped returns, split re-asks**
+  **Done as amended (cap rejected):** no return text is capped anywhere —
+  a concluded answer/verdict is returned whole (briefs already bound its
+  format). pb_try gained the final-turn steer (already RPC via its dialogs);
+  pb_explore unchanged (print mode + salvage/re-ask). Last-text preference
+  deferred unless COST-9 telemetry shows intermediate-text bloat.
   Reviewer/writer/referee get `finalTurn`+grace; explorer/trier are killed
   at budget with conclusion often still in thinking (`research.ts:229–230`),
   then re-asked as a second paid run. Returns are unbounded into the

@@ -32,6 +32,7 @@ import {
   refereeFinalTurn,
   reviewBrief,
   reviewFinalTurn,
+  trierFinalTurn,
   trierSystem,
   tryBrief,
 } from "../extensions/pb/prompts.ts";
@@ -109,6 +110,7 @@ const RENDERED: Record<string, string> = {
   trier: trierSystem(TEMP, false),
   "trier-sandboxed": trierSystem(TEMP, true),
   "trier-brief": tryBrief("does cancel throw on a shipped order?", "Limits: a command stops after 1800s.", 40, "order-cancel"),
+  "trier-final-turn": trierFinalTurn,
   "review-brief": reviewBrief({ title: LOCK.title, brief: BRIEF, lockedTests: LOCK.tests.map((t) => t.path), gate: "Gate: GREEN", diff: "+ cancel()", truncated: ["src/order/big.ts"], steps: 60 }),
   "follow-up-brief": followUpBrief({ title: LOCK.title, brief: BRIEF, findings: OPEN, gate: "Gate: GREEN", fixDiff: "+ guard the transition", changedFiles: ["src/order.mjs", "../web/src/order.mjs"], steps: 20 }),
   // The message pb sends when a reviewer's steps run out: it is that run's last chance to report.

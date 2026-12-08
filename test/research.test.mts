@@ -16,7 +16,7 @@ import { setup, sh, withoutSandbox } from "./harness.mts";
 import { tempDir } from "./temp.mts";
 
 afterEach(() => {
-  for (const k of ["MOCK_RUN", "MOCK_ARGS_OUT", "MOCK_GUARD_OUT", "MOCK_SYSTEM_OUT", "MOCK_TRY_WRITE", "MOCK_EXPLORE_ANSWER", "MOCK_TRY_ASK", "MOCK_ASK_OUT", TRY_GUARD_ENV, "AWS_SECRET_ACCESS_KEY", "ANTHROPIC_API_KEY", "OPENAI_API_KEY", "GH_TOKEN"]) delete process.env[k];
+  for (const k of ["MOCK_RUN", "MOCK_ARGS_OUT", "MOCK_GUARD_OUT", "MOCK_SYSTEM_OUT", "MOCK_TRY_WRITE", "MOCK_TRY_STEPS", "MOCK_EXPLORE_ANSWER", "MOCK_TRY_ASK", "MOCK_ASK_OUT", TRY_GUARD_ENV, "AWS_SECRET_ACCESS_KEY", "ANTHROPIC_API_KEY", "OPENAI_API_KEY", "GH_TOKEN"]) delete process.env[k];
 });
 
 test("explore: answers from a fresh context with read tools only, no shell and no guard", async () => {
@@ -32,6 +32,17 @@ test("explore: answers from a fresh context with read tools only, no shell and n
   assert.ok(args.includes("--system-prompt"), "pb's prompt replaces Pi's default system prompt");
   assert.equal(args.includes("--append-system-prompt"), false, "nothing is appended to Pi's default prompt");
   for (const flag of ["--no-context-files", "--no-skills", "--no-prompt-templates"]) assert.ok(args.includes(flag), `${flag} keeps a fresh run to its brief`);
+});
+
+test("try: at its step budget the trier is steered to conclude instead of being cut off mid-answer", async () => {
+  const t = setup({ config: { maxResearchSteps: 5 } });
+  process.env.MOCK_TRY_STEPS = "5";
+  const steerOut = path.join(t.workspace, "steer.txt");
+  process.env.MOCK_STEER_OUT = steerOut;
+  const r = await t.tool("pb_try", { goal: "does cancel throw on a shipped order?" });
+  assert.match(r.text, /It works/, "the conclusion the steer bought, whole — nothing capped");
+  assert.match(fs.readFileSync(steerOut, "utf8"), /budget is spent/, "pb steered it once, at the limit");
+  delete process.env.MOCK_TRY_STEPS;
 });
 
 test("explore: the run's spend is logged for the change's cost line", async () => {

@@ -225,6 +225,9 @@ Your shell starts without credentials and with an empty home: a client failing f
 
 Bound every command before you run it: size the input and the loop first, and wrap anything that could hang in \`timeout <seconds>\`; pb stops a command, and the run, at its limit. Be concise: conclusion first. Include only the evidence the question asked for. Your answer is all that goes back.`;
 
+/** Sent when a trier's step budget is spent: it still has to conclude, in its return format, from what it established. */
+export const trierFinalTurn = "Your step budget is spent. Make no more tool calls: conclude now, in the exact return format (Commands, Result, Conclusion), from what you have established.";
+
 export function tryBrief(goal: string, limits: string, steps: number, context?: string): string {
   return `# Goal\n\n${safeBlock(goal).trim()}${context ? `\n\n# What is being worked on\n\n${safeLine(context)}` : ""}\n\n${limits}\nBudget: pb stops you after ${steps} tool calls, so conclude before that.\n\n# Return exactly\n\n## Commands — what you ran, one line each\n## Result — evidence: exits and output excerpts, up to ~20 lines\n## Conclusion — what this establishes, 3-10 lines`;
 }

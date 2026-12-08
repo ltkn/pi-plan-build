@@ -5,7 +5,7 @@ import type { AgentToolResult, ExtensionAPI, ExtensionContext } from "@earendil-
 import { askConfirm, askSelect } from "./ask.ts";
 import { STATE_DIR, readActive } from "./change.ts";
 import { readConfig } from "./config.ts";
-import { EXPLORER_SYSTEM, explorerBrief, trierSystem, tryBrief } from "./prompts.ts";
+import { EXPLORER_SYSTEM, explorerBrief, trierFinalTurn, trierSystem, tryBrief } from "./prompts.ts";
 import { type Dialog, type RunResult, recordFreshRun, runFresh } from "./runner.ts";
 import { Type } from "./schema.ts";
 import { workingSandbox } from "./sandbox.ts";
@@ -348,6 +348,9 @@ export function registerResearch(pi: ExtensionAPI) {
           timeoutMs: deadline ? Math.max(1, deadline - Date.now()) : 0,
           idleMs: HUNG_MS,
           maxToolCalls: config.maxResearchSteps,
+          // The trier already runs over RPC (its dialogs reach the caller), so steering it at the budget to a
+          // conclusion costs no mode switch — unlike the explorer's print run, which keeps its salvage path.
+          finalTurn: { message: trierFinalTurn, grace: 2 },
           signal,
           sessionDir: sessionDir(ctx.cwd),
           onActivity: painter(onUpdate),

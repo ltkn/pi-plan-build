@@ -137,6 +137,15 @@ if (system.includes("You are a TRIER")) {
   }
   for (const [file, content] of writes) fs.writeFileSync(file, content);
   if (writes.length) console.log(JSON.stringify({ type: "tool_execution_end", toolCallId: "mock-write" }));
+  // MOCK_TRY_STEPS: spend that many tool calls, then wait for pb's steering message before concluding, as a
+  // trier told to wrap up does. MOCK_STEER_OUT receives the steer pb sent.
+  const trySteps = Number(process.env.MOCK_TRY_STEPS ?? 0);
+  if (trySteps && rpc) {
+    for (let i = 0; i < trySteps; i++) say([{ type: "toolCall", id: `try-${i}`, name: "read", arguments: { path: `src/f${i}.ts` } }]);
+    const steer = await Promise.race([nextRecord((r) => r.type === "steer"), wait(5_000)]);
+    if (steer && process.env.MOCK_STEER_OUT) fs.writeFileSync(process.env.MOCK_STEER_OUT, String(steer.message));
+    if (!steer) process.exit(0);
+  }
   if (brief.includes("slow")) await new Promise((r) => setTimeout(r, 300));
   say([{ type: "text", text: "## Conclusion\nIt works." }]);
   await finish();
