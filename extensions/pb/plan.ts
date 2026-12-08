@@ -681,12 +681,12 @@ const RED_EVIDENCE_CHARS = 1_200;
 /**
  * The OS boundary around planning's shell, or undefined where the machine has none: it may write the temp
  * directories, build tools' caches and the workspace's repositories, whose every change is measured and named,
- * but never a repository's git metadata (its history, refs, hooks and config), pb's own state, or an installed
+ * but never a repository's git metadata (its history, refs, hooks and config), any repository's pb state, or an installed
  * tree (patching the install before the lock would decide the contract before it is agreed).
  */
 function planningSandbox(cwd: string): Sandbox | undefined {
   const repos = [projectRepo(cwd), ...workspaceSiblings(cwd)];
-  return workingSandbox([...tempRoots(), ...cacheDirs(), ...repos.map((r) => r.root)], [...repos.map((r) => path.join(r.root, ".git")), path.join(projectRepo(cwd).root, ".pi"), ...repos.flatMap((r) => installDirs(r.root))]);
+  return workingSandbox([...tempRoots(), ...cacheDirs(), ...repos.map((r) => r.root)], [...repos.map((r) => path.join(r.root, ".git")), ...repos.map((r) => path.join(r.root, ".pi")), ...repos.flatMap((r) => installDirs(r.root))]);
 }
 
 export function registerPlan(pi: ExtensionAPI) {

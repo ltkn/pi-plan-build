@@ -42,7 +42,8 @@ function scratchDir(cwd: string): string | undefined {
 }
 /**
  * Where the build may write without asking — the change's repositories, and the scratch space — and what it never
- * may without the human, even inside them: another repository of the workspace, pb's state, every locked file, and
+ * may without the human, even inside them: another repository of the workspace, pb's state, every repository's git
+ * metadata (a planted hook would run on the human's next commit, outside any sandbox), every locked file, and
  * every installed tree (`node_modules`, enumerated here for the sandbox that reads paths, and by segment for the
  * rules that read text: patching the installed runner would change what the gate proves). The file tools, the
  * shell's text rules, the sandbox and the prompt all read this one answer.
@@ -53,6 +54,7 @@ function buildBounds(cwd: string, lock: Lock): { roots: string[]; forbidden: str
   const forbidden = [
     ...workspace.filter((r) => !inChange.has(r.name)).map((r) => r.root),
     ...workspace.map((r) => path.join(r.root, ".pi")),
+    ...workspace.map((r) => path.join(r.root, ".git")),
     ...[...lockedPaths(lock)].flatMap((shown) => {
       const at = parseShownPath(cwd, shown);
       return at ? [absolutePath(at)] : [];
@@ -68,14 +70,12 @@ function buildBounds(cwd: string, lock: Lock): { roots: string[]; forbidden: str
 }
 
 /**
- * The OS boundary around the build's shell, or undefined where the machine has none: the build's own bounds, plus
- * build tools' caches, and never a repository's git metadata, where a planted hook would run on the human's next
- * commit, outside any sandbox.
+ * The OS boundary around the build's shell, or undefined where the machine has none: the build's own bounds
+ * (git metadata included, from `buildBounds` itself), plus build tools' caches.
  */
 function buildSandbox(cwd: string, lock: Lock): Sandbox | undefined {
   const { roots, forbidden } = buildBounds(cwd, lock);
-  const repos = [projectRepo(cwd), ...workspaceSiblings(cwd)];
-  return workingSandbox([...roots, ...cacheDirs()], [...forbidden, ...repos.map((r) => path.join(r.root, ".git"))]);
+  return workingSandbox([...roots, ...cacheDirs()], [...forbidden]);
 }
 
 /** The longest direction `/pb:build` passes to the builder; past it the human is asked to shorten it, never cut. */
@@ -309,6 +309,7 @@ export function registerBuild(pi: ExtensionAPI) {
         return undefined;
       }
       if (at.rel === ".pi" || at.rel.startsWith(".pi/")) return { block: true, reason: "pb's state is pb's: the build never edits .pi/." };
+      if (at.rel === ".git" || at.rel.startsWith(".git/")) return { block: true, reason: "a repository's git metadata is the human's: the build never writes .git/ (a hook planted there would run on their next commit)." };
       const shown = shownPath(at.repo.name, at.rel);
       if (at.rel.split("/").includes("node_modules"))
         return { block: true, reason: `${shown} is inside an installed package: the gate runs the install as it stands, so editing it would change what proves the change. A dependency change goes through a shell command the human approves.` };

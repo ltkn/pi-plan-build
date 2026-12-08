@@ -405,7 +405,8 @@ test("flow: /pb:plan off leaves a locked change and another live session's plan 
 const sandboxed = workingSandbox([os.tmpdir()], []) !== undefined;
 
 test("flow: in the sandbox, planning runs scratch work, builds and edits without a question; git metadata and pb's state stay out of reach", { skip: !sandboxed && "no OS sandbox on this machine" }, async () => {
-  const t = setup();
+  const t = setup({ sibling: true, config: { workspace: ["../web"] } });
+  fs.mkdirSync(path.join(t.sibling, ".pi/pb"), { recursive: true });
   const scratch = path.join(os.tmpdir(), `pb-flow-sandbox-${process.pid}`);
   const seen: Record<string, string | undefined> = {};
   t.answers.select.push("Refuse");
@@ -416,6 +417,8 @@ test("flow: in the sandbox, planning runs scratch work, builds and edits without
     seen.status = (await tool("bash", { command: "git status --short" })).text;
     seen.git = (await tool("bash", { command: "echo x > .git/planted; echo exit=$?" })).text;
     seen.state = (await tool("bash", { command: "echo x > .pi/pb/planted; echo exit=$?" })).text;
+    seen.siblingState = (await tool("bash", { command: "echo x > ../web/.pi/pb/planted; echo exit=$?" })).text;
+    seen.siblingGit = (await tool("bash", { command: "echo x > ../web/.git/planted; echo exit=$?" })).text;
     seen.push = (await tool("bash", { command: "git push origin main" })).blocked;
   };
   await t.run("plan", "cancel orders");
@@ -427,6 +430,10 @@ test("flow: in the sandbox, planning runs scratch work, builds and edits without
   assert.equal(fs.existsSync(path.join(t.repo, ".git/planted")), false, "a repository's git metadata is not writable");
   assert.match(seen.state ?? "", /exit=1/);
   assert.equal(fs.existsSync(path.join(t.repo, ".pi/pb/planted")), false, "pb's state is not writable");
+  assert.match(seen.siblingState ?? "", /exit=1/);
+  assert.equal(fs.existsSync(path.join(t.sibling, ".pi/pb/planted")), false, "a sibling repository's pb state is not writable either");
+  assert.match(seen.siblingGit ?? "", /exit=1/);
+  assert.equal(fs.existsSync(path.join(t.sibling, ".git/planted")), false, "nor its git metadata");
   assert.match(seen.push ?? "", /did not approve a push/, "what a sandbox can't contain is still asked");
   assert.equal(t.selectTitles.length, 1, "the push was the only question");
   assert.ok(t.sections.at(-1)?.[PLANNER_SECTION]?.includes("Your shell runs in a sandbox"), "the planner is told what its shell can write");

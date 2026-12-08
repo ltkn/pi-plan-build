@@ -674,7 +674,17 @@ Suggested picking order is at the end. Nothing here is implemented yet.
 
 ## SEC — security & state integrity
 
-- [ ] **SEC-1 · P1 — Build file tools can write `.git/` (hooks/config)** ✓
+- [x] **SEC-1 · P1 — Build file tools can write `.git/` (hooks/config)** ✓
+  **Done (one bounds list, completed):** every workspace repo's `.git` is
+  in `buildBounds.forbidden` — the single list the shell's text rules,
+  the sandbox and (via the mirror `.pi/` rule) the file tools read;
+  `buildSandbox`'s separate `.git` append deleted. File tools hard-block
+  `rel === ".git"` / `.git/…` (covers worktree gitfiles and
+  `.git/modules/<sub>/` hooks; a link landing in `.git` resolves to such
+  a rel). `planningSandbox` now protects every repo's `.pi/`, not only
+  the project's. Verified pre-fix by execution (`cp evil
+  .git/hooks/pre-commit` → NO RISK unsandboxed); post-fix the same
+  commands are asked (unsandboxed) or refused (file tools, kernel).
   `build.ts:287–312,48–73`. Verified by reading + execution: `write
   .git/hooks/pre-commit` passes the guard (only `.pi/` + locked blocked);
   sandbox covers shell only. Without a sandbox, shell too: `cp evil

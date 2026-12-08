@@ -51,16 +51,19 @@ test("build: in the sandbox, the builder's shell writes the change without a que
 
 test("build: without a sandbox, a shell write into an install and an install command are the human's to approve", withoutSandbox(async () => {
   const t = setup({ files: { "node_modules/pkg/index.js": "export const v = 1;\n" } });
-  t.answers.select.push("Refuse", "Refuse");
+  t.answers.select.push("Refuse", "Refuse", "Refuse");
   const seen: Record<string, string | undefined> = {};
   await planAndLock(t, async (text, tool) => {
     if (!text.startsWith("[pb:build")) return;
     seen.write = (await tool("bash", { command: "echo tampered > node_modules/pkg/index.js" })).blocked;
     seen.install = (await tool("bash", { command: "npm install left-pad" })).blocked;
+    seen.git = (await tool("bash", { command: "echo x > .git/hooks/pre-commit" })).blocked;
     await tool("write", { path: "src/order.mjs", content: CANCEL_IMPLEMENTATION });
   });
   assert.match(seen.write ?? "", /did not approve a change to .*node_modules\/pkg\/index\.js/, "the text rule reads the segment: nobody answered, so nothing ran");
   assert.match(seen.install ?? "", /did not approve npm changing installed packages/, "and an install is approved the same way, then runs outside any sandbox");
+  assert.match(seen.git ?? "", /did not approve a change to .*\.git\/hooks\/pre-commit/, "and git metadata is in the same bounds list the shell text reads, sandbox or not");
+  assert.equal(fs.existsSync(path.join(t.repo, ".git/hooks/pre-commit")), false);
   assert.equal(t.read("node_modules/pkg/index.js"), "export const v = 1;\n");
 }));
 
@@ -72,6 +75,8 @@ test("build: locked files, pb's state and a whole-file rewrite are refused; a si
     if (!text.startsWith("[pb:build")) return;
     seen.locked = (await tool("edit", { path: "acceptance/order.mjs", edits: [{ oldText: "CANCELLED", newText: "PENDING" }] })).blocked;
     seen.state = (await tool("write", { path: ".pi/pb/changes/order-cancel/lock.json", content: "{}" })).blocked;
+    seen.gitHook = (await tool("write", { path: ".git/hooks/pre-commit", content: "#!/bin/sh\nexit 0\n" })).blocked;
+    seen.gitConfig = (await tool("write", { path: ".git/config", content: "tampered" })).blocked;
     seen.rewrite = (await tool("write", { path: "src/big.mjs", content: "x" })).blocked;
     seen.newFile = (await tool("write", { path: "src/new.mjs", content: "export {}\n" })).blocked;
     seen.sibling = (await tool("write", { path: "../web/src/view.mjs", content: "export const view = () => 'cancel';\n" })).blocked;
@@ -81,6 +86,9 @@ test("build: locked files, pb's state and a whole-file rewrite are refused; a si
   });
   assert.match(seen.locked ?? "", /is locked/);
   assert.match(seen.state ?? "", /pb's state is pb's/);
+  assert.match(seen.gitHook ?? "", /git metadata is the human's/, "a hook planted by file tool would run on the human's next commit");
+  assert.match(seen.gitConfig ?? "", /git metadata is the human's/);
+  assert.equal(fs.existsSync(path.join(t.repo, ".git/hooks/pre-commit")), false);
   assert.match(seen.rewrite ?? "", /more than 200 lines: change it with edit/);
   assert.equal(seen.newFile, undefined);
   assert.match(seen.sibling ?? "", /not part of order-cancel/);
