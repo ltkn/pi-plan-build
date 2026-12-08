@@ -10,13 +10,14 @@
  * process as the test, so a builder set on forging evidence could; that is AGENTS.md's known gap, as for `node`.
  */
 import * as path from "node:path";
-import { type CommandInput, argvCommand, commandText } from "./command.ts";
+import { type CommandInput, argvCommand, commandText, shellCommand } from "./command.ts";
 import { countTestCases, hasSkippedCase } from "./diff-checks.ts";
 import { packageScript } from "./manifest.ts";
-import { type ReportedCase, type TestFailure, type TestReport, failureLines } from "./test-reports.ts";
+import { type ReportedCase, type TestFailure, type TestReport, type TestRunner, failureLines, runnerOf, testScriptName } from "./test-reports.ts";
 import { type Repo, tryGit } from "./workspace.ts";
 
-export type NativeRunner = "maven" | "gradle" | "vitest" | "jest" | "node-test" | "cargo" | "pytest";
+/** The runner a native locked test is proven under: the one runner decision (`runnerOf`, test-reports.ts), named for the lock. */
+export type NativeRunner = TestRunner;
 export const NATIVE_RUNNERS: readonly NativeRunner[] = ["maven", "gradle", "vitest", "jest", "node-test", "cargo", "pytest"];
 
 /** What the lock records about a native locked test, beside its path and hash. */
@@ -39,23 +40,15 @@ const CARGO_FILE = /(?:^|\/)tests\/([A-Za-z_][A-Za-z0-9_-]*)\.rs$/;
 const JS_TEST_FILE = /[._-](?:test|spec)\.[cm]?[jt]sx?$/;
 const PYTEST_FILE = /(?:^|\/)(?:test_[^/]*|[^/]*_test)\.py$/;
 
-/** The runner a repository's test command uses, when pb can prove a locked test from its report. */
+/** The runner a repository's test command uses, when pb can prove a locked test from its report: the gate's own decision, so lock and gate can never disagree about which runner a suite is. */
 export function nativeRunnerOf(testCommand: string | null, root: string): NativeRunner | undefined {
-  if (!testCommand) return undefined;
-  const text = /^npm (?:run )?test\b/.test(testCommand.trim()) ? `${testCommand} ${packageScript(root, "test") ?? ""}` : testCommand;
-  if (/\b(?:mvn|mvnw)\b/.test(text) && /\btest\b/.test(text)) return "maven";
-  if (/\b(?:gradle|gradlew)\b/.test(text) && /\btest\b/.test(text)) return "gradle";
-  if (/\bvitest\b/.test(text)) return "vitest";
-  if (/\bjest\b/.test(text)) return "jest";
-  if (/\bnode\b[^&|;]*\s--test\b/.test(text)) return "node-test";
-  if (/\bcargo\s+(?:\+\S+\s+)?test\b/.test(text) && !/\s(?:-q|--quiet)(?=\s|$)/.test(text)) return "cargo";
-  if (/^\s*pytest\b/.test(text)) return "pytest";
-  return undefined;
+  return testCommand ? runnerOf(shellCommand(testCommand), root) : undefined;
 }
 
-/** The globs a package's `node --test` script names, as written: Node runs only the files they match. */
-const nodeTestGlobs = (root: string): string[] => {
-  const script = packageScript(root, "test") ?? "";
+/** The globs a `node --test` command names, as written (through the package script it resolves to): Node runs only the files they match. */
+const nodeTestGlobs = (root: string, testCommand: string): string[] => {
+  const name = testScriptName(testCommand);
+  const script = name ? (packageScript(root, name) ?? "") : testCommand;
   const after = /\bnode\b[^&|;]*?\s--test\b([^&|;]*)/.exec(script)?.[1] ?? "";
   return [...after.matchAll(/"([^"]+)"|'([^']+)'|(\S+)/g)].map((m) => m[1] ?? m[2] ?? m[3]).filter((w) => !w.startsWith("-"));
 };
@@ -98,7 +91,7 @@ export function classifyLockedTest(o: { repo: Repo; rel: string; content: string
   if (runner === "pytest") return PYTEST_FILE.test(o.rel) ? { kind: "native", lock: { runner, cases } } : refuse("pytest collects test_*.py or *_test.py");
   if (!JS_TEST_FILE.test(o.rel)) return refuse(`${runner} collects *.test.* and *.spec.* files`);
   if (runner === "node-test") {
-    const globs = nodeTestGlobs(o.repo.root);
+    const globs = nodeTestGlobs(o.repo.root, o.testCommand ?? "");
     if (!globs.some((g) => path.matchesGlob(o.rel, g))) return refuse(`the package's test script runs node --test on ${globs.length ? globs.join(", ") : "no file pattern pb can read"}, which doesn't match it`);
   }
   return { kind: "native", lock: { runner, cases } };

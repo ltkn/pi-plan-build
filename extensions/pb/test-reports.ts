@@ -84,34 +84,296 @@ export function cannotLoad(output: string, file: string): string | undefined {
   return inTestFile && (!frame || /\(node:internal\/|^\s+at node:internal\//.test(frame)) ? safeLine(lines[at]).slice(0, 300) : undefined;
 }
 
-const usesVitest = (command: CommandInput, root: string): boolean => {
-  const text = commandText(command);
-  const argv = "argv" in command ? command.argv.join(" ") : "";
-  return /\bvitest\b/.test(`${text} ${argv}`) || (/^npm (?:run )?test\b/.test(text.trim()) && /\bvitest\b/.test(packageScript(root, "test") ?? ""));
+/**
+ * Which runner a test command runs, decided from the executable position alone: the basename of argv[0]
+ * (or a shell segment's first word), package-manager script resolution recursed once, `node` only when
+ * `--test` stands among its leading options. A keyword in a path or argument (`tests/vitest/…`,
+ * `acceptance/vitest-compat.mjs`) decides nothing: guessing it put reporter flags on a plain `node <file>`
+ * run, left no report, and turned a passing gate red forever. Unrecognised ⇒ undefined: the runner's exit
+ * status decides, and no flags are injected into a command pb did not positively identify.
+ */
+export type TestRunner = "maven" | "gradle" | "vitest" | "jest" | "node-test" | "cargo" | "pytest";
+
+const DIRECT_RUNNERS: Record<string, TestRunner> = { vitest: "vitest", jest: "jest", pytest: "pytest" };
+const PACKAGE_MANAGERS = new Set(["npm", "pnpm", "yarn", "bun"]);
+
+/** An executable's name: the last path part, a `.cmd`/`.ps1`/`.bat` suffix gone. */
+const baseExe = (word: string): string => word.split("/").pop()?.replace(/\.(?:cmd|ps1|bat)$/i, "") ?? "";
+
+const ASSIGNMENT = /^[A-Za-z_][A-Za-z0-9_]*=/;
+/** A segment's words with its leading `VAR=value` assignments dropped. */
+const withoutAssignments = (words: string[]): string[] => {
+  let i = 0;
+  while (i < words.length && ASSIGNMENT.test(words[i])) i++;
+  return words.slice(i);
 };
 
-/** The command as it really runs: a package script's own text where the command is `npm test`. */
-const effectiveText = (command: CommandInput, root: string): string => {
-  const text = commandText(command);
-  return /^npm (?:run )?test\b/.test(text.trim()) ? `${text} ${packageScript(root, "test") ?? ""}` : text;
+/** Where each shell segment stands, split on `&&`/`||`/`;`/`|` outside quotes; `dynamic` when the shell would substitute or read a heredoc, so no word in it can be trusted. */
+const segmentRanges = (text: string): { ranges: [number, number][]; dynamic: boolean } => {
+  const ranges: [number, number][] = [];
+  let quote: "'" | '"' | undefined;
+  let dynamic = false;
+  let start = 0;
+  for (let i = 0; i < text.length; i++) {
+    const c = text[i];
+    if (quote === "'") {
+      if (c === "'") quote = undefined;
+      continue;
+    }
+    if (quote === '"') {
+      if (c === "\\") i++;
+      else if (c === '"') quote = undefined;
+      else if (c === "`" || (c === "$" && text[i + 1] === "(")) dynamic = true;
+      continue;
+    }
+    if (c === "'" || c === '"') {
+      quote = c;
+      continue;
+    }
+    if (c === "\\") {
+      i++;
+      continue;
+    }
+    if (c === "`" || (c === "$" && text[i + 1] === "(") || (c === "<" && text[i + 1] === "<")) dynamic = true;
+    const sep = c === "&" && text[i + 1] === "&" ? 2 : c === "|" && text[i + 1] === "|" ? 2 : c === ";" || c === "|" || c === "\n" ? 1 : c === "&" && text[i + 1] !== ">" && text[i - 1] !== ">" ? 1 : 0;
+    if (sep) {
+      ranges.push([start, i]);
+      i += sep - 1;
+      start = i + 1;
+    }
+  }
+  ranges.push([start, text.length]);
+  return { ranges, dynamic: dynamic || quote !== undefined };
 };
 
-const usesJest = (command: CommandInput, root: string): boolean => /\bjest\b/.test(effectiveText(command, root));
-
-/** Node's own runner, `node --test`, directly or through the package's test script. */
-const usesNodeTest = (command: CommandInput, root: string): boolean => /\bnode\b[^&|;]*\s--test\b/.test(effectiveText(command, root));
-
-/** `cargo test` with its case names printed: `-q` prints none, so it reports nothing pb could attribute. */
-const usesCargoTest = (command: CommandInput): boolean => {
-  const text = commandText(command);
-  return /\bcargo\s+(?:\+\S+\s+)?test\b/.test(text) && !/\s(?:-q|--quiet)(?=\s|$)/.test(text);
+/** A shell segment's words, quotes removed and redirects with their targets dropped. */
+const wordsOf = (segment: string): string[] => {
+  const out: string[] = [];
+  let word = "";
+  let has = false;
+  let quote: "'" | '"' | undefined;
+  const flush = () => {
+    if (has) out.push(word);
+    word = "";
+    has = false;
+  };
+  for (let i = 0; i < segment.length; i++) {
+    const c = segment[i];
+    if (quote === "'") {
+      if (c === "'") quote = undefined;
+      else {
+        word += c;
+        has = true;
+      }
+      continue;
+    }
+    if (c === "\\" && i + 1 < segment.length) {
+      word += segment[++i];
+      has = true;
+      continue;
+    }
+    if (quote === '"') {
+      if (c === '"') quote = undefined;
+      else {
+        word += c;
+        has = true;
+      }
+      continue;
+    }
+    if (c === "'" || c === '"') {
+      quote = c;
+      has = true;
+      continue;
+    }
+    if (/\s/.test(c)) flush();
+    else {
+      word += c;
+      has = true;
+    }
+  }
+  flush();
+  const kept: string[] = [];
+  for (let i = 0; i < out.length; i++) {
+    const w = out[i];
+    if (w === "&") break;
+    if (/^\d*>&\d+$/.test(w)) continue;
+    if (/^(\d*)(>>?|<)(.+)$/.test(w)) continue;
+    if (/^(\d*)(>>?|<)$/.test(w)) {
+      i++; // the redirect's target word goes with it
+      continue;
+    }
+    kept.push(w);
+  }
+  return kept;
 };
+
+/** The subcommand a package-manager invocation names, skipping its leading flags: `npm --silent run test:unit` → "run" at its place. */
+const pmSubcommand = (words: string[]): { sub?: string; after: string[] } => {
+  const args = words.slice(1);
+  let i = 0;
+  while (args[i]?.startsWith("-") && args[i] !== "--") i++;
+  return { sub: args[i], after: args.slice(i + 1) };
+};
+
+interface WordsHit {
+  runner: TestRunner;
+  /** the runner sits inside a package script: reporter flags travel after a `--` the manager forwards */
+  viaScript: boolean;
+}
+
+interface ShellHit extends WordsHit {
+  /** where in the command text the runner's segment ends: flags splice there, never appended blind to the whole command */
+  insertAt: number;
+  /** the runner's segment is the command's last: a package script's forwarded flags land on it */
+  last: boolean;
+}
+
+/** The runner one word list runs, from its executable word; a package script resolves (recursively, shallowly) to the runner of its own text. */
+const hitOfWords = (rawWords: string[], scriptRoot: string, depth: number): WordsHit | undefined => {
+  const words = withoutAssignments(rawWords);
+  if (!words.length || words[0].includes("$")) return undefined;
+  const exe = baseExe(words[0]);
+  const direct: WordsHit | undefined = DIRECT_RUNNERS[exe] ? { runner: DIRECT_RUNNERS[exe], viaScript: false } : undefined;
+  if (direct) return direct;
+  const binRunner = (word: string): TestRunner | undefined => (word.includes("$") ? undefined : DIRECT_RUNNERS[baseExe(word).split("@")[0]]);
+  switch (exe) {
+    case "node": {
+      // `--test` counts only among the leading options: after the file it is the script's own argv.
+      for (const w of words.slice(1)) {
+        if (w === "--" || !w.startsWith("-")) break;
+        if (w === "--test") return { runner: "node-test", viaScript: false };
+      }
+      return undefined;
+    }
+    case "cargo": {
+      let i = 1;
+      if (words[i]?.startsWith("+")) i++; // cargo +nightly test
+      while (words[i]?.startsWith("-")) i++;
+      if (words[i] !== "test") return undefined;
+      // `-q` prints no case names, so a quiet cargo reports nothing pb could attribute.
+      return words.slice(1).some((w) => w === "-q" || w === "--quiet") ? undefined : { runner: "cargo", viaScript: false };
+    }
+    case "mvn":
+    case "mvnw":
+      return words.slice(1).some((w) => w === "test" || w.endsWith(":test")) ? { runner: "maven", viaScript: false } : undefined;
+    case "gradle":
+    case "gradlew":
+      return words.slice(1).some((w) => w === "test" || w.endsWith(":test") || w.replace(/^:/, "") === "test") ? { runner: "gradle", viaScript: false } : undefined;
+    case "python":
+    case "python3":
+      return words[1] === "-m" && words[2] === "pytest" ? { runner: "pytest", viaScript: false } : undefined;
+    case "uv":
+      return words[1] === "run" && words.length > 2 ? hitOfWords(words.slice(2), scriptRoot, depth) : undefined;
+    case "npx":
+    case "bunx": {
+      const bin = words.slice(1).find((w) => !w.startsWith("-"));
+      const runner = bin ? binRunner(bin) : undefined;
+      return runner ? { runner, viaScript: false } : undefined;
+    }
+  }
+  if (!PACKAGE_MANAGERS.has(exe)) return undefined;
+  const { sub, after } = pmSubcommand(words);
+  if (!sub || sub.includes("$")) return undefined;
+  const script = (name: string | undefined): WordsHit | undefined => {
+    if (!name || name.includes("$") || name.startsWith("-") || depth >= 3) return undefined;
+    const text = packageScript(scriptRoot, name);
+    const hit = text === undefined ? undefined : hitOfShell(text, scriptRoot, depth + 1);
+    // The manager forwards appended flags to the script's tail, so they reach the runner only when the runner ends the script.
+    return hit?.last ? { runner: hit.runner, viaScript: true } : undefined;
+  };
+  const binary = (from: string[]): WordsHit | undefined => {
+    const bin = from.find((w) => !w.startsWith("-"));
+    const runner = bin ? binRunner(bin) : undefined;
+    return runner ? { runner, viaScript: false } : undefined;
+  };
+  switch (exe) {
+    case "npm":
+    case "pnpm":
+      if (sub === "test") return script("test");
+      if (sub === "run") return script(after.find((w) => !w.startsWith("-")));
+      if (sub === "exec" || (exe === "pnpm" && sub === "dlx")) return binary(after);
+      return undefined;
+    case "yarn":
+      if (sub === "test") return script("test");
+      if (sub === "run") return script(after.find((w) => !w.startsWith("-")));
+      return binary([sub, ...after]);
+    case "bun":
+      if (sub === "run") return script(after.find((w) => !w.startsWith("-")));
+      if (sub === "x") return binary(after);
+      return undefined; // bare `bun test` is bun's own runner, which leaves no report pb reads
+  }
+  return undefined;
+};
+
+/** The runner a shell command runs: exactly one segment may resolve to one (a leading literal `cd <dir> &&` moves the script lookup, nothing else is peeled). */
+const hitOfShell = (text: string, root: string, depth: number): ShellHit | undefined => {
+  const { ranges, dynamic } = segmentRanges(text);
+  if (dynamic) return undefined;
+  const segments = ranges.map(([start, end]) => ({ start, end, words: wordsOf(text.slice(start, end)) }));
+  let scriptRoot = root;
+  let from = 0;
+  const first = segments[0] ? withoutAssignments(segments[0].words) : [];
+  if (first[0] === "cd") {
+    const dir = first[1];
+    if (segments.length < 2 || first.length !== 2 || !dir || dir.includes("$") || dir.startsWith("~") || dir === "-" || /[*?[!]/.test(dir)) return undefined;
+    scriptRoot = path.resolve(root, dir);
+    from = 1;
+  }
+  const hits: { seg: (typeof segments)[number]; hit: WordsHit }[] = [];
+  for (const seg of segments.slice(from)) {
+    if (!withoutAssignments(seg.words).length) continue;
+    const hit = hitOfWords(seg.words, scriptRoot, depth);
+    if (hit) hits.push({ seg, hit });
+  }
+  if (hits.length !== 1) return undefined;
+  const { seg, hit } = hits[0];
+  return { runner: hit.runner, viaScript: hit.viaScript, insertAt: seg.end, last: seg === segments[segments.length - 1] };
+};
+
+export interface RunnerHit {
+  runner?: TestRunner;
+  /** no runner recognised, and the command is not a plain `node <file>` either: it runs exit-code-only, which the gate logs once rather than asking about */
+  unrecognised: boolean;
+  viaScript?: boolean;
+  /** shell only: the offset where reporter flags splice in */
+  insertAt?: number;
+}
+
+/** The one runner decision every caller shares: the gate's report expectation and flag injection, the lock's classification, the script hash. */
+export function runnerHitOf(command: CommandInput, root: string): RunnerHit {
+  if ("argv" in command) {
+    const hit = hitOfWords(command.argv, root, 0);
+    return hit ? { runner: hit.runner, viaScript: hit.viaScript, unrecognised: false } : { unrecognised: baseExe(command.argv[0] ?? "") !== "node" };
+  }
+  const hit = hitOfShell(command.shell, root, 0);
+  if (hit) return { runner: hit.runner, viaScript: hit.viaScript, insertAt: hit.insertAt, unrecognised: false };
+  const { ranges } = segmentRanges(command.shell);
+  const plainNode = ranges.some(([start, end]) => baseExe(withoutAssignments(wordsOf(command.shell.slice(start, end)))[0] ?? "") === "node");
+  return { unrecognised: !plainNode };
+}
+
+export const runnerOf = (command: CommandInput, root: string): TestRunner | undefined => runnerHitOf(command, root).runner;
 
 /** For these runners pb reads a report (a private file, the runner's report folders, or cargo's own lines): none means the tests never ran. */
-export const expectsReport = (command: CommandInput, root: string): boolean => {
-  const text = commandText(command);
-  return usesVitest(command, root) || usesJest(command, root) || usesNodeTest(command, root) || usesCargoTest(command) || /\bpytest\b/.test(text) || (/\b(?:mvn|mvnw|gradle|gradlew)\b/.test(text) && /\btest\b/.test(text));
-};
+export const expectsReport = (command: CommandInput, root: string): boolean => runnerOf(command, root) !== undefined;
+
+/** The package script a command runs (`npm test` → "test", `pnpm run test:unit` → "test:unit"), when the command is that shape at all. */
+export function testScriptName(command: string): string | undefined {
+  const { ranges, dynamic } = segmentRanges(command);
+  if (dynamic) return undefined;
+  for (const [start, end] of ranges) {
+    const words = withoutAssignments(wordsOf(command.slice(start, end)));
+    if (!words.length || words[0] === "cd") continue;
+    const exe = baseExe(words[0]);
+    if (!PACKAGE_MANAGERS.has(exe)) return undefined;
+    const { sub, after } = pmSubcommand(words);
+    if (exe === "bun") return sub === "run" ? after.find((w) => !w.startsWith("-") && !w.includes("$")) : undefined;
+    if (sub === "test") return "test";
+    if (sub === "run") return after.find((w) => !w.startsWith("-") && !w.includes("$"));
+    return undefined;
+  }
+  return undefined;
+}
 
 const ENTITIES: Record<string, string> = { lt: "<", gt: ">", amp: "&", quot: '"', apos: "'" };
 const decode = (s: string) =>
@@ -313,40 +575,42 @@ const inModule = (report: TestReport, module: string | undefined): TestReport =>
  * A test command set up to leave a report pb can read: vitest and pytest get a reporter flag pointing at a
  * private file; JUnit-writing build tools (Maven, Gradle) are read from their report folders afterwards.
  */
-export function withReport(command: CommandInput, root: string, reportDir?: string): { command: CommandInput; read: (sinceMs: number, output: string) => TestReport | undefined; cleanup: () => void } {
+export function withReport(command: CommandInput, root: string, reportDir?: string): { command: CommandInput; read: (sinceMs: number, output: string) => TestReport | undefined; cleanup: () => void; runner?: TestRunner; unrecognised: boolean } {
   const dir = fs.mkdtempSync(path.join(reportDir ?? os.tmpdir(), "pb-report-"));
   const file = path.join(dir, "report");
   const cleanup = () => fs.rmSync(dir, { recursive: true, force: true });
   const text = commandText(command);
-  const argv = "argv" in command ? command.argv : undefined;
-  /** Append reporter flags as data for argv, as one quoted suffix for a project's own shell command. */
-  const withFlags = (flags: string[], separate: boolean): CommandInput => {
-    if (!argv) return shellCommand(`${text}${separate ? " --" : ""} ${flags.map(shellQuote).join(" ")}`);
-    return argvCommand(text, [...argv, ...(separate ? ["--"] : []), ...flags]);
+  const hit = runnerHitOf(command, root);
+  const { runner, unrecognised } = hit;
+  /** Reporter flags as argv data, spliced at the runner segment's end: a package-manager form takes them after the `--` it forwards, a direct runner takes them plain. */
+  const withFlags = (flags: string[]): CommandInput => {
+    if ("argv" in command) return argvCommand(text, [...command.argv, ...(hit.viaScript ? ["--"] : []), ...flags]);
+    const at = hit.insertAt ?? text.length;
+    return shellCommand(`${text.slice(0, at)}${hit.viaScript ? " -- " : " "}${flags.map(shellQuote).join(" ")}${text.slice(at)}`);
   };
-  if (usesVitest(command, root)) {
-    const flags = ["--reporter=default", "--reporter=json", `--outputFile.json=${file}.json`];
-    // A package script needs `--` before the runner's flags; a direct runner does not.
-    const wrapped = withFlags(flags, !/\bvitest\b/.test(text));
-    return { command: wrapped, read: () => (fs.existsSync(`${file}.json`) ? parseVitestJson(readCapped(`${file}.json`), root) : undefined), cleanup };
+  if (runner === "vitest") {
+    const wrapped = withFlags(["--reporter=default", "--reporter=json", `--outputFile.json=${file}.json`]);
+    return { command: wrapped, read: () => (fs.existsSync(`${file}.json`) ? parseVitestJson(readCapped(`${file}.json`), root) : undefined), cleanup, runner, unrecognised };
   }
-  if (/\bpytest\b/.test(text)) {
+  if (runner === "pytest") {
     // `xunit1` is the JUnit family in which pytest records each case's file, which is what attributes it.
-    return { command: withFlags([`--junitxml=${file}.xml`, "-o", "junit_family=xunit1"], false), read: () => (fs.existsSync(`${file}.xml`) ? parseJUnitXml(readCapped(`${file}.xml`), root) : undefined), cleanup };
+    return { command: withFlags([`--junitxml=${file}.xml`, "-o", "junit_family=xunit1"]), read: () => (fs.existsSync(`${file}.xml`) ? parseJUnitXml(readCapped(`${file}.xml`), root) : undefined), cleanup, runner, unrecognised };
   }
-  if (usesCargoTest(command)) return { command, read: (_sinceMs, output) => parseCargoTest(output), cleanup };
-  if (usesJest(command, root)) {
-    const wrapped = withFlags(["--json", `--outputFile=${file}.json`], !/\bjest\b/.test(text));
-    return { command: wrapped, read: () => (fs.existsSync(`${file}.json`) ? parseVitestJson(readCapped(`${file}.json`), root) : undefined), cleanup };
+  if (runner === "cargo") return { command, read: (_sinceMs, output) => parseCargoTest(output), cleanup, runner, unrecognised };
+  if (runner === "jest") {
+    const wrapped = withFlags(["--json", `--outputFile=${file}.json`]);
+    return { command: wrapped, read: () => (fs.existsSync(`${file}.json`) ? parseVitestJson(readCapped(`${file}.json`), root) : undefined), cleanup, runner, unrecognised };
   }
-  if (usesNodeTest(command, root)) {
+  if (runner === "node-test") {
     // Node reads reporter flags only before the files it runs, which a package script has already named: they go
     // in through NODE_OPTIONS, which reaches `node --test` however the script is written, and plain `node` ignores.
     const options = [process.env.NODE_OPTIONS, "--test-reporter=spec", "--test-reporter-destination=stdout", "--test-reporter=junit", `--test-reporter-destination=${file}.xml`].filter(Boolean).join(" ");
     const env = { NODE_OPTIONS: options };
     const wrapped = "argv" in command ? argvCommand(command.display, command.argv, { ...command.env, ...env }) : shellCommand(command.shell, { ...command.env, ...env });
-    return { command: wrapped, read: () => (fs.existsSync(`${file}.xml`) ? parseJUnitXml(readCapped(`${file}.xml`), root) : undefined), cleanup };
+    return { command: wrapped, read: () => (fs.existsSync(`${file}.xml`) ? parseJUnitXml(readCapped(`${file}.xml`), root) : undefined), cleanup, runner, unrecognised };
   }
+  // Maven and Gradle leave their reports in their own folders; an unrecognised command is read the same
+  // way if it happens to leave JUnit XML there, and its exit status decides either way.
   return {
     command,
     read: (sinceMs) => {
@@ -354,6 +618,8 @@ export function withReport(command: CommandInput, root: string, reportDir?: stri
       return files.length ? mergeReports(files.map((f) => inModule(parseJUnitXml(readCapped(f), root), moduleOfReport(root, f)))) : undefined;
     },
     cleanup,
+    runner,
+    unrecognised,
   };
 }
 

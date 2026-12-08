@@ -4,9 +4,10 @@ import { spawnSync } from "node:child_process";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { test } from "node:test";
-import { argvCommand, shellCommand } from "../extensions/pb/command.ts";
+import { argvCommand, commandText, shellCommand } from "../extensions/pb/command.ts";
 import { runTests } from "../extensions/pb/gate.ts";
-import { type ReportedCase, expectsReport, parseCargoTest, parseJUnitXml, parseVitestJson } from "../extensions/pb/test-reports.ts";
+import { nativeRunnerOf } from "../extensions/pb/locked-tests.ts";
+import { type ReportedCase, expectsReport, parseCargoTest, parseJUnitXml, parseVitestJson, runnerOf, withReport } from "../extensions/pb/test-reports.ts";
 import { tempDir } from "./temp.mts";
 
 const sample = (name: string) => fs.readFileSync(path.join(path.dirname(new URL(import.meta.url).pathname), "reports", name), "utf8");
@@ -92,6 +93,92 @@ test("reports: which test commands leave a report pb can read", () => {
   ] as const) assert.equal(expectsReport(shellCommand(command), root), readable, command);
   fs.writeFileSync(path.join(root, "package.json"), JSON.stringify({ scripts: { test: "tsc -p . && node --test \"test/*.test.mts\"" } }));
   assert.equal(expectsReport(shellCommand("npm test --silent"), root), true, "through the package's test script");
+});
+
+test("reports: the runner is the executable, never a keyword in a path — and lock and gate agree", () => {
+  const root = tempDir("pb-runner-of-");
+  fs.mkdirSync(path.join(root, "sub"), { recursive: true });
+  fs.writeFileSync(path.join(root, "package.json"), JSON.stringify({ scripts: { test: 'node --test "tests/vitest/*.test.mjs"', "test:unit": "jest", "test:ci": 'tsc -p . && node --test "test/*.test.mts"' } }));
+  fs.writeFileSync(path.join(root, "sub", "package.json"), JSON.stringify({ scripts: { test: "vitest run" } }));
+  for (const [command, runner] of [
+    ["node acceptance/vitest-compat.mjs", undefined],
+    ["node --test tests/vitest/a.test.mjs", "node-test"],
+    ["node jest-compat.mjs", undefined],
+    ["python tests/pytest/fixture.py", undefined],
+    ["python -m pytest -q", "pytest"],
+    ["uv run pytest -q", "pytest"],
+    ["echo vitest && node acceptance/check.mjs", undefined],
+    ["node --test a.mjs && npx vitest run", undefined],
+    ["make test", undefined],
+    ["npm test", "node-test"],
+    ["pnpm test", "node-test"],
+    ["yarn test", "node-test"],
+    ["bun run test", "node-test"],
+    ["bun test", undefined],
+    ["npm run test:unit", "jest"],
+    ["npm run test:ci", "node-test"],
+    ["npm test --silent", "node-test"],
+    ["cd sub && npm test", "vitest"],
+    ["npx vitest run && echo done", "vitest"],
+    ["npx tsc --noEmit && node --test test/a.test.mjs", "node-test"],
+  ] as const) {
+    assert.equal(runnerOf(shellCommand(command), root), runner, command);
+    assert.equal(nativeRunnerOf(command, root), runner, `${command} at lock`);
+    assert.equal(expectsReport(shellCommand(command), root), runner !== undefined, command);
+  }
+  assert.equal(runnerOf(argvCommand("x", ["node", "acceptance/vitest-compat.mjs"]), root), undefined, "a plain node script, whatever it is named");
+  assert.equal(runnerOf(argvCommand("x", ["node", "--test", "tests/vitest/a.test.mjs"]), root), "node-test");
+});
+
+test("reports: reporter flags splice into the runner's own segment, behind `--` only for a package script", () => {
+  const root = tempDir("pb-flag-splice-");
+  fs.writeFileSync(path.join(root, "package.json"), JSON.stringify({ scripts: { test: "vitest run" } }));
+  const direct = withReport(shellCommand("npx vitest run && echo done"), root);
+  try {
+    assert.match(commandText(direct.command), /vitest run\s+'--reporter=default' '--reporter=json'[^&]*&& echo done$/, "the flags land on vitest, not on what follows it");
+  } finally {
+    direct.cleanup();
+  }
+  const viaNpm = withReport(shellCommand("npm test"), root);
+  try {
+    assert.match(commandText(viaNpm.command), /^npm test -- '--reporter=default'/, "a package script takes its flags after the `--` it forwards");
+  } finally {
+    viaNpm.cleanup();
+  }
+  const plain = withReport(shellCommand("node acceptance/vitest-compat.mjs"), root);
+  try {
+    assert.equal(commandText(plain.command), "node acceptance/vitest-compat.mjs", "a plain node script is never given another runner's flags");
+    assert.equal(plain.unrecognised, false, "and is not logged as unrecognised either");
+  } finally {
+    plain.cleanup();
+  }
+});
+
+test("reports: a passing plain node script is never no-tests, whatever it is named", async () => {
+  const root = fs.realpathSync(tempDir("pb-plain-node-"));
+  fs.mkdirSync(path.join(root, "acceptance"), { recursive: true });
+  fs.writeFileSync(path.join(root, "acceptance/vitest-compat.mjs"), "process.exit(0);\n");
+  const r = await runTests(argvCommand("node acceptance/vitest-compat.mjs", ["node", "acceptance/vitest-compat.mjs"]), { name: ".", root }, 120);
+  assert.equal(r.result.ok, true);
+  assert.equal(r.noTests, false, "exit 0 is the proof for a plain node script");
+  assert.equal(r.runner, undefined);
+});
+
+test("reports: a real node:test suite under a vitest/ folder is read as node:test, through the package script", async () => {
+  const root = fs.realpathSync(tempDir("pb-node-test-vitest-dir-"));
+  fs.mkdirSync(path.join(root, "tests/vitest"), { recursive: true });
+  fs.writeFileSync(path.join(root, "package.json"), JSON.stringify({ type: "module", scripts: { test: 'node --test "tests/vitest/*.test.mjs"' } }));
+  fs.writeFileSync(path.join(root, "tests/vitest/a.test.mjs"), 'import { test } from "node:test";\ntest("works", () => {});\n');
+  const context = process.env.NODE_TEST_CONTEXT;
+  delete process.env.NODE_TEST_CONTEXT;
+  try {
+    const r = await runTests(shellCommand("npm test --silent"), { name: ".", root }, 120);
+    assert.equal(r.runner, "node-test");
+    assert.deepEqual(r.cases?.map((c) => [c.name, c.status, c.file]), [["works", "passed", "tests/vitest/a.test.mjs"]]);
+    assert.equal(r.noTests, false);
+  } finally {
+    if (context !== undefined) process.env.NODE_TEST_CONTEXT = context;
+  }
 });
 
 test("reports: a real node:test run through a package script reports each case's file", async () => {

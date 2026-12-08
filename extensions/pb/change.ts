@@ -26,6 +26,8 @@ export interface LockedFile {
   /** the shown path ("src/a.test.ts", "../web/src/a.test.ts") */
   path: string;
   sha256: string;
+  /** command inputs only: the package script whose text the hash holds, when the test command runs one by a name other than "test" */
+  script?: string;
 }
 
 /** A locked acceptance test: a `node <file>` script, or with `native`, a test in the project's own framework. */
@@ -235,7 +237,9 @@ const recordOf = (v: unknown, decode: (x: unknown) => string | undefined): Recor
 };
 
 const decodeLockedFile = (x: unknown): LockedFile | undefined =>
-  isRecord(x) && isShownPath(x.path) && isSha256(x.sha256) ? { path: x.path, sha256: x.sha256 } : undefined;
+  isRecord(x) && isShownPath(x.path) && isSha256(x.sha256)
+    ? { path: x.path, sha256: x.sha256, ...(isString(x.script) && x.script.length <= 64 && /^[A-Za-z0-9:._-]+$/.test(x.script) ? { script: x.script } : {}) }
+    : undefined;
 
 const decodeNative = (x: unknown): NativeLock | undefined => {
   if (!isRecord(x) || !NATIVE_RUNNERS.includes(x.runner as NativeRunner)) return undefined;

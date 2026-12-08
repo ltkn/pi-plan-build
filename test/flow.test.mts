@@ -580,6 +580,29 @@ test("flow: the locked command selects the locked tests, and its package script 
   assert.match(t.lastPost(), /changed or missing: package.json/);
 });
 
+test("flow: the locked command input is the script the test command actually runs, by name, under any package manager", async () => {
+  const t = setup({
+    files: { "package.json": JSON.stringify({ scripts: { test: "node acceptance/order.mjs", "test:unit": "node acceptance/order.mjs" } }) },
+    config: { commands: { ".": { format: null, build: null, test: "pnpm run test:unit", lint: null, analyzers: [] } } },
+  });
+  await planAndLock(t, async () => {}, LOCK());
+  const lock = t.state("order-cancel", "lock.json");
+  assert.equal(lock.commandInputs[0].script, "test:unit", "the named script is locked, not always \"test\"");
+  t.write("package.json", JSON.stringify({ scripts: { test: "node acceptance/order.mjs", "test:unit": "node -e 'process.exit(0)'" } }));
+  await t.run("check");
+  assert.match(t.lastPost(), /changed or missing: package.json/, "swapping the script the suite runs is caught at the gate, under pnpm too");
+});
+
+test("flow: a suite whose runner pb cannot recognise is logged once, exit-code-only, and never asked about", async () => {
+  const t = setup({ config: { commands: { ".": { format: null, build: null, test: "true", lint: null, analyzers: [] } } } });
+  await planAndLock(t, async () => {}, LOCK());
+  await t.run("check");
+  const entries = t.read(".pi/pb/log.jsonl").trim().split("\n").map((l) => JSON.parse(l));
+  const runner = entries.filter((e) => e.type === "runner");
+  assert.deepEqual(runner.map((e) => [e.command, e.decision]), [["true", "exit-code-only"]]);
+  assert.deepEqual(t.confirmTitles, [], "no dialog: the decision is logged, not put to the human");
+});
+
 test("flow: a red gate goes back to the builder with every failure, and the build pauses once maxAttempts gates get no further", async () => {
   const t = setup({ config: { maxAttempts: 2, commands: { ".": { format: null, build: null, test: "node -e \"process.exit(3)\"", lint: null, analyzers: [] } } } });
   const replies: string[] = [];

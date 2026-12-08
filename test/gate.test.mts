@@ -128,10 +128,12 @@ test("gate: a line that holds a secret is never echoed, even when it is also a d
 });
 
 test("gate: a runner that exits 0 but ran no tests is red", async () => {
-  const empty = `import fs from "node:fs";\nconst out = process.argv.find((a) => a.startsWith("--outputFile.json="))?.split("=")[1];\nif (out) fs.writeFileSync(out, JSON.stringify({ testResults: [] }));\n`;
-  const r = repoWith({ "src/a.mjs": "a\n", "fake-vitest.mjs": empty, "no-report.mjs": "process.exit(0);\n" });
+  // The fake runners sit at the executable position: that, and only that, is what makes them the runner.
+  const empty = `#!/usr/bin/env node\nimport fs from "node:fs";\nconst out = process.argv.find((a) => a.startsWith("--outputFile.json="))?.split("=")[1];\nif (out) fs.writeFileSync(out, JSON.stringify({ testResults: [] }));\n`;
+  const r = repoWith({ "src/a.mjs": "a\n", "fakebin/vitest": empty, "silentbin/vitest": "#!/usr/bin/env node\nprocess.exit(0);\n" });
+  for (const f of ["fakebin/vitest", "silentbin/vitest"]) fs.chmodSync(path.join(r.root, f), 0o755);
   r.write("src/a.mjs", "b\n");
-  for (const command of ["node fake-vitest.mjs vitest", "node no-report.mjs vitest"]) {
+  for (const command of ["./fakebin/vitest run", "./silentbin/vitest run"]) {
     const result = await runGate({ cwd: r.root, config: config({ test: command }), repos: [{ repo: r.repo, base: r.base }], format: false });
     assert.equal(result.ok, false, command);
     assert.match(gateReport(result), /the test command ran no tests/);
@@ -162,10 +164,11 @@ test("gate: a JUnit report written by the test run is read back as compact failu
 });
 
 test("gate: a report planted in the tree cannot stand in for this run's tests", async () => {
-  const r = repoWith({ "src/a.mjs": "export const a = 2;\n", "fake.mjs": "" });
+  const r = repoWith({ "src/a.mjs": "export const a = 2;\n", mvnw: "#!/bin/sh\nexit 0\n" });
+  fs.chmodSync(path.join(r.root, "mvnw"), 0o755);
   const forged = '<testsuite><testcase classname="app.ATest" name="never-ran"/></testsuite>';
   r.write("target/surefire-reports/TEST-All.xml", forged);
-  const result = await runGate({ cwd: r.root, config: config({ test: "node fake.mjs mvn test" }), repos: [{ repo: r.repo, base: r.base }], format: false });
+  const result = await runGate({ cwd: r.root, config: config({ test: "./mvnw -B -q test" }), repos: [{ repo: r.repo, base: r.base }], format: false });
   assert.equal(result.ok, false, "an old report cannot make a no-test run green");
   assert.ok(result.checks.some((c) => c.check === "tests" && c.status === "failed" && /ran no tests/.test(c.detail ?? "")));
   assert.equal(fs.readFileSync(path.join(r.root, "target/surefire-reports/TEST-All.xml"), "utf8"), forged, "the gate did not touch the real tree");

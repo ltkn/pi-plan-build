@@ -31,7 +31,7 @@ import { GRANT, askLockChange, editLocked, lockedPaths, lockedText } from "./bui
 import { MAX_TEST_FILES } from "./review-tools.ts";
 import { stackCommands } from "./stack.ts";
 import { writeTests } from "./test-writer.ts";
-import { cannotLoad, testsFailed } from "./test-reports.ts";
+import { cannotLoad, testScriptName, testsFailed } from "./test-reports.ts";
 import { type Located, type Repo, PROJECT, absolutePath, changedFiles, locate, modelPath, parseShownPath, projectRepo, repoByName, shownPath, siblingRepo, snapshot, tempRoots, treeId, writableIn } from "./workspace.ts";
 
 /** One behaviour the writer turns into a test: a line, not a specification. */
@@ -885,12 +885,14 @@ export function registerPlan(pi: ExtensionAPI) {
         bases.push({ name: repo.name, base });
       }
       // Whatever the locked runner is, the gate also runs the project's own suite command. When that command is
-      // `npm test`, package.json decides what runs, so hash the script for every repository that has one.
+      // a package-manager script (`npm test`, `pnpm run test:unit`, …), package.json decides what runs, so hash
+      // the script it resolves to — by its own name, not always "test" — for every repository that has one.
       const commandInputs: LockedFile[] = [...repos.values()].flatMap((repo) => {
         const test = stackCommands(repo.root, repo.name, config).test;
-        if (!test || !/^npm (?:test|run test)\b/.test(test)) return [];
-        const script = packageScript(repo.root, "test");
-        return script === undefined ? [] : [{ path: shownPath(repo.name, "package.json"), sha256: sha256(script) }];
+        const name = test ? testScriptName(test) : undefined;
+        if (!name) return [];
+        const script = packageScript(repo.root, name);
+        return script === undefined ? [] : [{ path: shownPath(repo.name, "package.json"), sha256: sha256(script), script: name }];
       });
 
       const written = new Written(pendingLockRecord(ctx.cwd), session);

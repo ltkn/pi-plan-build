@@ -269,7 +269,7 @@ Suggested picking order is at the end. Nothing here is implemented yet.
 
 ## GATE — gate & test correctness
 
-- [ ] **GATE-1 · P1 — Runner detected by keyword anywhere in command/path** ✓
+- [x] **GATE-1 · P1 — Runner detected by keyword anywhere in command/path** ✓
   `test-reports.ts:87–114,316–348`, `locked-tests.ts:43–54`. Verified: locked
   script `acceptance/vitest-compat.mjs` exits 0 but `runTests` →
   `noTests=true` → gate red forever. A `node --test` suite under `vitest/`
@@ -284,6 +284,16 @@ Suggested picking order is at the end. Nothing here is implemented yet.
   handling — keep it conservative: unrecognised ⇒ exit-code-only.
   **Proof:** regression tests with `vitest-compat.mjs` and `tests/vitest/`
   fixtures (both verified failing today).
+  **Done (option B, as approved):** `runnerHitOf` in test-reports.ts is the
+  one decision for gate, lock classification and script hashing — argv[0]
+  basename / shell segment head, `node` only with leading `--test`, pm
+  scripts recursed (runner must end the script for forwarded flags), one
+  literal leading `cd` peeled, exactly one runner segment or undefined.
+  Reporter flags splice at the runner segment's end (`--` only via a
+  package manager). Unknown ⇒ exit-code-only and one pb-log line
+  (`type:"runner"`), never a dialog; a plain `node <file>` is recognised
+  as plain and logged nowhere. `python -m pytest`/`uv run pytest` now
+  classify native as the gate already expected.
 
 - [ ] **GATE-2 · P1 — Pre-existing tests deselectable via runner config (false green)** ✓ mechanism
   `weakening()` compares test-file contents only (`diff-checks.ts:43–66`);
@@ -357,7 +367,7 @@ Suggested picking order is at the end. Nothing here is implemented yet.
   refuse loudly); effort is non-trivial, hence the interim refusal.
   **Proof:** fixture repo with submodule built in gate copy.
 
-- [ ] **GATE-6 · P1 — pnpm/yarn/bun test commands are blind spots** ✓
+- [x] **GATE-6 · P1 — pnpm/yarn/bun test commands are blind spots** ✓
   `expectsReport("pnpm test") === false`, `nativeRunnerOf("pnpm test") ===
   undefined` (verified; same yarn). The script is never hashed as a command
   input (swap to `exit 0` → vacuous green), native locked tests refused
@@ -370,6 +380,12 @@ Suggested picking order is at the end. Nothing here is implemented yet.
   could mean bun's own runner — script named `test` in package.json still
   takes precedence under bun-run semantics; document.
   **Proof:** matrix unit tests over npm/pnpm/yarn/bun × plain/:named.
+  **Done (with GATE-1):** `testScriptName` resolves npm/pnpm/yarn
+  `[run] test[:name]` and `bun run <name>` (bare `bun test` = bun's own
+  runner → unrecognised, correcting the caveat above); the lock records
+  the resolved script's name on its command input (`LockedFile.script`,
+  old locks default to "test") and the gate hashes that script.
+  `nodeTestGlobs` reads the resolved script too.
 
 - [ ] **GATE-7 · P2 — Cargo locked proof ambiguous across workspace members**
   Uniqueness of `tests/<t>.rs` enforced only at lock (`locked-tests.ts:94–95`);

@@ -41,6 +41,11 @@ test("locked tests: a file named like the project's tests becomes one of them wh
   assert.deepEqual(classify("test/order.test.mts", 'test("a", () => {});\n', "npm test --silent", ts), { kind: "native", lock: { runner: "node-test", cases: 1 } });
   const vitest = repoWith({ "package.json": JSON.stringify({ scripts: { test: "vitest run" } }) });
   assert.deepEqual(classify("src/order.test.ts", 'it("a", () => {});\ntest("b", () => {});\n', "npm test --silent", vitest), { kind: "native", lock: { runner: "vitest", cases: 2 } });
+  assert.deepEqual(classify("src/order.test.ts", 'it("a", () => {});\n', "pnpm test", vitest), { kind: "native", lock: { runner: "vitest", cases: 1 } }, "under pnpm, the script the command runs decides");
+  const nodeTestInVitestDir = repoWith({ "package.json": JSON.stringify({ scripts: { test: 'node --test "tests/vitest/*.test.mjs"' } }) });
+  assert.deepEqual(classify("tests/vitest/a.test.mjs", 'test("a", () => {});\n', "npm test", nodeTestInVitestDir), { kind: "native", lock: { runner: "node-test", cases: 1 } }, "a vitest/ folder does not make node --test into vitest");
+  const pytest = repoWith({ "pyproject.toml": "" });
+  assert.deepEqual(classify("tests/test_order.py", "def test_a():\n    pass\n", "python -m pytest -q", pytest), { kind: "native", lock: { runner: "pytest", cases: 1 } }, "python -m pytest is pytest at lock as it is at the gate");
 });
 
 test("locked tests: a test the project's suite would not run, or could not be attributed, is refused at lock with what to write instead", () => {

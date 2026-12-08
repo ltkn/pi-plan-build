@@ -7,7 +7,7 @@
  */
 import * as fs from "node:fs";
 import * as path from "node:path";
-import { type GateProgress, type Lock, sha256, now } from "./change.ts";
+import { type GateProgress, type Lock, appendLog, sha256, now } from "./change.ts";
 import { type CommandInput, type CommandResult, argvCommand, commandText, outcomeOf, outputSummary, runCommand, shellCommand } from "./command.ts";
 import type { Config } from "./config.ts";
 import { type Hygiene, hygiene, weakening } from "./diff-checks.ts";
@@ -17,7 +17,7 @@ import { safeBlock, safeLine } from "./markdown.ts";
 import { lockedTestCommand } from "./test-spec.ts";
 import { stackCommands } from "./stack.ts";
 import { proveLocked } from "./locked-tests.ts";
-import { type ReportedCase, type TestFailure, type TestReport, expectsReport, failureLines, testsFailed, withReport } from "./test-reports.ts";
+import { type ReportedCase, type TestFailure, type TestReport, type TestRunner, expectsReport, failureLines, testsFailed, withReport } from "./test-reports.ts";
 import { type Repo, absolutePath, changedFiles, parseShownPath, relOfShown, repoByName, repoOfShown, shownPath, snapshot, treesUnchanged, treeId } from "./workspace.ts";
 
 export type CheckName = "lock" | "contract fixtures" | "format" | "build" | "locked tests" | "tests" | "lint" | "analyzer";
@@ -80,7 +80,7 @@ const readFile = (file: string) => {
 };
 
 /** `evidence` binds a report to this run: pb-owned output for vitest/pytest, a strict marker for JUnit. */
-export async function runTests(command: CommandInput, repo: Repo, timeoutSec: number, signal?: AbortSignal, evidence?: { reportDir: string; markerMs: number }): Promise<{ result: CommandResult; failures?: TestFailure[]; passed?: string[]; cases?: ReportedCase[]; reported: boolean; noTests: boolean }> {
+export async function runTests(command: CommandInput, repo: Repo, timeoutSec: number, signal?: AbortSignal, evidence?: { reportDir: string; markerMs: number }): Promise<{ result: CommandResult; failures?: TestFailure[]; passed?: string[]; cases?: ReportedCase[]; reported: boolean; noTests: boolean; runner?: TestRunner; unrecognised: boolean }> {
   const report = withReport(command, repo.root, evidence?.reportDir);
   const started = evidence?.markerMs ?? Date.now() - 1000;
   try {
@@ -99,6 +99,8 @@ export async function runTests(command: CommandInput, repo: Repo, timeoutSec: nu
       cases: parsed?.cases,
       reported: parsed !== undefined,
       noTests: (parsed !== undefined && total === 0) || (expectsReport(command, repo.root) && parsed === undefined),
+      runner: report.runner,
+      unrecognised: report.unrecognised,
     };
   } finally {
     report.cleanup();
@@ -109,7 +111,7 @@ export async function runTests(command: CommandInput, repo: Repo, timeoutSec: nu
 export function changedCommandInputs(cwd: string, lock: Lock, repoName?: string): { path: string; sha256?: string }[] {
   return lock.commandInputs.filter((f) => repoName === undefined || repoOfShown(f.path) === repoName).flatMap((f) => {
     const repo = repoByName(cwd, repoOfShown(f.path));
-    const script = repo && path.basename(f.path) === "package.json" ? packageScript(repo.root, "test") : undefined;
+    const script = repo && path.basename(f.path) === "package.json" ? packageScript(repo.root, f.script ?? "test") : undefined;
     if (script !== undefined && sha256(script) === f.sha256) return [];
     return [{ path: f.path, ...(script === undefined ? {} : { sha256: sha256(script) }) }];
   });
@@ -252,7 +254,9 @@ export async function runGate(input: GateInput): Promise<GateResult> {
         const markerMs = Date.now();
         const ran = tests
           ? await runTests(command, copy.repo, timeoutSec, signal, { reportDir: workspace.reportDir, markerMs })
-          : { result: await runCommand(command, copy.repo.root, { timeoutSec, signal }), failures: undefined, noTests: false, passed: undefined, cases: undefined, reported: false };
+          : { result: await runCommand(command, copy.repo.root, { timeoutSec, signal }), failures: undefined, noTests: false, passed: undefined, cases: undefined, reported: false, runner: undefined, unrecognised: false };
+        // A suite whose runner pb cannot recognise runs on its exit status alone: logged once per gate run, in pb's own log, never asked about.
+        if (check === "tests" && !ran.runner && ran.unrecognised) appendLog(cwd, { type: "runner", command: safeLine(text).slice(0, 160), decision: "exit-code-only" });
         const { result: r, failures, noTests } = ran;
         if (check === "tests") suiteReport = ran.reported ? { passed: ran.passed ?? [], failures: failures ?? [], cases: ran.cases ?? [] } : undefined;
         const bad = testsFailed(r, failures) || noTests;
