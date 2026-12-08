@@ -27,7 +27,8 @@ The change is already built in the working tree: work on top of it, don't start 
 The review's other open findings, none of which blocks the change: work on one only where the human's direction names it. One about a locked test is a question about the contract: propose the change with pb_lock_change, and the human decides.
 
 2. [P2 gap] src/order/cancel.ts:20 — the audit row is never checked
-   The reviewer: assert the audit row the handler writes, through the real endpoint
+
+Full text of each finding: .pi/pb/changes/order-cancel/findings.json — read the ones your direction names.
 
 How to work:
 - Read the Pointers, then the tests; reuse what the codebase already has, and follow the engineering standards in AGENTS.md. A broad question about the codebase goes to pb_explore, an experiment whose output this session doesn't need (library behaviour, a benchmark) to pb_try; each starts from nothing, so give it what you know. This session stays lean.

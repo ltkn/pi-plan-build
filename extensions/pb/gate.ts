@@ -352,3 +352,40 @@ export function gateReport(r: GateResult, o: { attempt?: number; maxAttempts?: n
   if (r.unattributed.length) lines.push(`Changed during the build without pb seeing an edit (not part of the change): ${r.unattributed.map(safeLine).join(", ")}.`);
   return lines.join("\n");
 }
+
+/** Detail lines one failing check shows in a digest before the rest are counted. */
+const DIGEST_DETAIL_LINES = 5;
+/** Characters of one failing check's shown detail in a digest. */
+const DIGEST_DETAIL_CHARS = 500;
+/** Failing checks a digest names before counting the rest. */
+const DIGEST_CHECKS = 12;
+/** Weakening/blocking lines a digest shows before counting the rest. */
+const DIGEST_LIST_LINES = 10;
+
+/**
+ * The gate as the builder reads it while it works: every failing check named, its first detail lines shown and
+ * the rest counted, the full report in gate.json one read away. Bounded where `gateReport` (for the human) is
+ * whole — a red gate's detail runs to tens of thousands of characters, and a builder prompt or tool result is
+ * re-billed on every later turn. No failure is silently cut: what is not shown is counted and pointed at.
+ */
+export function gateDigest(r: GateResult, name: string, o: { attempt?: number; maxAttempts?: number } = {}): string {
+  const failed = r.checks.filter((c) => c.status === "failed");
+  const problems = failed.length + r.weakening.length + r.blocking.length;
+  const attempt = o.attempt && o.maxAttempts ? ` (${o.attempt} of ${o.maxAttempts} gates without progress)` : "";
+  const lines = [r.ok ? "Gate: GREEN" : `Gate: RED — ${problems} problem${problems === 1 ? "" : "s"}${attempt}`];
+  for (const c of failed.slice(0, DIGEST_CHECKS)) {
+    const detail = safeBlock(c.detail ?? "failed").split("\n");
+    const joined = detail.slice(0, DIGEST_DETAIL_LINES).join("\n");
+    const shown = joined.length > DIGEST_DETAIL_CHARS ? `${joined.slice(0, DIGEST_DETAIL_CHARS)}…` : joined;
+    lines.push(`- ${safeLine(repoLabel(c.repo))}${safeLine(c.check)}${c.command ? ` \`${safeLine(c.command)}\`` : ""}: ${shown.split("\n").join("\n  ")}`);
+    if (detail.length > DIGEST_DETAIL_LINES) lines.push(`  …and ${detail.length - DIGEST_DETAIL_LINES} more detail lines`);
+  }
+  if (failed.length > DIGEST_CHECKS) lines.push(`- …and ${failed.length - DIGEST_CHECKS} more failing checks`);
+  for (const w of r.weakening.slice(0, DIGEST_LIST_LINES)) lines.push(`- weakened test: ${safeLine(w)}`);
+  if (r.weakening.length > DIGEST_LIST_LINES) lines.push(`- …and ${r.weakening.length - DIGEST_LIST_LINES} more weakened tests`);
+  for (const b of r.blocking.slice(0, DIGEST_LIST_LINES)) lines.push(`- ${safeLine(b)}`);
+  if (r.blocking.length > DIGEST_LIST_LINES) lines.push(`- …and ${r.blocking.length - DIGEST_LIST_LINES} more blocking problems`);
+  if (r.unattributed.length) lines.push(`Changed during the build without pb seeing an edit (not part of the change): ${r.unattributed.map(safeLine).join(", ")}.`);
+  lines.push(`Full gate report: .pi/pb/changes/${name}/gate.json — read it for the rest.`);
+  return lines.join("\n");
+}

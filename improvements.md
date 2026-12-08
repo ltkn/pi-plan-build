@@ -149,7 +149,12 @@ Suggested picking order is at the end. Nothing here is implemented yet.
   would also work but couples pb to Pi's session format — seeding is cleaner.
   **Proof:** harness two-round lock counting writer invocations and files.
 
-- [ ] **COST-7 · P2 — Uncapped injections into builder/reviser prompts**
+- [x] **COST-7 · P2 — Uncapped injections into builder/reviser prompts**
+  **Done (unified digest/index design, as approved):** `gateDigest` for all
+  builder-facing gate text (bounded, failures counted + gate.json pointer;
+  human posts keep the full report); `others` in builder prompts are a
+  compact index + findings.json pointer; reviser gets the severest ten in
+  full + index rest; `extra.*` >4000 chars warned in config notes, never cut.
   `lastGate` is full `gateReport` uncapped (`build.ts:234`; compaction caps
   4,000 at `build.ts:481`). `others` (P2s on direction) uncapped — up to 40
   whole findings (`report.ts:53–54`). Reviser's first message embeds all

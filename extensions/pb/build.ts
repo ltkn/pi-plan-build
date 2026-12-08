@@ -12,9 +12,9 @@ import { Markdown } from "@earendil-works/pi-tui";
 import { askEditor, askSelect } from "./ask.ts";
 import { type Active, type Finding, type Lock, type LockChangeRequest, type ReviewState, TEXT_LIMITS, appendLog, buildAuthority, changeDir, humanAuthority, liveElsewhere, lockedFileOf, markLiveSession, now, readActive, readGate, readLock, readReview, sha256, writeActive, writeGate, writeLock, writeReview } from "./change.ts";
 import { type Config, readConfig } from "./config.ts";
-import { type GateResult, changedCommandInputs, gatePaused, gateProgress, gateReport, gateReuseKey, gotFurther, humanOnly, runGate } from "./gate.ts";
+import { type GateResult, changedCommandInputs, gateDigest, gatePaused, gateProgress, gateReport, gateReuseKey, gotFurther, humanOnly, runGate } from "./gate.ts";
 import { progressOrWhere, refreshWhere } from "./footer.ts";
-import { capText, safeBlock, safeLine } from "./markdown.ts";
+import { safeBlock, safeLine } from "./markdown.ts";
 import { type BuildStage, builderPrompt, compactionSummary, lockNowPrompt, reviseNowPrompt } from "./prompts.ts";
 import { finalReport, findingsForBuilder, hasJudgedBaseline, notBlockingOpen, openBlocking, reviewJudged, sentOpen, sentToCheck, silenceOf, verdictOf } from "./report.ts";
 import { mergeFollowUp, runReviewer } from "./review.ts";
@@ -231,7 +231,7 @@ export function registerBuild(pi: ExtensionAPI) {
         runs: nativeRuns(ctx.cwd, lock),
         temp: scratchDir(ctx.cwd),
         sandboxed: buildSandbox(ctx.cwd, lock) !== undefined,
-        lastGate: gate.last && !gate.last.ok ? gateReport(gate.last) : undefined,
+        lastGate: gate.last && !gate.last.ok ? gateDigest(gate.last, active.name, { attempt: gate.attempts, maxAttempts: config.maxAttempts }) : undefined,
         findings: open.items,
         rest: open.rest,
         ...(others.length ? { others } : {}),
@@ -447,7 +447,7 @@ export function registerBuild(pi: ExtensionAPI) {
       const report = gateReport(result, { attempt: attempts, maxAttempts: config.maxAttempts });
       if (needsHuman.length) {
         post(pi, `**pb · ${change.name}: the gate needs you.** The build pauses: the builder can't settle this.\n\n${needsHuman.map((n) => `- ${safeLine(n)}`).join("\n")}\n\n${report}\n\nNext: put back what shouldn't have changed (\`/${cmd("undo")}\` or git), then \`/${cmd("build")}\`; with a UI, pb_done asks you what to do with a repository or test script that changed.`);
-        return text(`${report}\n\nThe gate needs the human for something the build can't change: the build pauses. Stop here.`, true);
+        return text(`${gateDigest(result, change.name, { attempt: attempts, maxAttempts: config.maxAttempts })}\n\nThe gate needs the human for something the build can't change: the build pauses. Stop here.`, true);
       }
       if (!result.ok) {
         if (gatePaused({ attempts, reds }, config.maxAttempts)) {
@@ -455,7 +455,7 @@ export function registerBuild(pi: ExtensionAPI) {
           post(pi, `**pb · ${change.name}: ${why}.** The build pauses for you.\n\n${report}\n\nNext: look at it, then \`/${cmd("build")}\` to go on, or \`/${cmd("undo")}\`.`);
           return text(`${why[0].toUpperCase()}${why.slice(1)}: the build pauses for the human. Stop here.`, true);
         }
-        return text(`${report}\n\nFix everything above, then call pb_done again.`);
+        return text(`${gateDigest(result, change.name, { attempt: attempts, maxAttempts: config.maxAttempts })}\n\nFix everything above, then call pb_done again.`);
       }
       return afterGreenGate(pi, ctx, { name: change.name, lock, brief: change.brief, config, gate: result, signal });
     },
@@ -482,7 +482,7 @@ export function registerBuild(pi: ExtensionAPI) {
       lock: change.lock,
       runs: nativeRuns(ctx.cwd, change.lock),
       changed: changed.slice(0, 200),
-      lastGate: gate.last ? capText(gateReport(gate.last), 4000) : undefined,
+      lastGate: gate.last ? gateDigest(gate.last, change.name, { attempt: gate.attempts, maxAttempts: readConfig(ctx.cwd).config.maxAttempts }) : undefined,
       pendingRequests: change.lock.requests.filter((r) => r.status === "pending").map((r) => r.path),
       stage,
       findings: owed,

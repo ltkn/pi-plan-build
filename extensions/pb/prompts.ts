@@ -158,6 +158,10 @@ export const reviserSection = (extra: string | undefined, temp: string, sandboxe
 
 /** The revision's first message: what bothers the human, and the change as it stands. */
 export function revisePrompt(o: { what: string; lock: Lock; brief: string; state: string; changed: string[]; findings: Finding[] }): string {
+  // The severest ten findings in full (what the revision discussion turns on); the rest as an index into findings.json.
+  const bySeverity = [...o.findings].sort((a, b) => PRIORITY_RANK[a.priority] - PRIORITY_RANK[b.priority] || a.id - b.id);
+  const findingsShown = bySeverity.slice(0, 10);
+  const findingsRest = bySeverity.slice(10);
   return [
     `[pb:revise] ${safeLine(o.what)}`,
     "",
@@ -180,7 +184,12 @@ export function revisePrompt(o: { what: string; lock: Lock; brief: string; state
     "",
     "## The review's open findings, by pb's id",
     "",
-    o.findings.length ? o.findings.map(findingBlock).join("\n") : "(none)",
+    ...(o.findings.length
+      ? [
+          ...findingsShown.map(findingBlock),
+          ...(findingsRest.length ? ["", ...findingsRest.map(findingLine), "", `Full text of the rest: .pi/pb/changes/${o.lock.name}/findings.json.`] : []),
+        ]
+      : ["(none)"]),
     "",
     "How to investigate:",
     INVESTIGATION,
@@ -273,6 +282,11 @@ const findingBlock = (f: Finding): string =>
     `   The reviewer: ${safeLine(f.detail)}`,
   ].join("\n");
 
+/** One finding as a single line: the index a long list is read by; the full text is in the change's findings.json. */
+const findingLine = (f: Finding): string => `${f.id}. [${f.priority} ${f.kind}]${f.file ? ` ${safeLine(f.file)}${f.line ? `:${f.line}` : ""}` : ""} — ${safeLine(f.title).slice(0, 120)}`;
+
+const PRIORITY_RANK = { P0: 0, P1: 1, P2: 2 } as const;
+
 const findingsList = (findings: Finding[], rest: number, forWhat: string): string =>
   [`${forWhat}:`, "", ...findings.map(findingBlock), ...(rest > 0 ? ["", `${rest} more open P0/P1 finding${rest === 1 ? "" : "s"} ${rest === 1 ? "is" : "are"} in pb's report, not in this pass: pb sends ${rest === 1 ? "it" : "them"} in a later pass, so fix these first — one pass at a time is what fixes well.`] : [])].join("\n");
 
@@ -335,7 +349,9 @@ export function builderPrompt(o: { lock: Lock; brief: string; runs?: Record<stri
     ? [
         "The review's other open findings, none of which blocks the change: work on one only where the human's direction names it. One about a locked test is a question about the contract: propose the change with pb_lock_change, and the human decides.",
         "",
-        ...o.others!.map(findingBlock),
+        ...o.others!.map(findingLine),
+        "",
+        `Full text of each finding: .pi/pb/changes/${o.lock.name}/findings.json — read the ones your direction names.`,
       ].join("\n")
     : "";
   return [

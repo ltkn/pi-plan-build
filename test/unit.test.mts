@@ -6,7 +6,7 @@ import * as path from "node:path";
 import { test } from "node:test";
 import { TEXT_LIMITS, buildAuthority, changeDir, forgetLiveSession, humanAuthority, liveElsewhere, markLiveSession, readActive, readGate, readLock, readReview, sha256, writeGate, writeLock, writeReview } from "../extensions/pb/change.ts";
 import { gateWorkspaceRoot } from "../extensions/pb/gate-workspace.ts";
-import { type GateResult, RED_GATES_CAP, gatePaused, gateProgress, gotFurther } from "../extensions/pb/gate.ts";
+import { type GateResult, RED_GATES_CAP, gateDigest, gatePaused, gateProgress, gotFurther } from "../extensions/pb/gate.ts";
 import { argvCommand, runCommand, shellCommand } from "../extensions/pb/command.ts";
 import { commitMessageFor, readCommitEditor, commitEditorText, FILES_MARKER } from "../extensions/pb/commit.ts";
 import { readConfig } from "../extensions/pb/config.ts";
@@ -17,7 +17,7 @@ import { describeLockedTest, lockedTestCommand, testTitles, testTitlesOf } from 
 import { costLine, currentVerdict, findingsForBuilder, verdictOf } from "../extensions/pb/report.ts";
 import { assembleDiff, parseFindings } from "../extensions/pb/review.ts";
 import reviewTools, { findingsSchema, followUpSchema, writtenTestsSchema } from "../extensions/pb/review-tools.ts";
-import { builderPrompt } from "../extensions/pb/prompts.ts";
+import { builderPrompt, revisePrompt } from "../extensions/pb/prompts.ts";
 import { cacheDirs } from "../extensions/pb/sandbox.ts";
 import { recoverPendingLock } from "../extensions/pb/plan.ts";
 import { writerSteps } from "../extensions/pb/test-writer.ts";
@@ -65,6 +65,56 @@ test("fresh runs: recordFreshRun writes pb's log and the session usage Pi counts
   recordFreshRun(pi, root, "trier", usage);
   assert.equal(recorded.length, 1, "no appendUsage without a provider and model");
   assert.equal(JSON.parse(fs.readFileSync(path.join(root, ".pi/pb/log.jsonl"), "utf8").trim().split("\n")[1]).type, "run");
+});
+
+test("gate digest: every failing check named and counted, never silently cut, and bounded", () => {
+  const detail = ["30 failing:", ...Array.from({ length: 30 }, (_, i) => `  - failure-${i} ${"x".repeat(80)}`)].join("\n");
+  const check = { repo: ".", check: "tests", command: "npm test", status: "failed", detail } as GateResult["checks"][number];
+  const gate: GateResult = {
+    at: "2026-01-01", ok: false,
+    checks: [check, { ...check, check: "locked tests" }, { ...check, check: "lint" }],
+    weakening: Array.from({ length: 20 }, (_, i) => `src/Weakened${i}.java: 12 → 3 assertions`),
+    blocking: Array.from({ length: 20 }, (_, i) => `src/module${i}.ts: a secret`),
+    notes: [], unattributed: [], snapshots: {},
+  };
+  const digest = gateDigest(gate, "order-cancel", { attempt: 2, maxAttempts: 3 });
+  assert.ok(digest.length < 9_000, `bounded (${digest.length} chars where the report is tens of thousands)`);
+  assert.match(digest, /Gate: RED — 43 problems \(2 of 3 gates without progress\)/);
+  assert.equal(digest.match(/more detail lines/g)?.length, 3, "each failing check counts its held-back lines");
+  assert.doesNotMatch(digest, /failure-29/, "the last failure line is held back, not shown");
+  assert.match(digest, /…and 10 more weakened tests/);
+  assert.match(digest, /…and 10 more blocking problems/);
+  assert.match(digest, /Full gate report: \.pi\/pb\/changes\/order-cancel\/gate\.json/, "the full report is one read away");
+  const green = gateDigest({ ...gate, ok: true, checks: [], weakening: [], blocking: [] }, "order-cancel");
+  assert.match(green, /^Gate: GREEN/);
+  assert.ok(green.length < 200, "a green digest is a line and the pointer");
+});
+
+test("builder and reviser prompts: long finding lists are an index with the full text on disk, not forty essays", () => {
+  const lock = { name: "order-cancel", title: "t", lockedAt: "", tests: [], fixtures: [], fixtureFiles: [], commandInputs: [], repos: [], others: [], changedWhilePlanning: [], passingAtLock: [], requests: [] } as unknown as Lock;
+  const findings: Finding[] = [
+    ...Array.from({ length: 39 }, (_, i) => ({ id: i + 1, priority: "P2" as const, kind: "gap" as const, file: "src/order.mjs", line: 1, title: `gap ${i + 1}`, detail: `detail-${i + 1} ${"d".repeat(3_900)}`, status: "open" as const })),
+    { id: 40, priority: "P0", kind: "bug", file: "src/order.mjs", line: 2, title: "the hole", detail: "p0-detail", status: "open" },
+  ];
+  const built = builderPrompt({ lock, brief: "b", others: findings });
+  assert.ok(built.length < 9_000, `others are indexed, not embedded (${built.length} chars)`);
+  assert.match(built, /40\. \[P0 bug\] src\/order\.mjs:2 — the hole/, "every finding is in the index by id");
+  assert.doesNotMatch(built, /p0-detail/, "no finding's detail travels in the index");
+  assert.match(built, /Full text of each finding: \.pi\/pb\/changes\/order-cancel\/findings\.json/);
+  const revised = revisePrompt({ what: "x", lock, brief: "b", state: "s", changed: [], findings });
+  assert.match(revised, /p0-detail/, "the severest finding is in full for the discussion");
+  assert.match(revised, /39\. \[P2 gap\]/, "the rest are indexed by id");
+  assert.doesNotMatch(revised, /detail-39/, "past the tenth, details stay on disk");
+  assert.match(revised, /Full text of the rest: \.pi\/pb\/changes\/order-cancel\/findings\.json/);
+});
+
+test("config: an over-long extra instruction is named, never cut", () => {
+  const root = fs.realpathSync(tempDir("pb-extra-"));
+  fs.mkdirSync(path.join(root, ".pi/pb"), { recursive: true });
+  fs.writeFileSync(path.join(root, ".pi/pb/config.json"), JSON.stringify({ extra: { plan: "x".repeat(4_001), build: "short" } }));
+  const { notes } = readConfig(root);
+  assert.ok(notes.some((n) => /extra\.plan is 4001 characters/.test(n)), notes.join("; "));
+  assert.ok(!notes.some((n) => n.includes("extra.build")), "a short extra is not named");
 });
 
 test("writer steps: the budget scales with the behaviours, floored and capped", () => {

@@ -70,6 +70,9 @@ export const DEFAULT_CONFIG: Config = {
 
 const KNOWN = new Set(Object.keys(DEFAULT_CONFIG));
 
+/** An `extra.*` longer than this is warned about (never cut): it is re-sent with every prompt of its role. */
+const EXTRA_WARN_CHARS = 4000;
+
 /**
  * Keys a released pb used that the review loop replaced. They are named to the human rather than ignored, and
  * never given a value: a config that still sets one is not an error, it is a note about a rule that no longer
@@ -159,8 +162,12 @@ export function readConfig(cwd: string): { config: Config; notes: string[] } {
   const extra: Config["extra"] = {};
   if (isRecord(r.extra)) {
     for (const [k, v] of Object.entries(r.extra)) {
-      if ((k === "plan" || k === "build" || k === "review") && typeof v === "string") extra[k] = v;
-      else notes.push(`extra.${k} is not a role pb knows (plan, build, review)`);
+      if ((k === "plan" || k === "build" || k === "review") && typeof v === "string") {
+        extra[k] = v;
+        // The human's own words are never cut, but they ride every prompt of that role: past this they are
+        // most of the prompt, which is worth a note rather than silence.
+        if (v.length > EXTRA_WARN_CHARS) notes.push(`extra.${k} is ${v.length} characters: pb appends it to every ${k === "plan" ? "planning turn" : k === "build" ? "build pass" : "reviewer run"} — consider trimming it`);
+      } else notes.push(`extra.${k} is not a role pb knows (plan, build, review)`);
     }
   }
   const lock = r.lock === undefined ? "auto" : r.lock === "auto" || r.lock === "confirm" ? r.lock : (notes.push('lock must be "auto" or "confirm"'), "auto");
