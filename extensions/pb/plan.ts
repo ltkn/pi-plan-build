@@ -14,8 +14,8 @@ import { argvCommand, commandText, outcomeOf, outputSummary, runCommand, shellCo
 import { type NativeLock, casesOfLocked, classifyLockedTest, proveLocked, redCheckCommand, runnerConfigInputs } from "./locked-tests.ts";
 import { type Config, readConfig } from "./config.ts";
 import { isTestPath } from "./diff-checks.ts";
-import { runTests } from "./gate.ts";
-import { removeGateWorkspace } from "./gate-workspace.ts";
+import { type Containment, containCommand, runTests } from "./gate.ts";
+import { gateWorkspace, removeGateWorkspace } from "./gate-workspace.ts";
 import { refreshWhere } from "./footer.ts";
 import { whereNow } from "./next.ts";
 import { packageScript } from "./manifest.ts";
@@ -26,7 +26,7 @@ import { Type } from "./schema.ts";
 import { changeRepos, cmd, dispatchAfterRun, forgetLockRequest, hasRole, lockRequested, post, requireRole, sessionOf, workspaceSiblings } from "./session.ts";
 import { lockedTestCommand, describeLockedTest, testTitlesOf } from "./test-spec.ts";
 import { cacheDirs, workingSandbox } from "./sandbox.ts";
-import { type Sandbox, Decisions, EXECUTION_TOOLS, commandCap, commandRisk, hasHiddenControl, sandboxCommand } from "./shell-rules.ts";
+import { type Sandbox, Decisions, EXECUTION_TOOLS, commandCap, commandRisk, hasHiddenControl, sandboxCommand, scrubPrefix } from "./shell-rules.ts";
 import { GRANT, askLockChange, editLocked, lockedPaths, lockedText } from "./build.ts";
 import { MAX_TEST_FILES } from "./review-tools.ts";
 import { stackCommands } from "./stack.ts";
@@ -538,33 +538,72 @@ async function testsFromWriter(
  * tests nothing new, and one that can't run is never red, whatever it would assert. Every test is run before any is
  * refused, so one call names every problem instead of one per resend. Throws when one can't run at all.
  */
-async function redCheck(config: Config, tests: LockFile[], written: Written, signal?: AbortSignal): Promise<{ passing: string[]; red: string[]; unrunnable: string[] }> {
+/**
+ * Runs each new test on its own, as the gate will — but in a private copy of the current tree, scrubbed and
+ * sandboxed, never in the real tree with pb's env: the writer was contained, and its output code escaping
+ * that containment to execute unreviewed would undo it (repo content steering the writer could otherwise
+ * read credentials or write the tree before the planner sees more than failure output). The files land in
+ * the real tree under the journal as before; only their execution moves. Verdicts and hashes are all that
+ * crosses back.
+ */
+async function redCheck(cwd: string, config: Config, tests: LockFile[], written: Written, signal?: AbortSignal): Promise<{ passing: string[]; red: string[]; unrunnable: string[] }> {
   for (const t of tests) written.write(absolutePath(t.at), t.content);
-  for (const repo of new Set(tests.map((t) => t.at.repo))) {
-    const mine = tests.filter((t) => t.at.repo === repo).map((t) => t.at.rel);
-    for (const command of stackCommands(repo.root, repo.name, config).formatFor(mine)) await runCommand(shellCommand(command), repo.root, { timeoutSec: config.gateTimeoutSec, signal });
+  const testRepos = [...new Set(tests.map((t) => t.at.repo))];
+  const everyRepo = [...new Map([...testRepos, projectRepo(cwd), ...workspaceSiblings(cwd)].map((r) => [r.name, r])).values()];
+  const snapshots: Record<string, string> = {};
+  for (const repo of everyRepo) {
+    const snapped = snapshot(repo, "pb: red check");
+    if (snapped) snapshots[repo.name] = snapped;
   }
-  written.refresh();
-
-  // Each acceptance test on its own, as the gate will run it: one that passes already tests nothing new, and
-  // one that can't run is never red, whatever it would assert. Every test is run before any is refused, so one
-  // call names every problem instead of one per resend.
-  const passing: string[] = [];
-  const unrunnable: string[] = [];
-  const red: string[] = [];
-  // Native tests run once per repository and runner, with the command pb renders, and are judged by what the
-  // runner's report attributes to each: a test whose cases all pass already tests nothing new.
-  const native = tests.filter((t) => t.native);
-  for (const key of new Set(native.map((t) => `${t.at.repo.name}\0${t.native!.runner}`))) {
-    const group = native.filter((t) => `${t.at.repo.name}\0${t.native!.runner}` === key);
-    const { repo } = group[0].at;
-    const testCommand = stackCommands(repo.root, repo.name, config).test ?? "";
-    const command = redCheckCommand(group[0].native!.runner, group.map((t) => ({ rel: t.at.rel, lock: t.native! })), testCommand);
-    if (!command) {
-      unrunnable.push(`${group.map((t) => t.shown).join(", ")}: pb can't render a command that runs only these`);
-      continue;
+  for (const repo of testRepos) if (!snapshots[repo.name]) throw new Error(`pb could not snapshot ${repo.name === PROJECT ? "the project" : repo.name} to run the red check in a copy`);
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), "pb-redcheck-home-"));
+  const workspace = gateWorkspace(
+    everyRepo.filter((r) => snapshots[r.name]).map((repo) => ({ repo, base: snapshots[repo.name] })),
+    snapshots,
+    [],
+    new Map(),
+  );
+  try {
+    const copyOf = (repo: Repo): Repo => workspace.repos.find((r) => r.repo.name === repo.name)?.repo ?? repo;
+    const sandbox = workingSandbox([...workspace.repos.map((r) => r.repo.root), ...tempRoots(), ...cacheDirs()], everyRepo.map((r) => r.root));
+    const contain: Containment = { prefix: scrubPrefix(process.env, [], home), sandbox };
+    // Formatters run in the copy too; their output crosses back only when every one of them succeeded, so
+    // a formatter that failed leaves the real files as written (and the hashes refresh pins those bytes).
+    for (const repo of testRepos) {
+      const copy = copyOf(repo);
+      const mine = tests.filter((t) => t.at.repo === repo).map((t) => t.at.rel);
+      let formatted = true;
+      for (const command of stackCommands(copy.root, repo.name, config).formatFor(mine)) {
+        const r = await runCommand(containCommand(shellCommand(command), contain), copy.root, { timeoutSec: config.gateTimeoutSec, signal });
+        if (!r.ok) formatted = false;
+      }
+      if (formatted)
+        for (const t of tests.filter((t) => t.at.repo === repo)) {
+          const from = path.join(copy.root, ...t.at.rel.split("/"));
+          if (fs.existsSync(from)) fs.writeFileSync(absolutePath(t.at), fs.readFileSync(from));
+        }
     }
-    const r = await runTests(command, repo, config.gateTimeoutSec, signal);
+    written.refresh();
+
+    // Each acceptance test on its own, as the gate will run it: one that passes already tests nothing new, and
+    // one that can't run is never red, whatever it would assert. Every test is run before any is refused, so one
+    // call names every problem instead of one per resend.
+    const passing: string[] = [];
+    const unrunnable: string[] = [];
+    const red: string[] = [];
+    // Native tests run once per repository and runner, with the command pb renders, and are judged by what the
+    // runner's report attributes to each: a test whose cases all pass already tests nothing new.
+    const native = tests.filter((t) => t.native);
+    for (const key of new Set(native.map((t) => `${t.at.repo.name}\0${t.native!.runner}`))) {
+      const group = native.filter((t) => `${t.at.repo.name}\0${t.native!.runner}` === key);
+      const { repo } = group[0].at;
+      const testCommand = stackCommands(repo.root, repo.name, config).test ?? "";
+      const command = redCheckCommand(group[0].native!.runner, group.map((t) => ({ rel: t.at.rel, lock: t.native! })), testCommand);
+      if (!command) {
+        unrunnable.push(`${group.map((t) => t.shown).join(", ")}: pb can't render a command that runs only these`);
+        continue;
+      }
+      const r = await runTests(command, copyOf(repo), config.gateTimeoutSec, signal, undefined, contain);
     if (r.result.timedOut || r.result.aborted) {
       unrunnable.push(`${group.map((t) => t.shown).join(", ")}: \`${commandText(command)}\` ${r.result.timedOut ? "timed out" : "was stopped"}, which proves nothing about the tests; make them run quickly`);
       continue;
@@ -579,7 +618,7 @@ async function redCheck(config: Config, tests: LockFile[], written: Written, sig
   }
   for (const t of tests.filter((x) => !x.native)) {
     const command = lockedTestCommand(t.at.rel)!;
-    const r = await runTests(argvCommand(command.command, command.argv), t.at.repo, config.gateTimeoutSec, signal);
+    const r = await runTests(argvCommand(command.command, command.argv), copyOf(t.at.repo), config.gateTimeoutSec, signal, undefined, contain);
     const where = t.at.repo.name === PROJECT ? "" : ` in ${t.at.repo.name}`;
     const broken = r.result.timedOut || r.result.aborted ? undefined : cannotLoad(r.result.output, t.at.rel);
     if (r.result.timedOut || r.result.aborted) unrunnable.push(`${t.shown}: \`${command.command}\`${where} ${r.result.timedOut ? "timed out" : "was stopped"}, which proves nothing about the test; make it run quickly`);
@@ -587,7 +626,11 @@ async function redCheck(config: Config, tests: LockFile[], written: Written, sig
     else if (!testsFailed(r.result, r.failures)) passing.push(t.shown);
     else red.push(`- ${t.shown}: ${outcomeOf(r.result)}\n${outputSummary(r.result.output, RED_EVIDENCE_CHARS).replace(/^/gm, "    ")}`);
   }
-  return { passing, red, unrunnable };
+    return { passing, red, unrunnable };
+  } finally {
+    workspace.cleanup();
+    fs.rmSync(home, { recursive: true, force: true });
+  }
 }
 
 /** Rounds of tests that cannot run at all after which pb stops the planner instead of buying another rewrite. */
@@ -997,7 +1040,7 @@ export function registerPlan(pi: ExtensionAPI) {
       const written = new Written(pendingLockRecord(ctx.cwd), session);
       try {
         for (const x of fixtures) for (const f of [x.source, ...x.copies]) written.write(absolutePath(f.at), f.content);
-        const { passing, red, unrunnable } = await redCheck(config, tests, written, signal);
+        const { passing, red, unrunnable } = await redCheck(ctx.cwd, config, tests, written, signal);
         refuseUnrunnable(ctx.cwd, active, session!, unrunnable, writerNote, "pb_lock");
         refuseStillPassing(ctx.cwd, active, session!, passing, "pb_lock");
 
@@ -1179,7 +1222,7 @@ export function registerPlan(pi: ExtensionAPI) {
         const brief = `${readBrief(ctx.cwd, lock.name) ?? ""}\n\n## Revision ${revision} (proposed)\n\n${decisions}`;
         const { tests, behaviourOf, note } = await testsFromWriter(pi, ctx, config, { brief, behaviours, ...(params.notes ? { notes: params.notes } : {}), fixtures: [], signal, onUpdate, parseNew: newFileParser(ctx.cwd, problems, repos), problems, tool: "pb_revise" });
         const writerNote = note ? `\nThe test writer's note: ${note}` : "";
-        const { passing, red, unrunnable } = await redCheck(config, tests, written, signal);
+        const { passing, red, unrunnable } = await redCheck(ctx.cwd, config, tests, written, signal);
         refuseUnrunnable(ctx.cwd, active, session!, unrunnable, writerNote, "pb_revise");
         refuseStillPassing(ctx.cwd, active, session!, passing, "pb_revise");
         stagedLocks.set(session!, { kind: "revision", written, name: lock.name, decisions, tests, passing, changes, trees: changeTrees(ctx.cwd, lock) });

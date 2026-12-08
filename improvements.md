@@ -737,7 +737,20 @@ Suggested picking order is at the end. Nothing here is implemented yet.
   delete, state-file forge) all refused; genuine interrupted-lock recovery
   still passes (existing tests).
 
-- [ ] **SEC-3 · P1 — Red check executes writer-written code unsandboxed in the real tree** ✓ by reading
+- [x] **SEC-3 · P1 — Red check executes writer-written code unsandboxed in the real tree** ✓ by reading
+  **Done (scoped to existing machinery, as analysed):** the red check
+  materialises a transient gate copy from snapshots taken after the
+  writer's files land under the journal, and executes there — formatters
+  included (their output crosses back only when every one succeeded,
+  before hashes are pinned) — behind `scrubPrefix` with a private HOME
+  and `workingSandbox` where the machine has one (`containCommand` in
+  gate.ts, applied in `runTests` after report wrapping so runner
+  detection/flags/NODE_OPTIONS are unchanged). Verdicts and hashes are
+  all that cross back; the real tree receives files only under the
+  journal, exactly as before. Verified needed, not over-engineering: a
+  writer-steered test previously ran unreviewed with pb's full env in
+  the working tree itself; the gate's own env exposure for the project's
+  manifest-defined commands is a separate, documented residual.
   `plan.ts:427–479,839`: writer output written to real tree, run with pb's
   full env (`command.ts:54–55`). The writer was contained (scrubbed scratch,
   sandbox); its *output code* is not. Repo content steering the writer

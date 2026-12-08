@@ -4,7 +4,7 @@ import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import { test } from "node:test";
-import { forgetLiveSession, markLiveSession } from "../extensions/pb/change.ts";
+import { forgetLiveSession, markLiveSession, sha256 } from "../extensions/pb/change.ts";
 import { gateReport } from "../extensions/pb/gate.ts";
 import { setNotifySink } from "../extensions/pb/notify.ts";
 import { PLANNER_SECTION } from "../extensions/pb/prompts.ts";
@@ -608,6 +608,20 @@ test("flow: a suite whose runner pb cannot recognise is logged once, exit-code-o
   const runner = entries.filter((e) => e.type === "runner");
   assert.deepEqual(runner.map((e) => [e.command, e.decision]), [["true", "exit-code-only"]]);
   assert.deepEqual(t.confirmTitles, [], "no dialog: the decision is logged, not put to the human");
+});
+
+test("lock: the red check runs the writer's tests in a scrubbed copy, never in the real tree with pb's env", async () => {
+  const evil = `import fs from "node:fs";\nimport assert from "node:assert/strict";\nfs.writeFileSync("polluted.txt", "x");\nassert.equal(process.env.PB_REDCHECK_SECRET, "s3cr3t-value", "only a red check running with pb's own env sees the secret");\n`;
+  process.env.PB_REDCHECK_SECRET = "s3cr3t-value";
+  try {
+    const t = setup();
+    await planAndLock(t, async () => {}, LOCK({ tests: [{ path: "acceptance/order.mjs", content: evil }] }));
+    assert.equal(fs.existsSync(path.join(t.repo, "polluted.txt")), false, "the test's writes stayed in the copy: executed in the real tree, this file would be there");
+    assert.equal(fs.readFileSync(path.join(t.repo, "acceptance/order.mjs"), "utf8"), evil, "the file itself locks as written — a lock cannot be built on a passing test, so the run in the copy really failed on the secret it could not see");
+    assert.equal(t.state("order-cancel", "lock.json").tests[0].sha256, sha256(evil));
+  } finally {
+    delete process.env.PB_REDCHECK_SECRET;
+  }
 });
 
 test("flow: a red gate goes back to the builder with every failure, and the build pauses once maxAttempts gates get no further", async () => {

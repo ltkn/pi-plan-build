@@ -15,6 +15,7 @@ import { gateWorkspace, persistentGateWorkspace } from "./gate-workspace.ts";
 import { packageScript } from "./manifest.ts";
 import { safeBlock, safeLine } from "./markdown.ts";
 import { lockedTestCommand } from "./test-spec.ts";
+import { type Sandbox, sandboxCommand, shellQuote } from "./shell-rules.ts";
 import { stackCommands } from "./stack.ts";
 import { commandInputText, proveLocked } from "./locked-tests.ts";
 import { type ReportedCase, type TestFailure, type TestReport, type TestRunner, expectsReport, failureLines, testsFailed, withReport } from "./test-reports.ts";
@@ -79,12 +80,31 @@ const readFile = (file: string) => {
   }
 };
 
+/** A shell prefix that scrubs the environment, and the OS boundary around it when the machine has one: how untrusted code runs without pb's logins. */
+export interface Containment {
+  prefix: string;
+  sandbox?: Sandbox;
+}
+
+/**
+ * A command contained: its environment assignments and argv become shell text behind the scrub prefix,
+ * inside the sandbox where there is one. For code pb has never seen run — the lock's red check, whose
+ * tests a fresh writer wrote from possibly injected repo content — this is the difference between the
+ * writer's containment ending at harvest and it ending nowhere.
+ */
+export function containCommand(command: CommandInput, contain: Containment): CommandInput {
+  const assign = Object.entries(command.env ?? {}).map(([k, v]) => `${k}=${shellQuote(v)}`).join(" ");
+  const inner = "argv" in command ? command.argv.map(shellQuote).join(" ") : command.shell;
+  const body = `${assign ? `${assign} ` : ""}${inner}`;
+  return shellCommand(contain.sandbox ? sandboxCommand(`${contain.prefix}${body}`, contain.sandbox) : `${contain.prefix}${body}`);
+}
+
 /** `evidence` binds a report to this run: pb-owned output for vitest/pytest, a strict marker for JUnit. */
-export async function runTests(command: CommandInput, repo: Repo, timeoutSec: number, signal?: AbortSignal, evidence?: { reportDir: string; markerMs: number }): Promise<{ result: CommandResult; failures?: TestFailure[]; passed?: string[]; cases?: ReportedCase[]; reported: boolean; noTests: boolean; runner?: TestRunner; unrecognised: boolean }> {
+export async function runTests(command: CommandInput, repo: Repo, timeoutSec: number, signal?: AbortSignal, evidence?: { reportDir: string; markerMs: number }, contain?: Containment): Promise<{ result: CommandResult; failures?: TestFailure[]; passed?: string[]; cases?: ReportedCase[]; reported: boolean; noTests: boolean; runner?: TestRunner; unrecognised: boolean }> {
   const report = withReport(command, repo.root, evidence?.reportDir);
   const started = evidence?.markerMs ?? Date.now() - 1000;
   try {
-    const result = await runCommand(report.command, repo.root, { timeoutSec, signal });
+    const result = await runCommand(contain ? containCommand(report.command, contain) : report.command, repo.root, { timeoutSec, signal });
     let parsed: TestReport | undefined;
     try {
       parsed = report.read(started, result.output);
