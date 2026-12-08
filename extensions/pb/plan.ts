@@ -28,12 +28,12 @@ import { lockedTestCommand, describeLockedTest, testTitlesOf } from "./test-spec
 import { cacheDirs, workingSandbox } from "./sandbox.ts";
 import { type Sandbox, Decisions, EXECUTION_TOOLS, commandCap, commandRisk, hasHiddenControl, sandboxCommand } from "./shell-rules.ts";
 import { GRANT, askLockChange, editLocked, lockedPaths, lockedText } from "./build.ts";
+import { MAX_TEST_FILES } from "./review-tools.ts";
 import { stackCommands } from "./stack.ts";
 import { writeTests } from "./test-writer.ts";
 import { cannotLoad, testsFailed } from "./test-reports.ts";
 import { type Located, type Repo, PROJECT, absolutePath, changedFiles, locate, modelPath, parseShownPath, projectRepo, repoByName, shownPath, siblingRepo, snapshot, tempRoots, treeId, writableIn } from "./workspace.ts";
 
-const MAX_TEST_FILES = 12;
 /** One behaviour the writer turns into a test: a line, not a specification. */
 const MAX_BEHAVIOUR_CHARS = 1_000;
 const MAX_FIXTURES = 6;

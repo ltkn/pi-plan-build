@@ -6,6 +6,9 @@
  * full review reports findings, a follow-up review reports one verdict per finding it was given plus anything
  * new the fixes broke. A single tool with a mode flag would have to make every field optional, so pb would be
  * guessing which question a call answered; the tool a run was given is also what its argv records.
+ *
+ * Every report terminates the run (`terminate: true`): reporting is a run's last action, so Pi stops after
+ * the batch instead of spending another full-context turn on the model's no-op reply.
  */
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { TEXT_LIMITS } from "./change.ts";
@@ -15,6 +18,11 @@ export const REPORT_TOOL = "report_findings";
 export const FOLLOW_UP_TOOL = "report_follow_up";
 export const REFEREE_TOOL = "report_ruling";
 export const WRITER_TOOL = "report_tests";
+
+/** How many findings/results one report may carry: the count pb reads and stores. The schemas state it so the model stops at it instead of writing entries pb discards. */
+export const MAX_FINDINGS = 40;
+/** How many test files one writer report may carry: the most a lock accepts. */
+export const MAX_TEST_FILES = 12;
 
 const findingSchema = Type.Object({
   priority: StringEnum(["P0", "P1", "P2"]),
@@ -26,7 +34,7 @@ const findingSchema = Type.Object({
 });
 
 export const findingsSchema = Type.Object({
-  findings: Type.Array(findingSchema),
+  findings: Type.Array(findingSchema, { maxItems: MAX_FINDINGS }),
 });
 
 export const followUpSchema = Type.Object({
@@ -36,8 +44,9 @@ export const followUpSchema = Type.Object({
       fixed: Type.Boolean({ description: "true only when the defect you described can no longer happen" }),
       why: Type.String({ maxLength: TEXT_LIMITS.followUpWhy, description: "one line: what makes it fixed, or what is still wrong" }),
     }),
+    { maxItems: MAX_FINDINGS },
   ),
-  findings: Type.Array(findingSchema, { description: "only NEW P0/P1 problems the fixes themselves introduced; empty when there are none" }),
+  findings: Type.Array(findingSchema, { maxItems: MAX_FINDINGS, description: "only NEW P0/P1 problems the fixes themselves introduced; empty when there are none" }),
 });
 
 export const rulingSchema = Type.Object({
@@ -66,7 +75,7 @@ export const writtenTestsSchema = Type.Object({
       path: Type.String({ description: "the test file you wrote, from the project root, or ../<repo>/<path> in a repository beside it" }),
       behaviour: Type.Integer({ description: "the number of the behaviour it proves, from the brief" }),
     }),
-    { description: "every test file you wrote, each one new" },
+    { maxItems: MAX_TEST_FILES, description: "every test file you wrote, each one new" },
   ),
   note: Type.Optional(Type.String({ maxLength: TEXT_LIMITS.requestReason, description: "what the planner must know: a behaviour you couldn't test as written, and why" })),
 });
@@ -78,7 +87,7 @@ export default function reviewTools(pi: ExtensionAPI) {
     description: "Report once, when every test is written and fails for the behaviour that is missing: the files and the behaviour each proves.",
     parameters: writtenTestsSchema,
     async execute(_id, params) {
-      return { content: [{ type: "text", text: `Reported ${params.tests.length} test file(s).` }], details: undefined };
+      return { content: [{ type: "text", text: `Reported ${params.tests.length} test file(s).` }], details: undefined, terminate: true };
     },
   });
 
@@ -88,7 +97,7 @@ export default function reviewTools(pi: ExtensionAPI) {
     description: "Rule once on every requested change to a locked test (repair or contract), with the human's question for each contract change.",
     parameters: rulingSchema,
     async execute(_id, params) {
-      return { content: [{ type: "text", text: `Ruled on ${params.rulings.length} request(s), ${params.questions.length} question(s) for the human.` }], details: undefined };
+      return { content: [{ type: "text", text: `Ruled on ${params.rulings.length} request(s), ${params.questions.length} question(s) for the human.` }], details: undefined, terminate: true };
     },
   });
 
@@ -98,7 +107,7 @@ export default function reviewTools(pi: ExtensionAPI) {
     description: "Report the review's findings: one call with all of them, an empty list when there are none.",
     parameters: findingsSchema,
     async execute(_id, params) {
-      return { content: [{ type: "text", text: `Recorded ${params.findings.length} finding(s).` }], details: undefined };
+      return { content: [{ type: "text", text: `Recorded ${params.findings.length} finding(s).` }], details: undefined, terminate: true };
     },
   });
 
@@ -108,7 +117,7 @@ export default function reviewTools(pi: ExtensionAPI) {
     description: "Report the follow-up review: one result per finding you were given, plus any new P0/P1 the fixes introduced.",
     parameters: followUpSchema,
     async execute(_id, params) {
-      return { content: [{ type: "text", text: `Checked ${params.results.length} finding(s), ${params.findings.length} new.` }], details: undefined };
+      return { content: [{ type: "text", text: `Checked ${params.results.length} finding(s), ${params.findings.length} new.` }], details: undefined, terminate: true };
     },
   });
 }

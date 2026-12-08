@@ -16,7 +16,7 @@ import { channelFor, clean, setNotifySink } from "../extensions/pb/notify.ts";
 import { describeLockedTest, lockedTestCommand, testTitles, testTitlesOf } from "../extensions/pb/test-spec.ts";
 import { costLine, currentVerdict, findingsForBuilder, verdictOf } from "../extensions/pb/report.ts";
 import { parseFindings } from "../extensions/pb/review.ts";
-import { findingsSchema, followUpSchema } from "../extensions/pb/review-tools.ts";
+import reviewTools, { findingsSchema, followUpSchema, writtenTestsSchema } from "../extensions/pb/review-tools.ts";
 import { builderPrompt } from "../extensions/pb/prompts.ts";
 import { cacheDirs } from "../extensions/pb/sandbox.ts";
 import { recoverPendingLock } from "../extensions/pb/plan.ts";
@@ -336,13 +336,34 @@ test("shell rules: a variable in a write target is read from the command's envir
   assert.equal(risk('touch "$HOME/x"', { env: { HOME: "/scratch/home" } }), undefined, "pb_try's private home is its own");
 });
 
-test("review: the report tools state the bounds the review is stored with, and a long finding reaches the builder whole", () => {
+test("review: the report tools state the bounds the review is stored with, and a long finding reaches the builder whole", async () => {
   const maxLength = (schema: unknown) => (schema as { maxLength?: number }).maxLength;
+  const maxItems = (schema: unknown) => (schema as { maxItems?: number }).maxItems;
   const finding = findingsSchema.properties.findings.items.properties;
   assert.equal(maxLength(finding.title), TEXT_LIMITS.findingTitle);
   assert.equal(maxLength(finding.detail), TEXT_LIMITS.findingDetail);
   assert.equal(maxLength(finding.file), TEXT_LIMITS.findingFile);
   assert.equal(maxLength(followUpSchema.properties.results.items.properties.why), TEXT_LIMITS.followUpWhy);
+  // The list bounds are stated to the model before it writes: no output tokens spent on entries pb discards.
+  assert.equal(maxItems(findingsSchema.properties.findings), 40);
+  assert.equal(maxItems(followUpSchema.properties.results), 40);
+  assert.equal(maxItems(followUpSchema.properties.findings), 40);
+  assert.equal(maxItems(writtenTestsSchema.properties.tests), 12);
+  // Reporting is a fresh run's last action: every report tool ends the run instead of buying a no-op turn.
+  type ReportDef = { name: string; execute: (id: string, params: Record<string, unknown>) => Promise<{ terminate?: boolean }> };
+  const registered: ReportDef[] = [];
+  reviewTools({ registerTool: (def: ReportDef) => { registered.push(def); } } as unknown as Parameters<typeof reviewTools>[0]);
+  const calls: [string, Record<string, unknown>][] = [
+    ["report_tests", { tests: [{ path: "a.mjs", behaviour: 1 }] }],
+    ["report_ruling", { rulings: [], questions: [] }],
+    ["report_findings", { findings: [] }],
+    ["report_follow_up", { results: [], findings: [] }],
+  ];
+  for (const [name, params] of calls) {
+    const def = registered.find((d) => d.name === name);
+    assert.ok(def, `${name} is registered`);
+    assert.equal((await def.execute("t", params)).terminate, true, `${name} ends its run`);
+  }
   const detail = `${"Evidence. ".repeat(300)}The fix: check the order's status first.`;
   const [parsed] = parseFindings({ findings: [{ priority: "P1", kind: "bug", title: "cancel accepts a shipped order", detail }] }) ?? [];
   assert.equal(parsed?.detail, detail, "kept whole within the bound");

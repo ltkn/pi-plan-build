@@ -21,7 +21,7 @@ import { type GateRepo, type GateResult, gateJudgesTree, gateReport, runGate } f
 import { capText, safeLine, scrubSecrets } from "./markdown.ts";
 import { FOLLOW_UP_SYSTEM, REVIEW_PROMPT, REVIEWER_SYSTEM, followUpBrief, reviewBrief, reviewFinalTurn } from "./prompts.ts";
 import { finalReport, findingsReport, openBlocking, silenceOf, verdictOf } from "./report.ts";
-import { FOLLOW_UP_TOOL, REPORT_TOOL } from "./review-tools.ts";
+import { FOLLOW_UP_TOOL, MAX_FINDINGS, REPORT_TOOL } from "./review-tools.ts";
 import { runFresh } from "./runner.ts";
 import { activeChange, changeRepos, cmd, post, sessionOf, workspaceSiblings } from "./session.ts";
 import { commitTree, diffText, head, projectRepo, snapshot, treeId } from "./workspace.ts";
@@ -33,7 +33,6 @@ const REFERENCE_DIFF_CHARS = 60_000;
 const REVIEW_IDLE_MS = 15 * 60 * 1000;
 /** Tool calls allowed after the steering turn, enough to report and nothing else. */
 const REVIEW_FINAL_GRACE = 3;
-const MAX_FINDINGS = 40;
 /** A follow-up review reads a diff it is told the shape of, so it needs a fraction of the full pass's budget. */
 const FOLLOW_UP_REVIEW_STEPS = 20;
 const RANK = { P0: 0, P1: 1, P2: 2 } as const;

@@ -41,7 +41,12 @@ Suggested picking order is at the end. Nothing here is implemented yet.
   **Proof:** a test that renders argv for a fresh run and asserts the four
   flags; spot-check token counts before/after on a real run.
 
-- [ ] **COST-2 · P1 — Report tools don't `terminate`; schemas have no `maxItems`** ✓
+- [x] **COST-2 · P1 — Report tools don't `terminate`; schemas have no `maxItems`** ✓
+  **Done:** `terminate: true` on all four report tools; `maxItems` 40
+  (findings/results) / 12 (writer tests) in schemas, single-sourced as
+  `MAX_FINDINGS`/`MAX_TEST_FILES` in `review-tools.ts` (review.ts/plan.ts
+  import them). Caps kept aligned with enforcement rather than raised:
+  a higher schema bound alone would bill output pb then discards.
   `review-tools.ts:82–113` returns plain text. Pi's `AgentToolResult.terminate`
   ("stop after this tool batch") is exactly for the report-then-stop shape pb
   already uses in main-session tools (`build.ts:81`). Without it every fresh
