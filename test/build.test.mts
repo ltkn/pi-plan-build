@@ -6,7 +6,7 @@ import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import { afterEach, test } from "node:test";
-import { type Finding, type Lock, TEXT_LIMITS, markLiveSession, forgetLiveSession } from "../extensions/pb/change.ts";
+import { type Finding, type Lock, TEXT_LIMITS, markLiveSession, forgetLiveSession, sha256 } from "../extensions/pb/change.ts";
 import { CANCEL_IMPLEMENTATION, LOCK, ORDER_TEST, planAndLock, setup, sh, type ToolResult, withoutSandbox } from "./harness.mts";
 import { anotherPass } from "../extensions/pb/build.ts";
 import { gateWorkspaceRoot } from "../extensions/pb/gate-workspace.ts";
@@ -583,6 +583,24 @@ test("gate needs you: without a sandbox, the human adds the changed repository t
   assert.ok(web, "the sibling is part of the change now");
   assert.equal(sh(t.sibling, `git diff --name-only ${web.base}`).trim(), "src/view.mjs", "what changed since the lock is the change's");
 }));
+
+test("gate needs you: a changed runner config that deselects tests is the human's to accept", async () => {
+  process.env.MOCK_REVIEW = "[]";
+  const fakeJest = `#!/usr/bin/env node\nimport fs from "node:fs";\nconst out = process.argv.find((a) => a.startsWith("--outputFile="))?.split("=")[1];\nif (out) fs.writeFileSync(out, JSON.stringify({ testResults: [{ name: process.cwd() + "/src/fake.test.mjs", assertionResults: [{ fullName: "works", status: "passed" }] }] }));\n`;
+  const pkg = (jest: unknown) => JSON.stringify({ scripts: { test: "./fakebin/jest" }, jest });
+  const t = setup({ files: { "package.json": pkg({}), "fakebin/jest": fakeJest }, config: { commands: { ".": { format: null, build: null, test: "auto", lint: null, analyzers: [] } } } });
+  t.answers.select.push("Accept the new jest config");
+  await planAndLock(t, async (text, tool) => {
+    if (!text.startsWith("[pb:build")) return;
+    await tool("bash", { command: "chmod +x fakebin/jest" });
+    t.write("package.json", pkg({ testPathIgnorePatterns: ["src/bad"] }));
+    await tool("write", { path: "src/order.mjs", content: CANCEL_IMPLEMENTATION });
+    await tool("pb_done", {});
+  });
+  assert.match(t.selectTitles[0], /package\.json's jest config changed/);
+  assert.equal(t.state("order-cancel", "gate.json").last.ok, true, "accepted at the dialog, the gate runs green under the new config");
+  assert.equal(t.state("order-cancel", "lock.json").commandInputs.find((c: { part?: string }) => c.part === "jest").sha256, sha256(JSON.stringify({ testPathIgnorePatterns: ["src/bad"] })), "and the lock now holds the accepted config");
+});
 
 test("gate needs you: a changed test script is the human's to accept, never the builder's to retry", async () => {
   process.env.MOCK_REVIEW = "[]";

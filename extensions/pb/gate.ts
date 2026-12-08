@@ -16,7 +16,7 @@ import { packageScript } from "./manifest.ts";
 import { safeBlock, safeLine } from "./markdown.ts";
 import { lockedTestCommand } from "./test-spec.ts";
 import { stackCommands } from "./stack.ts";
-import { proveLocked } from "./locked-tests.ts";
+import { commandInputText, proveLocked } from "./locked-tests.ts";
 import { type ReportedCase, type TestFailure, type TestReport, type TestRunner, expectsReport, failureLines, testsFailed, withReport } from "./test-reports.ts";
 import { type Repo, absolutePath, changedFiles, parseShownPath, relOfShown, repoByName, repoOfShown, shownPath, snapshot, treesUnchanged, treeId } from "./workspace.ts";
 
@@ -107,13 +107,22 @@ export async function runTests(command: CommandInput, repo: Repo, timeoutSec: nu
   }
 }
 
-/** The command inputs (a package's test script) that no longer hold what was locked, with their bytes' hash now. */
-export function changedCommandInputs(cwd: string, lock: Lock, repoName?: string): { path: string; sha256?: string }[] {
-  return lock.commandInputs.filter((f) => repoName === undefined || repoOfShown(f.path) === repoName).flatMap((f) => {
+/**
+ * The command inputs (a package's test script, a runner's deselection config) that no longer hold what was
+ * locked, with their bytes' hash now. A script that vanished has no hash to accept — settling skips it and
+ * the lock check stays red — while a config part always hashes, empty when its file is gone.
+ */
+export function changedCommandInputs(cwd: string, lock: Lock, repoName?: string): { path: string; sha256?: string; script?: string; part?: string }[] {
+  return lock.commandInputs.filter((f) => repoName === undefined || repoOfShown(f.path) === repoName).flatMap((f): { path: string; sha256?: string; script?: string; part?: string }[] => {
     const repo = repoByName(cwd, repoOfShown(f.path));
+    if (f.part) {
+      if (!repo) return [{ path: f.path, part: f.part }];
+      const hash = sha256(commandInputText(repo.root, relOfShown(f.path), f.part));
+      return hash === f.sha256 ? [] : [{ path: f.path, sha256: hash, part: f.part }];
+    }
     const script = repo && path.basename(f.path) === "package.json" ? packageScript(repo.root, f.script ?? "test") : undefined;
     if (script !== undefined && sha256(script) === f.sha256) return [];
-    return [{ path: f.path, ...(script === undefined ? {} : { sha256: sha256(script) }) }];
+    return [{ path: f.path, ...(script === undefined ? {} : { sha256: sha256(script) }), ...(f.script ? { script: f.script } : {}) }];
   });
 }
 

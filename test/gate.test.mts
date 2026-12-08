@@ -4,7 +4,8 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 import { test } from "node:test";
 import { DEFAULT_CONFIG, type Config } from "../extensions/pb/config.ts";
-import { gateReport, runGate } from "../extensions/pb/gate.ts";
+import { gateReport, humanOnly, runGate } from "../extensions/pb/gate.ts";
+import { runnerConfigInputs } from "../extensions/pb/locked-tests.ts";
 import { enterLease, gateWorkspaceRoot, persistentGateWorkspace, releaseLease, removeGateWorkspace, removeStaleGateWorkspaces, settleLease } from "../extensions/pb/gate-workspace.ts";
 import { type Repo, projectRepo, snapshot } from "../extensions/pb/workspace.ts";
 import { type Lock, sha256 } from "../extensions/pb/change.ts";
@@ -138,6 +139,30 @@ test("gate: a runner that exits 0 but ran no tests is red", async () => {
     assert.equal(result.ok, false, command);
     assert.match(gateReport(result), /the test command ran no tests/);
   }
+});
+
+test("gate: editing the runner config to deselect a pre-existing test is red until the human accepts it", async () => {
+  const fakeJest = `#!/usr/bin/env node\nimport fs from "node:fs";\nconst out = process.argv.find((a) => a.startsWith("--outputFile="))?.split("=")[1];\nif (out) fs.writeFileSync(out, JSON.stringify({ testResults: [{ name: process.cwd() + "/src/fake.test.mjs", assertionResults: [{ fullName: "works", status: "passed" }] }] }));\n`;
+  const pkg = (jest: unknown) => JSON.stringify({ scripts: { test: "./fakebin/jest" }, jest });
+  const r = repoWith({ "src/a.mjs": "a\n", "package.json": pkg({}), "fakebin/jest": fakeJest });
+  fs.chmodSync(path.join(r.root, "fakebin/jest"), 0o755);
+  const lockWith = (jestText: string): Lock => ({
+    name: "x", title: "x", lockedAt: "", tests: [], fixtures: [], fixtureFiles: [],
+    commandInputs: [
+      { path: "package.json", sha256: sha256("./fakebin/jest"), script: "test" },
+      ...runnerConfigInputs(r.root, "jest").map((c) => ({ path: c.rel, sha256: c.part === "jest" ? sha256(jestText) : sha256(c.text), ...(c.part ? { part: c.part } : {}) })),
+    ],
+    repos: [{ name: ".", base: r.base }], others: [], changedWhilePlanning: [], passingAtLock: [], requests: [],
+  });
+  const run = (lock: Lock) => runGate({ cwd: r.root, config: config({ test: "npm test" }), repos: [{ repo: r.repo, base: r.base }], lock, format: false });
+  r.write("src/a.mjs", "b\n");
+  assert.equal((await run(lockWith("{}"))).ok, true, "the locked config, the suite runs");
+  r.write("package.json", pkg({ testPathIgnorePatterns: ["**/bad/**"] }));
+  const deselected = await run(lockWith("{}"));
+  assert.equal(deselected.ok, false, "the suite itself still exits 0: only the locked config sees the deselection");
+  assert.match(gateReport(deselected), /lock: changed or missing: package\.json/);
+  assert.ok(humanOnly(deselected).some((h) => h.includes("package.json")), "and it is put to the human, never spent as a builder retry");
+  assert.equal((await run(lockWith('{"testPathIgnorePatterns":["**/bad/**"]}'))).ok, true, "once accepted, the new config is the lock's");
 });
 
 test("gate: a malformed test report can't abort the gate", async () => {

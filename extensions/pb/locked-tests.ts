@@ -12,7 +12,7 @@
 import * as path from "node:path";
 import { type CommandInput, argvCommand, commandText, shellCommand } from "./command.ts";
 import { countTestCases, hasSkippedCase } from "./diff-checks.ts";
-import { packageScript } from "./manifest.ts";
+import { packageScript, readJsonManifest, readManifest } from "./manifest.ts";
 import { type ReportedCase, type TestFailure, type TestReport, type TestRunner, failureLines, runnerOf, testScriptName } from "./test-reports.ts";
 import { type Repo, tryGit } from "./workspace.ts";
 
@@ -52,6 +52,138 @@ const nodeTestGlobs = (root: string, testCommand: string): string[] => {
   const after = /\bnode\b[^&|;]*?\s--test\b([^&|;]*)/.exec(script)?.[1] ?? "";
   return [...after.matchAll(/"([^"]+)"|'([^']+)'|(\S+)/g)].map((m) => m[1] ?? m[2] ?? m[3]).filter((w) => !w.startsWith("-"));
 };
+
+/**
+ * The runner-config inputs a suite's runner is decided by, beside its test script: the files and subtrees
+ * that can deselect pre-existing tests without touching a test file (a vitest `exclude`, a surefire
+ * `<excludes>`, pytest `addopts`, cargo `autotests`). Locked at lock like the script — an absent candidate
+ * hashes as empty, so creating one mid-build is a change too — and settled by the human like the script.
+ * Where a whole manifest would false-positive on a legitimate dependency edit, only the relevant subtree
+ * or section is hashed; the extraction is textual and admits it can be evaded by indirection, which the
+ * suite-count baseline (deferred) would close.
+ */
+export interface RunnerConfigInput {
+  /** repository-relative path of the candidate file */
+  rel: string;
+  /** "file" whole file, a package.json key ("jest"/"vitest"), an ini section header, or a named extraction ("cargo-test", "maven-test", "vite-test") */
+  part?: string;
+  /** the text the hash holds: "" when the candidate is absent */
+  text: string;
+}
+
+const CONFIG_EXTS = ["ts", "mts", "cts", "js", "mjs", "cjs", "json"] as const;
+
+/** An ini-style section's lines, header to next header: pytest's config in pytest.ini, setup.cfg, pyproject.toml and tox.ini all read this way. */
+const iniSection = (text: string, section: string): string => {
+  const header = new RegExp(`^\\s*\\[${section.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}\\]\\s*(?:#.*|;.*)?$`);
+  const lines: string[] = [];
+  let inside = false;
+  for (const line of text.split("\n")) {
+    if (/^\s*\[/.test(line)) {
+      if (inside) break;
+      inside = header.test(line);
+      continue;
+    }
+    if (inside) lines.push(line);
+  }
+  return lines.join("\n");
+};
+
+/** Cargo's test-target decisions: the `autotests`/`harness`/`test` keys of the package sections and every `[[test]]` block verbatim. */
+const cargoTestText = (text: string): string => {
+  const out: string[] = [];
+  let section = "";
+  for (const line of text.split("\n")) {
+    const h = /^\s*\[{1,2}\s*([^\]]+?)\s*\]{1,2}\s*(?:#.*)?$/.exec(line);
+    if (h) {
+      section = h[1].trim();
+      if (section === "test") out.push(line);
+      continue;
+    }
+    if (section === "test") out.push(line);
+    else if (["package", "workspace.package", "lib"].includes(section) && /^\s*(?:autotests|harness|test)\s*=/.test(line)) out.push(line);
+  }
+  return out.join("\n");
+};
+
+/** Maven's test decisions: the surefire/failsafe plugin blocks and the skip/failure-ignore properties, nothing about dependencies. */
+const mavenTestText = (text: string): string => {
+  const blocks = [...text.matchAll(/<plugin>[\s\S]*?<\/plugin>/g)].map((m) => m[0]).filter((b) => /maven-(?:surefire|failsafe)-plugin/.test(b));
+  const props = [...text.matchAll(/<(maven\.test\.skip|skipTests|skipITs|testFailureIgnore|failIfNoTests)\s*>([^<]*)<\/\1>/g)].map((m) => `${m[1]}=${m[2]}`);
+  return [...blocks, ...props].join("\n");
+};
+
+/** The `test: {…}` block of a vite.config, brace-balanced from its first `test:` key: the rest of the file is the dev server's business. */
+const viteTestBlock = (text: string): string => {
+  const start = /\btest\s*:\s*\{/.exec(text);
+  if (!start) return "";
+  let depth = 0;
+  for (let i = start.index + start[0].length - 1; i < text.length; i++) {
+    if (text[i] === "{") depth++;
+    else if (text[i] === "}" && --depth === 0) return text.slice(start.index, i + 1);
+  }
+  return text.slice(start.index);
+};
+
+/** A package.json config key's JSON text, "" when the key (or manifest) is absent. */
+const jsonKeyText = (root: string, rel: string, key: string): string => {
+  const pkg = readJsonManifest(path.dirname(path.join(root, rel)), path.basename(rel)) as Record<string, unknown> | undefined;
+  const value = pkg?.[key];
+  return value === undefined ? "" : JSON.stringify(value);
+};
+
+/** The text of one runner-config input as it stands now: whole file, package.json subtree, or the section/block its `part` names. */
+export function commandInputText(root: string, rel: string, part?: string): string {
+  if (part === "jest" || part === "vitest") return jsonKeyText(root, rel, part);
+  const text = readManifest(path.join(root, rel)) ?? "";
+  if (!part || part === "file") return text;
+  switch (part) {
+    case "cargo-test":
+      return cargoTestText(text);
+    case "maven-test":
+      return mavenTestText(text);
+    case "vite-test":
+      return viteTestBlock(text);
+    default:
+      return iniSection(text, part);
+  }
+}
+
+/** Every file that could carry this runner's deselection config, locked whether it exists yet or not. Gradle has no subtree to hash, so its build file is hashed whole: a dependency edit there is one accept dialog, in exchange for no invisible filter. */
+export function runnerConfigInputs(root: string, runner: TestRunner): RunnerConfigInput[] {
+  const candidates: { rel: string; part?: string }[] = [];
+  const add = (rel: string, part?: string) => candidates.push({ rel, part });
+  switch (runner) {
+    case "vitest":
+      for (const e of CONFIG_EXTS) add(`vitest.config.${e}`, "file");
+      for (const e of CONFIG_EXTS) if (e !== "json") add(`vite.config.${e}`, "vite-test");
+      add("package.json", "vitest");
+      break;
+    case "jest":
+      add("package.json", "jest");
+      for (const e of CONFIG_EXTS) add(`jest.config.${e}`, "file");
+      break;
+    case "pytest":
+      add("pytest.ini", "pytest");
+      add("tox.ini", "pytest");
+      add("setup.cfg", "tool:pytest");
+      add("pyproject.toml", "tool.pytest.ini_options");
+      break;
+    case "cargo":
+      add("Cargo.toml", "cargo-test");
+      break;
+    case "maven":
+      add("pom.xml", "maven-test");
+      break;
+    case "gradle":
+      add("build.gradle", "file");
+      add("build.gradle.kts", "file");
+      break;
+    case "node-test":
+      break; // the script hash already holds its globs
+  }
+  return candidates.map((c) => ({ ...c, text: commandInputText(root, c.rel, c.part) }));
+}
 
 export type Classified = { kind: "node" } | { kind: "native"; lock: NativeLock } | { kind: "refused"; reason: string };
 

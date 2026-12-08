@@ -295,7 +295,20 @@ Suggested picking order is at the end. Nothing here is implemented yet.
   as plain and logged nowhere. `python -m pytest`/`uv run pytest` now
   classify native as the gate already expected.
 
-- [ ] **GATE-2 · P1 — Pre-existing tests deselectable via runner config (false green)** ✓ mechanism
+- [x] **GATE-2 · P1 — Pre-existing tests deselectable via runner config (false green)** ✓ mechanism
+  **Done (option A, as approved):** `runnerConfigInputs` (locked-tests.ts)
+  records per detected runner, beside the script hash: whole config files
+  (vitest/jest configs, Gradle build files), package.json `jest`/`vitest`
+  JSON subtrees, ini sections (pytest), cargo `[[test]]`/`autotests` text,
+  Maven surefire/failsafe blocks + skip properties, vite.config `test:`
+  block. Absent candidates hash as empty, so creating one mid-build trips
+  too. Dependency edits outside the hashed part do not trip (proven per
+  ecosystem); Gradle is whole-file by necessity. Settled through the
+  existing flow with the dialog generalised ("Accept the new jest
+  config", matched by path+part+script). Verified false green first
+  (real cargo: `autotests=false` + one `[[test]]` → gate green with the
+  failing file untouched), then red after. Suite-count baseline deferred
+  unless a leak shows.
   `weakening()` compares test-file contents only (`diff-checks.ts:43–66`);
   lock hashes only the npm test *script string* (`plan.ts:830–835`). Editing
   `vitest.config`, Jest config in `package.json`, surefire `<excludes>`,

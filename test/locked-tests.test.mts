@@ -8,7 +8,8 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 import { test } from "node:test";
 import { commandText, shellCommand } from "../extensions/pb/command.ts";
-import { type NativeLock, classifyLockedTest, proveLocked, redCheckCommand } from "../extensions/pb/locked-tests.ts";
+import { sha256 } from "../extensions/pb/change.ts";
+import { type NativeLock, classifyLockedTest, commandInputText, proveLocked, redCheckCommand, runnerConfigInputs } from "../extensions/pb/locked-tests.ts";
 import { parseCargoTest, parseVitestJson, type TestReport, withReport } from "../extensions/pb/test-reports.ts";
 import { CANCEL_IMPLEMENTATION, lockAndConfirm, LOCK, setup, sh } from "./harness.mts";
 import { testWriterSystem } from "../extensions/pb/prompts.ts";
@@ -46,6 +47,57 @@ test("locked tests: a file named like the project's tests becomes one of them wh
   assert.deepEqual(classify("tests/vitest/a.test.mjs", 'test("a", () => {});\n', "npm test", nodeTestInVitestDir), { kind: "native", lock: { runner: "node-test", cases: 1 } }, "a vitest/ folder does not make node --test into vitest");
   const pytest = repoWith({ "pyproject.toml": "" });
   assert.deepEqual(classify("tests/test_order.py", "def test_a():\n    pass\n", "python -m pytest -q", pytest), { kind: "native", lock: { runner: "pytest", cases: 1 } }, "python -m pytest is pytest at lock as it is at the gate");
+});
+
+test("locked tests: runner-config inputs hash the deselection surface, not the manifest around it", () => {
+  const hash = (root: string, rel: string, part?: string) => sha256(commandInputText(root, rel, part));
+  const rewrite = (root: string, rel: string, content: string) => fs.writeFileSync(path.join(root, rel), content);
+
+  const cargo = repoWith({
+    "Cargo.toml": '[package]\nname = "o"\nversion = "0.1"\n\n[dependencies]\nserde = "1"\n\n[[test]]\nname = "good"\npath = "tests/good.rs"\n',
+  });
+  const cargoAtLock = hash(cargo.root, "Cargo.toml", "cargo-test");
+  rewrite(cargo.root, "Cargo.toml", '[package]\nname = "o"\nversion = "0.2"\n\n[dependencies]\nserde = "2"\n\n[[test]]\nname = "good"\npath = "tests/good.rs"\n');
+  assert.equal(hash(cargo.root, "Cargo.toml", "cargo-test"), cargoAtLock, "a dependency edit is not a runner-config change");
+  rewrite(cargo.root, "Cargo.toml", '[package]\nname = "o"\nversion = "0.2"\nautotests = false\n\n[dependencies]\nserde = "2"\n\n[[test]]\nname = "good"\npath = "tests/good.rs"\n');
+  assert.notEqual(hash(cargo.root, "Cargo.toml", "cargo-test"), cargoAtLock, "autotests=false deselects the rest");
+
+  const py = repoWith({ "pyproject.toml": '[project]\nname = "x"\nversion = "1"\n\n[tool.pytest.ini_options]\naddopts = ""\n' });
+  const pyAtLock = hash(py.root, "pyproject.toml", "tool.pytest.ini_options");
+  rewrite(py.root, "pyproject.toml", '[project]\nname = "x"\nversion = "2"\n\n[tool.pytest.ini_options]\naddopts = ""\n');
+  assert.equal(hash(py.root, "pyproject.toml", "tool.pytest.ini_options"), pyAtLock, "a version bump is not a runner-config change");
+  rewrite(py.root, "pyproject.toml", '[project]\nname = "x"\nversion = "2"\n\n[tool.pytest.ini_options]\naddopts = "-k not bad"\n');
+  assert.notEqual(hash(py.root, "pyproject.toml", "tool.pytest.ini_options"), pyAtLock, "addopts can deselect");
+
+  const js = repoWith({ "package.json": JSON.stringify({ scripts: { test: "jest" }, jest: {}, dependencies: { x: "1" } }) });
+  const jestAtLock = hash(js.root, "package.json", "jest");
+  rewrite(js.root, "package.json", JSON.stringify({ scripts: { test: "jest" }, jest: {}, dependencies: { x: "2" } }));
+  assert.equal(hash(js.root, "package.json", "jest"), jestAtLock, "a dependency edit leaves the jest subtree alone");
+  rewrite(js.root, "package.json", JSON.stringify({ scripts: { test: "jest" }, jest: { testPathIgnorePatterns: ["bad"] }, dependencies: { x: "2" } }));
+  assert.notEqual(hash(js.root, "package.json", "jest"), jestAtLock, "testPathIgnorePatterns can deselect");
+
+  const maven = repoWith({
+    "pom.xml": "<project><dependencies><dependency><version>1</version></dependency></dependencies><build><plugins><plugin><artifactId>maven-surefire-plugin</artifactId></plugin></plugins></build></project>",
+  });
+  const mavenAtLock = hash(maven.root, "pom.xml", "maven-test");
+  rewrite(maven.root, "pom.xml", "<project><dependencies><dependency><version>2</version></dependency></dependencies><build><plugins><plugin><artifactId>maven-surefire-plugin</artifactId></plugin></plugins></build></project>");
+  assert.equal(hash(maven.root, "pom.xml", "maven-test"), mavenAtLock, "a dependency version is not surefire config");
+  rewrite(maven.root, "pom.xml", "<project><dependencies><dependency><version>2</version></dependency></dependencies><build><plugins><plugin><artifactId>maven-surefire-plugin</artifactId><configuration><excludes><exclude>**/Bad*</exclude></excludes></configuration></plugin></plugins></build></project>");
+  assert.notEqual(hash(maven.root, "pom.xml", "maven-test"), mavenAtLock, "an excludes block can deselect");
+
+  const vite = repoWith({ "vite.config.ts": 'export default { test: { exclude: [] }, server: { port: 3 } };\n' });
+  const viteAtLock = hash(vite.root, "vite.config.ts", "vite-test");
+  rewrite(vite.root, "vite.config.ts", 'export default { test: { exclude: [] }, server: { port: 4 } };\n');
+  assert.equal(hash(vite.root, "vite.config.ts", "vite-test"), viteAtLock, "the dev server's port is not vitest config");
+  rewrite(vite.root, "vite.config.ts", 'export default { test: { exclude: ["**/bad/**"] }, server: { port: 4 } };\n');
+  assert.notEqual(hash(vite.root, "vite.config.ts", "vite-test"), viteAtLock, "the test block can deselect");
+
+  const gradle = repoWith({ "build.gradle.kts": 'dependencies { implementation("x:1") }\n' });
+  const gradleAtLock = hash(gradle.root, "build.gradle.kts", "file");
+  rewrite(gradle.root, "build.gradle.kts", 'dependencies { implementation("x:2") }\n');
+  assert.notEqual(hash(gradle.root, "build.gradle.kts", "file"), gradleAtLock, "gradle hashes whole: no subtree separates its filters from its dependencies");
+
+  assert.ok(runnerConfigInputs(cargo.root, "vitest").some((c) => c.rel === "vitest.config.ts" && c.text === ""), "an absent config is an input too: creating one mid-build is a change");
 });
 
 test("locked tests: a test the project's suite would not run, or could not be attributed, is refused at lock with what to write instead", () => {

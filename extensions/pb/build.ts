@@ -644,13 +644,27 @@ export function anotherPass(before: Finding[], after: Finding[], lock: Lock, pas
 
 const LEAVE_OUT = "Leave it out of the change: accept its new state";
 const ADD_TO_CHANGE = "Add it to the change";
-const ACCEPT_SCRIPT = "Accept the new test script";
 const PAUSE = "Pause the build";
+
+/** What a changed command input is called in the dialog that settles it: the test script, or the runner config that decides which pre-existing tests the suite runs. */
+const inputWhat = (input: { script?: string; part?: string }): string =>
+  input.script
+    ? "test script"
+    : input.part === "jest"
+      ? "jest config"
+      : input.part === "vitest" || input.part === "vite-test"
+        ? "vitest config"
+        : input.part === "cargo-test"
+          ? "cargo test config"
+          : input.part === "maven-test"
+            ? "maven test config"
+            : "runner config";
 
 /**
  * The human decides what the builder may not: a repository outside the change that changed (accept its new state
- * as not part of the change, or make it part of the change from its state at the lock), and a locked test script
- * that changed (accept it). The lock that results, or the same lock when nothing was accepted; a locked file that
+ * as not part of the change, or make it part of the change from its state at the lock), and a locked command
+ * input that changed — the test script, or the runner config that can deselect pre-existing tests — (accept it).
+ * The lock that results, or the same lock when nothing was accepted; a locked file that
  * changed is never settled here, only put back or granted through pb_lock_change.
  */
 async function settleWithHuman(ctx: ExtensionContext, lock: Lock, result: GateResult): Promise<Lock> {
@@ -671,8 +685,11 @@ async function settleWithHuman(ctx: ExtensionContext, lock: Lock, result: GateRe
   }
   for (const input of changedCommandInputs(ctx.cwd, next)) {
     if (!input.sha256) continue;
-    const choice = await askSelect(ctx, { title: `${safeLine(input.path)}'s test script changed during the build of ${lock.name}. It decides what the gate's suite runs, so it was locked.`, options: [ACCEPT_SCRIPT, PAUSE], body: `asks about a changed test script in ${lock.name}`, change: lock.name });
-    if (choice === ACCEPT_SCRIPT) next = { ...next, commandInputs: next.commandInputs.map((f) => (f.path === input.path ? { ...f, sha256: input.sha256! } : f)) };
+    const what = inputWhat(input);
+    const accept = `Accept the new ${what}`;
+    const choice = await askSelect(ctx, { title: `${safeLine(input.path)}'s ${what} changed during the build of ${lock.name}. It decides what the gate's suite runs, so it was locked.`, options: [accept, PAUSE], body: `asks about a changed ${what} in ${lock.name}`, change: lock.name });
+    if (choice === accept)
+      next = { ...next, commandInputs: next.commandInputs.map((f) => (f.path === input.path && f.part === input.part && f.script === input.script ? { ...f, sha256: input.sha256! } : f)) };
   }
   return next;
 }

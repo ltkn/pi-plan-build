@@ -28,6 +28,8 @@ export interface LockedFile {
   sha256: string;
   /** command inputs only: the package script whose text the hash holds, when the test command runs one by a name other than "test" */
   script?: string;
+  /** runner-config inputs only: which part of the file the hash holds ("file" whole, a package.json key, a manifest section), so editing it to deselect pre-existing tests is the human's to accept */
+  part?: string;
 }
 
 /** A locked acceptance test: a `node <file>` script, or with `native`, a test in the project's own framework. */
@@ -236,9 +238,15 @@ const recordOf = (v: unknown, decode: (x: unknown) => string | undefined): Recor
   return out;
 };
 
+const PLAIN_NAME = /^[A-Za-z0-9:._-]+$/;
 const decodeLockedFile = (x: unknown): LockedFile | undefined =>
   isRecord(x) && isShownPath(x.path) && isSha256(x.sha256)
-    ? { path: x.path, sha256: x.sha256, ...(isString(x.script) && x.script.length <= 64 && /^[A-Za-z0-9:._-]+$/.test(x.script) ? { script: x.script } : {}) }
+    ? {
+        path: x.path,
+        sha256: x.sha256,
+        ...(isString(x.script) && x.script.length <= 64 && PLAIN_NAME.test(x.script) ? { script: x.script } : {}),
+        ...(isString(x.part) && x.part.length <= 64 && PLAIN_NAME.test(x.part) ? { part: x.part } : {}),
+      }
     : undefined;
 
 const decodeNative = (x: unknown): NativeLock | undefined => {

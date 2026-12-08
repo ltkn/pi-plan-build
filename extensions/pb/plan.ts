@@ -11,7 +11,7 @@ import type { AgentToolResult, ExtensionAPI, ExtensionCommandContext, ExtensionC
 import { askConfirm, askSelect } from "./ask.ts";
 import { type Active, type Lock, type LockChangeRequest, type LockedFile, STATE_DIR, TEXT_LIMITS, activeUnreadable, appendLog, changeDir, clearActive, humanAuthority, isLiveSession, liveElsewhere, markLiveSession, now, planningAuthority, processAlive, readActive, readBrief, readLock, readReview, sha256, writeActive, writeBrief, writeJson, writeLock } from "./change.ts";
 import { argvCommand, commandText, outcomeOf, outputSummary, runCommand, shellCommand } from "./command.ts";
-import { type NativeLock, casesOfLocked, classifyLockedTest, proveLocked, redCheckCommand } from "./locked-tests.ts";
+import { type NativeLock, casesOfLocked, classifyLockedTest, proveLocked, redCheckCommand, runnerConfigInputs } from "./locked-tests.ts";
 import { type Config, readConfig } from "./config.ts";
 import { isTestPath } from "./diff-checks.ts";
 import { runTests } from "./gate.ts";
@@ -31,7 +31,7 @@ import { GRANT, askLockChange, editLocked, lockedPaths, lockedText } from "./bui
 import { MAX_TEST_FILES } from "./review-tools.ts";
 import { stackCommands } from "./stack.ts";
 import { writeTests } from "./test-writer.ts";
-import { cannotLoad, testScriptName, testsFailed } from "./test-reports.ts";
+import { cannotLoad, runnerOf, testScriptName, testsFailed } from "./test-reports.ts";
 import { type Located, type Repo, PROJECT, absolutePath, changedFiles, locate, modelPath, parseShownPath, projectRepo, repoByName, shownPath, siblingRepo, snapshot, tempRoots, treeId, writableIn } from "./workspace.ts";
 
 /** One behaviour the writer turns into a test: a line, not a specification. */
@@ -886,13 +886,18 @@ export function registerPlan(pi: ExtensionAPI) {
       }
       // Whatever the locked runner is, the gate also runs the project's own suite command. When that command is
       // a package-manager script (`npm test`, `pnpm run test:unit`, …), package.json decides what runs, so hash
-      // the script it resolves to — by its own name, not always "test" — for every repository that has one.
+      // the script it resolves to — by its own name, not always "test". Beside it, hash the runner-config
+      // inputs that could deselect pre-existing tests without touching a test file, so editing one to do so
+      // is the human's to accept, never the builder's to slip in.
       const commandInputs: LockedFile[] = [...repos.values()].flatMap((repo) => {
         const test = stackCommands(repo.root, repo.name, config).test;
         const name = test ? testScriptName(test) : undefined;
-        if (!name) return [];
-        const script = packageScript(repo.root, name);
-        return script === undefined ? [] : [{ path: shownPath(repo.name, "package.json"), sha256: sha256(script), script: name }];
+        const script = name ? packageScript(repo.root, name) : undefined;
+        const inputs: LockedFile[] = script === undefined ? [] : [{ path: shownPath(repo.name, "package.json"), sha256: sha256(script), script: name! }];
+        const runner = test ? runnerOf(shellCommand(test), repo.root) : undefined;
+        if (runner)
+          for (const c of runnerConfigInputs(repo.root, runner)) inputs.push({ path: shownPath(repo.name, c.rel), sha256: sha256(c.text), ...(c.part ? { part: c.part } : {}) });
+        return inputs;
       });
 
       const written = new Written(pendingLockRecord(ctx.cwd), session);
