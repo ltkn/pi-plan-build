@@ -27,6 +27,23 @@ test("explore: answers from a fresh context with read tools only, no shell and n
   const args = fs.readFileSync(process.env.MOCK_ARGS_OUT, "utf8").split("\n");
   assert.equal(args[args.indexOf("--tools") + 1], "read,grep,find,ls");
   assert.equal(args.includes("-e"), false);
+  // A fresh run carries only pb's prompt: Pi's default prompt, discovered context files, skills and
+  // prompt templates are all off — the context file arrives as the headings index in the system prompt.
+  assert.ok(args.includes("--system-prompt"), "pb's prompt replaces Pi's default system prompt");
+  assert.equal(args.includes("--append-system-prompt"), false, "nothing is appended to Pi's default prompt");
+  for (const flag of ["--no-context-files", "--no-skills", "--no-prompt-templates"]) assert.ok(args.includes(flag), `${flag} keeps a fresh run to its brief`);
+});
+
+test("explore: the system prompt carries the context file's headings index, not its body", async () => {
+  const t = setup();
+  fs.writeFileSync(path.join(t.repo, "AGENTS.md"), "# Map\nbody that stays on disk\n## Standards\nengineering body that also stays on disk\n");
+  process.env.MOCK_SYSTEM_OUT = path.join(t.workspace, "system.txt");
+  await t.tool("pb_explore", { question: "where is cancel?" });
+  const system = fs.readFileSync(process.env.MOCK_SYSTEM_OUT, "utf8");
+  assert.match(system, /Project context: AGENTS\.md/);
+  assert.match(system, /- ## Standards/, "the headings travel");
+  assert.doesNotMatch(system, /body that stays on disk/, "the body does not: the role reads sections on demand");
+  assert.match(system, /a headings index of it is appended to your instructions/, "the explorer is told where the index came from");
 });
 
 test("try: a sibling named app does not collide with the project's scratch folder", async () => {

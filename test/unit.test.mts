@@ -24,7 +24,7 @@ import { writableIn } from "../extensions/pb/workspace.ts";
 import { Decisions, commandCap, commandRisk, sandboxCommand, scrubPrefix, scrubbedEnv } from "../extensions/pb/shell-rules.ts";
 import { cannotLoad, expectsReport, failureLines, parseJUnitXml, parseVitestJson } from "../extensions/pb/test-reports.ts";
 import { hasRole, requireRole } from "../extensions/pb/session.ts";
-import { changedLines, diffText, head, locate, modelPath, parseShownPath, projectRepo, realLanding, resolveToolPath, siblingRepo, tempRoots } from "../extensions/pb/workspace.ts";
+import { changedLines, diffText, head, locate, modelPath, parseShownPath, projectContextIndex, projectRepo, realLanding, resolveToolPath, siblingRepo, tempRoots } from "../extensions/pb/workspace.ts";
 import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
 import type { Finding, Lock, ReviewState, Verdict } from "../extensions/pb/change.ts";
 import { setup, sh } from "./harness.mts";
@@ -38,6 +38,24 @@ const workspace = () => {
   }
   return { ws, app: path.join(ws, "app") };
 };
+
+test("context index: a fresh run's system prompt gets the context file's headings, never its body", () => {
+  const dir = fs.realpathSync(tempDir("pb-ctx-"));
+  assert.equal(projectContextIndex(dir), "", "no context file, no index");
+  fs.writeFileSync(path.join(dir, "AGENTS.md"), `# Title\nbody sentence that must not travel\n## Standards\nmore body\n### Deep section\n${"# Long\n".repeat(50)}`);
+  const index = projectContextIndex(dir);
+  assert.match(index, /Project context: AGENTS\.md \(\d+ lines\)/);
+  assert.match(index, /- ## Standards/);
+  assert.match(index, /- ### Deep section/);
+  assert.doesNotMatch(index, /body sentence that must not travel/, "headings only: the body is read on demand, not injected");
+  assert.match(index, /…and \d+ more headings/, "the heading list is capped and says so");
+  assert.match(index, /offset\/limit/);
+  // CLAUDE.md stands in when there is no AGENTS.md.
+  const other = fs.realpathSync(tempDir("pb-ctx2-"));
+  fs.writeFileSync(path.join(other, "CLAUDE.md"), "## Only here\ntext\n");
+  assert.match(projectContextIndex(other), /Project context: CLAUDE\.md/);
+  assert.match(projectContextIndex(other), /- ## Only here/);
+});
 
 /** Every source file pb ships, keyed by its name: a rule about the extension's own text reads all of it. */
 function extensionSources(): Map<string, string> {

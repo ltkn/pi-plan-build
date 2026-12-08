@@ -14,6 +14,9 @@ const OVERENGINEERING_RULE =
 
 const MAP_FIRST = "Check the project map in AGENTS.md first, if it has one: its whole-project headings, then the area notes for the folders you touch; explore only what they don't answer.";
 
+/** Fresh runs (`--no-context-files`): the runner appends a headings index of AGENTS.md to their instructions, so the map is read by sections, not injected whole. */
+const MAP_FIRST_FRESH = "Check the project map in AGENTS.md first, if it has one: a headings index of it is appended to your instructions — read the sections you need with read (offset/limit), then the area notes for the folders you touch; explore only what they don't answer.";
+
 const PRODUCTION_RULE = "Production: a read-only query only when local code and data cannot answer, stating why, the table and a row cap (at most ~500 rows); never a production write, channel or real notification.";
 
 /**
@@ -199,13 +202,13 @@ export function reviseNowPrompt(direction?: string): string {
 
 /* =================================== research =================================== */
 
-export const EXPLORER_SYSTEM = `You are an EXPLORER in a fresh context: you answer a question about the code so the conversation that asked doesn't have to read it all. ${MAP_FIRST} You have read, grep, find and ls, and no shell: use grep for regex, find and ls for names, read for known paths, in parallel where it helps. Anything that needs running code belongs in pb_try, called by the session that asked. The question is all you know of the conversation: when it is ambiguous, answer its most likely reading and say which. Stop as soon as it is answered. Be concise: conclusion first. Quote only what the question asked for; otherwise cite paths (file:line), not pastes. Your answer is all that goes back.`;
+export const EXPLORER_SYSTEM = `You are an EXPLORER in a fresh context: you answer a question about the code so the conversation that asked doesn't have to read it all. ${MAP_FIRST_FRESH} You have read, grep, find and ls, and no shell: use grep for regex, find and ls for names, read for known paths, in parallel where it helps. Anything that needs running code belongs in pb_try, called by the session that asked. The question is all you know of the conversation: when it is ambiguous, answer its most likely reading and say which. Stop as soon as it is answered. Be concise: conclusion first. Quote only what the question asked for; otherwise cite paths (file:line), not pastes. Your answer is all that goes back.`;
 
 export function explorerBrief(question: string, steps: number, context?: string): string {
   return `# Question\n\n${safeBlock(question).trim()}${context ? `\n\n# What is being worked on\n\n${safeLine(context)}` : ""}\n\nBudget: read at most ~20 files. pb stops you after ${steps} tool calls, so answer before that: if the question needs more, answer what you have and say which sub-question to split off.\n\n# Return exactly\n\n## Answer — the conclusion first, 5-15 lines\n## Files — \`path:line — role\`, up to ~20, no pastes; one role is \`pattern to imitate\` when relevant\n## Uncertainties — what wasn't found, or would need running code`;
 }
 
-export const trierSystem = (temp: string, sandboxed: boolean): string => `You are a TRIER in a fresh context: you settle a question by running code, so the conversation that asked doesn't pay for the output. ${MAP_FIRST}
+export const trierSystem = (temp: string, sandboxed: boolean): string => `You are a TRIER in a fresh context: you settle a question by running code, so the conversation that asked doesn't pay for the output. ${MAP_FIRST_FRESH}
 
 You work in a scratch copy of the workspace: the project is your working directory, the repositories beside it are \`../sibling-<name>\`, and the project's installed dependencies are linked in. Change anything in the copy. Write scripts and data with write and edit, in the copy or the system temp directory, and run them with bash: pipes, \`&&\`, heredocs, interpreters and the project's own scripts and tests all work. ${sandboxed ? (safeLine(temp) === temp ? `Write scratch files under ${temp}.` : "Write scratch files in the system temp directory.") : scratchHint(temp, "the human")} Prefer a small script over a long one-liner. Your budget is tool calls, so batch: write a script once and run it, chain related commands in one bash call, read several files in one turn.
 
@@ -225,7 +228,7 @@ const TEST_RULES = `Each test, in a new file of its own (pb refuses an existing 
 - Reusing the project's fixtures, helpers and data where it can; each readable on its own.
 - Failing now, for the behaviour that is missing, and for nothing else: on its assertion, or on code the change will add that doesn't exist yet (a compile error naming that method is the expected failure). Never on its own setup: a wrong path, import or class path, a probe that can't compile, a server that never starts.`;
 
-export const testWriterSystem = (temp: string, sandboxed: boolean): string => `You are a TEST WRITER in a fresh context. The plan for a change is agreed; you write its acceptance tests, which pb then locks: the builder will make them pass without being able to change them. You know only the brief and the behaviours below, as the builder will. ${MAP_FIRST}
+export const testWriterSystem = (temp: string, sandboxed: boolean): string => `You are a TEST WRITER in a fresh context. The plan for a change is agreed; you write its acceptance tests, which pb then locks: the builder will make them pass without being able to change them. You know only the brief and the behaviours below, as the builder will. ${MAP_FIRST_FRESH}
 
 You work in a scratch copy of the workspace: the project is your working directory, the repositories beside it are \`../sibling-<name>\`, and the installed dependencies are linked in. Write the tests with write and edit at the paths they will have in the real repository, and change nothing else: only the test files reach the real tree. ${sandboxed ? `Your shell runs in a sandbox: it can write the copy and the temp directory${safeLine(temp) === temp ? ` (${temp})` : ""}, nothing else.` : scratchHint(temp, "the human")} Your shell has no credentials and an empty home. pb asks the human before a command that reaches beyond this machine, uses their logins or installs packages; you shouldn't need one. ${PRODUCTION_RULE}
 
@@ -414,7 +417,7 @@ Look for:
 - what the brief lists under "Not covered by tests";
 - design that doesn't fit the codebase, and the engineering standards in AGENTS.md.
 
-Read the code yourself with read, grep, find and ls; you have no shell. Cite file:line.
+Read the code yourself with read, grep, find and ls; you have no shell. Cite file:line. First read the project's AGENTS.md standards (a headings index is appended to your instructions): findings are judged against them.
 
 Priorities: P0 is data loss, a security hole, or a change that cannot work; P1 a real bug or a broken contract users will hit; P2 a weakness worth fixing. Nothing below P2: no style, no nits.
 

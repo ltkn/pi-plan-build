@@ -8,6 +8,7 @@ import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import { TRY_GUARD_ENV, TRY_GUARD_EXTENSION, readTryGuardSettings } from "./try-guard.ts";
+import { projectContextIndex } from "./workspace.ts";
 
 
 /** Extension UI requests Pi doesn't wait on: status lines, widgets, titles, notices. */
@@ -146,7 +147,10 @@ async function runFreshProcess(o: RunOptions): Promise<RunResult> {
   const tmp = await fs.promises.mkdtemp(path.join(os.tmpdir(), `pi-pb-${o.role}-`));
   const sysFile = path.join(tmp, "system.md");
   const briefFile = path.join(tmp, "brief.md");
-  await fs.promises.writeFile(sysFile, o.systemPrompt, { mode: 0o600 });
+  // The run's own prompt replaces Pi's (`--system-prompt` below), so the project context Pi would have
+  // injected whole (`--no-context-files`) arrives as a bounded headings index the role reads selectively.
+  const contextIndex = projectContextIndex(o.cwd);
+  await fs.promises.writeFile(sysFile, contextIndex ? `${o.systemPrompt}\n\n${contextIndex}` : o.systemPrompt, { mode: 0o600 });
   await fs.promises.writeFile(briefFile, o.brief, { mode: 0o600 });
 
   // A dialog or a steering message both need the run's input to stay open, which is what RPC is for.
@@ -155,13 +159,16 @@ async function runFreshProcess(o: RunOptions): Promise<RunResult> {
   // A restricted role must not carry the user's MCP servers: MCP is a built-in extension `--no-extensions` doesn't
   // stop, so they would be spawned (their tools kept by `--tools`) inside a process meant to see only the brief.
   args.push("--no-mcp");
+  // A fresh run knows only its brief: no discovered context files (indexed in the system prompt above
+  // instead), skills or prompt templates — each would re-pay its catalog/text on every spawned run.
+  args.push("--no-context-files", "--no-skills", "--no-prompt-templates");
   for (const e of o.extensions ?? []) args.push("-e", e);
   if (o.model) args.push("--model", o.model);
   if (o.thinking) args.push("--thinking", o.thinking);
   if (o.tools.length) args.push("--tools", o.tools.join(","));
   else args.push("--no-tools"); // an empty allowlist means none: omitting the flag would leave Pi's defaults on
   // RPC takes its prompt on stdin and no `@file` argument: the brief travels inside the prompt instead.
-  args.push("--append-system-prompt", sysFile);
+  args.push("--system-prompt", sysFile);
   if (!rpc) args.push(`@${briefFile}`, o.prompt);
 
   const started = Date.now();

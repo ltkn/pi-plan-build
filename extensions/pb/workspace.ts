@@ -12,6 +12,7 @@ import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import { fileURLToPath } from "node:url";
+import { safeLine } from "./markdown.ts";
 
 export const PROJECT = ".";
 
@@ -283,6 +284,31 @@ export function parseShownPath(cwd: string, shown: unknown): Located | undefined
 }
 
 export const absolutePath = (l: Located): string => path.join(l.repo.root, ...l.rel.split("/"));
+
+/** How many headings of a context file a fresh run's index lists, and how long each may be. */
+const CONTEXT_INDEX_HEADINGS = 40;
+const CONTEXT_INDEX_HEADING_CHARS = 120;
+
+/**
+ * A bounded index of the repository's context file (`AGENTS.md`, else `CLAUDE.md`) for a fresh run's system
+ * prompt: its headings only, never its body. Fresh runs pass `--no-context-files`, so Pi does not inject the
+ * file whole; the index tells the role what sections exist and it reads the ones it needs (read's offset/limit)
+ * instead of every fresh run re-paying the file on every turn. Empty when the repository has neither file.
+ */
+export function projectContextIndex(cwd: string): string {
+  const file = ["AGENTS.md", "CLAUDE.md"].map((name) => path.join(cwd, name)).find((f) => fs.existsSync(f));
+  if (!file) return "";
+  let lines: string[];
+  try {
+    lines = fs.readFileSync(file, "utf8").split("\n");
+  } catch {
+    return "";
+  }
+  const headings = lines.map((l) => safeLine(l)).filter((l) => /^#{1,4}\s/.test(l));
+  const shown = headings.slice(0, CONTEXT_INDEX_HEADINGS).map((h) => `- ${h.slice(0, CONTEXT_INDEX_HEADING_CHARS)}`);
+  const more = headings.length > shown.length ? `\n- …and ${headings.length - shown.length} more headings` : "";
+  return `Project context: ${path.basename(file)} (${lines.length} lines) is in this repository.${shown.length ? `\nIts headings:\n${shown.join("\n")}${more}` : ""}\nRead the sections you need with read (offset/limit) rather than the whole file.`;
+}
 
 /** The spaces Pi's tools turn into an ASCII space before resolving a path. */
 const UNICODE_SPACE = /[\u00A0\u2000-\u200A\u202F\u205F\u3000]/g;

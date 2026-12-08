@@ -88,7 +88,7 @@ const dirAt = argv.indexOf("--session-dir");
 if (dirAt >= 0) fs.writeFileSync(`${argv[dirAt + 1]}/2026-01-01T00-00-00-000Z_${id}.jsonl`, "{}\n");
 // Print mode starts with the session header; RPC mode prints none (rpc-mode.js).
 if (!rpc) console.log(JSON.stringify({ type: "session", version: 3, id }));
-const system = fs.readFileSync(argv[argv.indexOf("--append-system-prompt") + 1], "utf8");
+const system = fs.readFileSync(argv[argv.indexOf("--system-prompt") + 1], "utf8");
 if (process.env.MOCK_SYSTEM_OUT) fs.writeFileSync(process.env.MOCK_SYSTEM_OUT, system);
 const usage = { input: 3000, output: 400, cacheRead: 0, cacheWrite: 0, cost: { total: 0 } };
 const say = (content) => console.log(JSON.stringify({ type: "message_end", message: { role: "assistant", stopReason: "stop", usage, content } }));
