@@ -32,7 +32,7 @@ import { MAX_TEST_FILES } from "./review-tools.ts";
 import { stackCommands } from "./stack.ts";
 import { writeTests } from "./test-writer.ts";
 import { cannotLoad, runnerOf, testScriptName, testsFailed } from "./test-reports.ts";
-import { type Located, type Repo, PROJECT, absolutePath, changedFiles, locate, modelPath, parseShownPath, projectRepo, repoByName, shownPath, siblingRepo, snapshot, tempRoots, treeId, writableIn } from "./workspace.ts";
+import { type Located, type Repo, PROJECT, absolutePath, changedFiles, installDirs, locate, modelPath, parseShownPath, projectRepo, repoByName, shownPath, siblingRepo, snapshot, tempRoots, treeId, writableIn } from "./workspace.ts";
 
 /** One behaviour the writer turns into a test: a line, not a specification. */
 const MAX_BEHAVIOUR_CHARS = 1_000;
@@ -681,11 +681,12 @@ const RED_EVIDENCE_CHARS = 1_200;
 /**
  * The OS boundary around planning's shell, or undefined where the machine has none: it may write the temp
  * directories, build tools' caches and the workspace's repositories, whose every change is measured and named,
- * but never a repository's git metadata (its history, refs, hooks and config) or pb's own state.
+ * but never a repository's git metadata (its history, refs, hooks and config), pb's own state, or an installed
+ * tree (patching the install before the lock would decide the contract before it is agreed).
  */
 function planningSandbox(cwd: string): Sandbox | undefined {
   const repos = [projectRepo(cwd), ...workspaceSiblings(cwd)];
-  return workingSandbox([...tempRoots(), ...cacheDirs(), ...repos.map((r) => r.root)], [...repos.map((r) => path.join(r.root, ".git")), path.join(projectRepo(cwd).root, ".pi")]);
+  return workingSandbox([...tempRoots(), ...cacheDirs(), ...repos.map((r) => r.root)], [...repos.map((r) => path.join(r.root, ".git")), path.join(projectRepo(cwd).root, ".pi"), ...repos.flatMap((r) => installDirs(r.root))]);
 }
 
 export function registerPlan(pi: ExtensionAPI) {

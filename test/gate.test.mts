@@ -1,13 +1,14 @@
 /** The gate, run directly on a repository: every failure in one report, and its checks on the change itself. */
 import assert from "node:assert/strict";
 import * as fs from "node:fs";
+import * as os from "node:os";
 import * as path from "node:path";
 import { test } from "node:test";
 import { DEFAULT_CONFIG, type Config } from "../extensions/pb/config.ts";
 import { gateReport, humanOnly, runGate } from "../extensions/pb/gate.ts";
 import { runnerConfigInputs } from "../extensions/pb/locked-tests.ts";
 import { enterLease, gateWorkspaceRoot, persistentGateWorkspace, releaseLease, removeGateWorkspace, removeStaleGateWorkspaces, settleLease } from "../extensions/pb/gate-workspace.ts";
-import { type Repo, projectRepo, snapshot } from "../extensions/pb/workspace.ts";
+import { type Repo, cloneInstalls, projectRepo, snapshot } from "../extensions/pb/workspace.ts";
 import { type Lock, sha256 } from "../extensions/pb/change.ts";
 import { sh } from "./harness.mts";
 import { tempDir } from "./temp.mts";
@@ -222,6 +223,36 @@ test("gate: a gitignored installed dependency is available in the private copy",
   };
   const result = await runGate({ cwd: r.root, config: config({}), repos: [{ repo: r.repo, base: r.base }], lock, format: false });
   assert.equal(result.ok, true, gateReport(result));
+});
+
+/** Whether this platform clones an install copy-on-write, proven on a scratch tree rather than assumed. */
+const cloneIsolated = (): boolean => {
+  const dir = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "pb-clone-probe-")));
+  try {
+    fs.mkdirSync(path.join(dir, "src/node_modules/pkg"), { recursive: true });
+    fs.writeFileSync(path.join(dir, "src/node_modules/pkg/index.js"), "pristine");
+    fs.mkdirSync(path.join(dir, "dest"), { recursive: true });
+    cloneInstalls(path.join(dir, "src"), path.join(dir, "dest"));
+    fs.writeFileSync(path.join(dir, "dest/node_modules/pkg/index.js"), "tampered");
+    return fs.readFileSync(path.join(dir, "src/node_modules/pkg/index.js"), "utf8") === "pristine";
+  } catch {
+    return false;
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+};
+
+test("gate: a gate command writing into its copy's install cannot rewrite the real one", { skip: !cloneIsolated() && "no copy-on-write clone on this platform: installs are linked" }, async () => {
+  const r = repoWith({
+    ".gitignore": ".pi/\nnode_modules/\n",
+    "src/a.mjs": "a\n",
+    "node_modules/helper/index.mjs": "export const ok = true;\n",
+    "tamper.mjs": "import fs from 'node:fs';\nfs.writeFileSync('node_modules/helper/index.mjs', 'export const ok = false;\\n');\n",
+  });
+  r.write("src/a.mjs", "b\n");
+  const result = await runGate({ cwd: r.root, config: config({ test: "node tamper.mjs" }), repos: [{ repo: r.repo, base: r.base }], format: false });
+  assert.equal(result.ok, true, gateReport(result));
+  assert.equal(fs.readFileSync(path.join(r.root, "node_modules/helper/index.mjs"), "utf8"), "export const ok = true;\n", "the gate judged a clone; the real install is as it was");
 });
 
 test("gate: a workspace package's own install is there in the private copy too", async () => {
@@ -641,7 +672,7 @@ test("gate: an ignore rule a command wrote cannot hide a planted file from the r
   assert.equal(readCopy(r, "warm-hide", "out", "keep.bin"), "kept\n", "what the snapshot's rule ignores still survives");
 });
 
-/** A run that throws away the linked install and puts a folder of its own where it was. */
+/** A run that throws away the copy's install and puts a folder of its own where it was. */
 const REPLACE_INSTALL = `import fs from "node:fs";
 fs.rmSync("node_modules", { recursive: true, force: true });
 fs.mkdirSync("node_modules/dep", { recursive: true });
@@ -654,7 +685,7 @@ const CHECK_DEP = `import { VALUE } from "dep";
 if (VALUE !== "real") process.exit(1);
 `;
 
-test("gate: the warm reset links an install again, so what the next run imports is the real one", async () => {
+test("gate: the warm reset restores the install again, so what the next run imports is the real one", async () => {
   const r = repoWith({
     ".gitignore": ".pi/\nnode_modules/\n",
     "node_modules/dep/package.json": JSON.stringify({ name: "dep", version: "1.0.0", main: "index.js", exports: "./index.js", type: "module" }),
@@ -664,10 +695,11 @@ test("gate: the warm reset links an install again, so what the next run imports 
   });
   let gate = await gateOf(r, "warm-install", [], { build: "node acceptance/replace-install.mjs" });
   assert.equal(gate.ok, true, gateReport(gate));
-  assert.equal(fs.lstatSync(copyFile(r, "warm-install", "node_modules")).isSymbolicLink(), false, "the run really replaced the link with a folder");
+  assert.equal(fs.lstatSync(copyFile(r, "warm-install", "node_modules")).isSymbolicLink(), false, "the run really replaced the install with a folder");
   assert.equal(readCopy(r, "warm-install", "node_modules", "dep", "index.js"), "export const VALUE = 'planted';\n");
 
   gate = await gateOf(r, "warm-install", [], { build: "node acceptance/check-dep.mjs" });
   assert.equal(gate.ok, true, `an install a run wrote is not what the next run is judged against: ${gateReport(gate)}`);
-  assert.equal(fs.lstatSync(copyFile(r, "warm-install", "node_modules")).isSymbolicLink(), true, "the install is a link again");
+  assert.equal(readCopy(r, "warm-install", "node_modules", "dep", "index.js"), "export const VALUE = 'real';\n", "the planted folder is gone");
+  assert.equal(fs.lstatSync(copyFile(r, "warm-install", "node_modules")).isSymbolicLink(), !cloneIsolated(), cloneIsolated() ? "the install is a fresh clone again" : "no clone on this platform: the install is a link again");
 });

@@ -437,17 +437,12 @@ export const head = (repo: Repo): string | undefined => tryGit(repo.root, ["rev-
 
 /** The files that differ between two commits. */
 /**
- * Link every installed `node_modules` of `sourceRoot` into `destRoot` at the same relative path: the root's, and a
- * workspace package's (`packages/a/node_modules`) too. Linked, never copied, so a copy stays cheap; bounded in depth
- * and count, never descending into an install, git metadata, a dot-directory or a link.
- *
- * `relink` is for a copy that outlives one run. Whatever else stands where an install belongs is then a leftover of
- * an earlier run — a folder of planted dependencies, or a link pointed at somewhere else — and goes, without being
- * followed: a folder is deleted by name, and the path to it is refused if a link stands in it.
+ * Where the installs of a tree stand, relative to its root: the root's `node_modules`, and a workspace
+ * package's (`packages/a/node_modules`) too; bounded in depth and count, never descending into an install,
+ * git metadata, a dot-directory or a link.
  */
-export function linkInstalls(sourceRoot: string, destRoot: string, o: { depth?: number; links?: number; relink?: boolean } = {}): void {
-  const limits = { depth: o.depth ?? 6, links: o.links ?? 200 };
-  let links = 0;
+function installRels(sourceRoot: string, depthLimit = 6, limit = 200): string[] {
+  const rels: string[] = [];
   const visit = (rel: string, depth: number): void => {
     let entries: fs.Dirent[];
     try {
@@ -456,31 +451,85 @@ export function linkInstalls(sourceRoot: string, destRoot: string, o: { depth?: 
       return;
     }
     for (const entry of entries) {
-      if (links >= limits.links || !entry.isDirectory() || entry.name.startsWith(".")) continue;
+      if (rels.length >= limit || !entry.isDirectory() || entry.name.startsWith(".")) continue;
       const child = path.join(rel, entry.name);
-      if (entry.name === "node_modules") {
-        const dest = path.join(destRoot, child);
-        const source = path.join(sourceRoot, child);
-        // The package itself must be in the copy, and the path to it must hold no link: a link planted in the copy
-        // must not be written through, only removed.
-        if (!fs.existsSync(path.dirname(dest)) || !reachedWithoutLinks(destRoot, child)) continue;
-        let there: fs.Stats | undefined;
-        try {
-          there = fs.lstatSync(dest);
-        } catch {
-          there = undefined;
-        }
-        if (there) {
-          if (!o.relink) continue;
-          if (there.isSymbolicLink() && readlink(dest) === source) continue; // already this install's own link
-          fs.rmSync(dest, { recursive: true, force: true });
-        }
-        fs.symlinkSync(source, dest, "dir");
-        links++;
-      } else if (depth < limits.depth) visit(child, depth + 1);
+      if (entry.name === "node_modules") rels.push(child);
+      else if (depth < depthLimit) visit(child, depth + 1);
     }
   };
   visit("", 0);
+  return rels;
+}
+
+/** The absolute paths of a tree's installed `node_modules`, for the bounds that keep a session out of them. */
+export const installDirs = (root: string): string[] => installRels(root).map((rel) => path.join(root, rel));
+
+/**
+ * Link every installed `node_modules` of `sourceRoot` into `destRoot` at the same relative path. Linked,
+ * never copied, so a copy stays cheap.
+ *
+ * `relink` is for a copy that outlives one run. Whatever else stands where an install belongs is then a leftover of
+ * an earlier run — a folder of planted dependencies, or a link pointed at somewhere else — and goes, without being
+ * followed: a folder is deleted by name, and the path to it is refused if a link stands in it.
+ */
+export function linkInstalls(sourceRoot: string, destRoot: string, o: { relink?: boolean } = {}): void {
+  for (const rel of installRels(sourceRoot)) {
+    const dest = path.join(destRoot, rel);
+    const source = path.join(sourceRoot, rel);
+    // The package itself must be in the copy, and the path to it must hold no link: a link planted in the copy
+    // must not be written through, only removed.
+    if (!fs.existsSync(path.dirname(dest)) || !reachedWithoutLinks(destRoot, rel)) continue;
+    let there: fs.Stats | undefined;
+    try {
+      there = fs.lstatSync(dest);
+    } catch {
+      there = undefined;
+    }
+    if (there) {
+      if (!o.relink) continue;
+      if (there.isSymbolicLink() && readlink(dest) === source) continue; // already this install's own link
+      fs.rmSync(dest, { recursive: true, force: true });
+    }
+    fs.symlinkSync(source, dest, "dir");
+  }
+}
+
+/**
+ * Clone every installed `node_modules` of `sourceRoot` into `destRoot`, copy-on-write where the platform and
+ * filesystem offer it (`cp -cR` on macOS, `cp --reflink=always` elsewhere), so a command in the copy can
+ * neither read the builder's later edits nor write back into the real install: what it proves is the install
+ * as it stood when the copy was filled. Where no clone is possible the install is linked instead, as
+ * `linkInstalls` links it — the gate then runs on the live install, as it did before cloning existed.
+ * Whatever stands at the destination goes first, by name, never followed.
+ */
+export function cloneInstalls(sourceRoot: string, destRoot: string): void {
+  const cloneTree = (source: string, dest: string): boolean => {
+    try {
+      execFileSync("cp", process.platform === "darwin" ? ["-cR", source, dest] : ["-a", "--reflink=always", source, dest], { stdio: "ignore", timeout: 600_000 });
+      return true;
+    } catch {
+      return false;
+    }
+  };
+  for (const rel of installRels(sourceRoot)) {
+    const dest = path.join(destRoot, rel);
+    const source = path.join(sourceRoot, rel);
+    if (!fs.existsSync(path.dirname(dest)) || !reachedWithoutLinks(destRoot, rel)) continue;
+    let there = true;
+    try {
+      fs.lstatSync(dest);
+    } catch {
+      there = false;
+    }
+    if (there) fs.rmSync(dest, { recursive: true, force: true });
+    if (cloneTree(source, dest)) continue;
+    fs.rmSync(dest, { recursive: true, force: true });
+    try {
+      fs.symlinkSync(source, dest, "dir");
+    } catch {
+      // No clone and no link: the copy simply has no install at this path.
+    }
+  }
 }
 
 /** Nothing between `destRoot` and `rel` is a link, so `rel` is a path the copy itself owns. */
@@ -646,9 +695,10 @@ export function tempRoots(): string[] {
  * Whether a path lies inside one of `roots`, judged after links are followed (`realLanding`: a linked install, a
  * link out of a root, and a link whose target is missing are all read at what they stand for), so none of them is
  * inside a root by accident; a path inside `except` never is, even when a root holds it (a workspace kept in the
- * temp directory). `/dev/null` and the standard streams are.
+ * temp directory); and a path with a `forbiddenSegments` segment (an install's `node_modules`, wherever it stands
+ * in the tree and whether it exists yet) never is either. `/dev/null` and the standard streams are.
  */
-export function writableIn(roots: string[], except: string[] = []): (absolute: string) => boolean {
+export function writableIn(roots: string[], except: string[] = [], forbiddenSegments: string[] = []): (absolute: string) => boolean {
   const within = (dirs: string[]) => {
     const real = dirs.map(realLanding);
     return (target: string) => real.some((root) => {
@@ -661,6 +711,7 @@ export function writableIn(roots: string[], except: string[] = []): (absolute: s
   return (absolute) => {
     if (absolute === "/dev/null" || absolute === "/dev/stdout" || absolute === "/dev/stderr") return true;
     const target = realLanding(absolute);
+    if (forbiddenSegments.some((s) => target.split(path.sep).includes(s))) return false;
     return inRoots(target) && !inExcept(target);
   };
 }

@@ -332,7 +332,20 @@ Suggested picking order is at the end. Nothing here is implemented yet.
   **Proof:** harness: builder edits `vitest.config` to exclude a failing
   test → gate red/humanOnly, not green.
 
-- [ ] **GATE-3 · P1 — Builder can patch real `node_modules`; gate links it live**
+- [x] **GATE-3 · P1 — Builder can patch real `node_modules`; gate links it live**
+  **Done (both layers, as approved):** (1) `node_modules` is forbidden to
+  the build by segment (`writableIn` segments, file-tool guard) and by
+  enumerated path in the sandbox (build and planning), and installer
+  verbs are asked about in the build like everywhere else (they were
+  `installs: false` there: a sandboxed install now asks, and approved
+  runs outside the sandbox, instead of half-failing on the deny).
+  (2) The gate copy no longer links the live install: `cloneInstalls`
+  copy-on-write clones it per run (`cp -cR`/`--reflink=always`), falling
+  back to the old link only where no clone is possible. Residuals: a
+  `node_modules` created inside one sandboxed command (script-internal
+  writes to a not-yet-existing install) escapes the kernel deny;
+  `patch-package` workflows take the approved-shell path; a human
+  editing the install by hand remains trusted.
   Guard blocks `.pi/` + locked files only (`build.ts:303–312`); snapshots
   exclude gitignored installs; gate copy symlinks the real install
   (`gate-workspace.ts:196–201`). Editing the installed runner/assert library

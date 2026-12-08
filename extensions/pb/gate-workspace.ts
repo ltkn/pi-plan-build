@@ -20,7 +20,7 @@ import * as path from "node:path";
 import { type LockedFile, now, processAlive, sha256 } from "./change.ts";
 import type { GateRepo } from "./gate.ts";
 import { KEBAB_NAME } from "./names.ts";
-import { COMMIT_ID, type Repo, git, linkInstalls, realPath, relOfShown, repoOfShown, split0, tryGit } from "./workspace.ts";
+import { COMMIT_ID, type Repo, cloneInstalls, git, realPath, relOfShown, repoOfShown, split0, tryGit } from "./workspace.ts";
 
 /** Report folders a build tool writes into its own root: cleared from the copy so any report found there is this run's. */
 const REPORT_DIRS = new Set(["surefire-reports", "failsafe-reports", "test-results"]);
@@ -194,10 +194,12 @@ function fillWorkspace(root: string, repos: GateRepo[], snapshots: Record<string
   // A report the previous run's runner left could be mistaken for this one's; pb owns this directory.
   if (warm) emptyDir(reportDir);
   for (const { repo } of repos) {
-    // Installs are usually gitignored, so the checkout cannot bring them; they are linked (every package's), not
-    // copied. An install is not part of the contract: a cache written into it changes nothing pb judges. Linked
-    // again on every use: an install a previous run replaced would otherwise be what the next run tests against.
-    linkInstalls(repo.root, copyDir(root, repo.name), { relink: true });
+    // Installs are usually gitignored, so the checkout cannot bring them; they are cloned (every package's),
+    // copy-on-write where the platform offers it, into the copy — never linked to the real install, so a gate
+    // command that writes into its copy's install cannot rewrite the tree the human runs, and what the gate
+    // proves is the install as it stood when the copy was filled. Cloned again on every use: whatever the last
+    // run left in its clone is not what the next run tests against.
+    cloneInstalls(repo.root, copyDir(root, repo.name));
   }
   return {
     root,

@@ -1185,7 +1185,7 @@ test("shell rules: the scratch directory pb's prompts name is free in every sess
   const roots = tempRoots();
   const sessions = {
     planning: (command: string, env: Record<string, string | undefined>) => commandRisk(command, { cwd: app, writable: writableIn(roots, [projectRepo(app).root]), installs: true, credentials: false, env }),
-    build: (command: string, env: Record<string, string | undefined>) => commandRisk(command, { cwd: app, writable: writableIn([app, ...roots], [path.join(app, ".pi")]), installs: false, credentials: false, env }),
+    build: (command: string, env: Record<string, string | undefined>) => commandRisk(command, { cwd: app, writable: writableIn([app, ...roots], [path.join(app, ".pi")], ["node_modules"]), installs: true, credentials: false, env }),
     trier: (command: string, env: Record<string, string | undefined>) => commandRisk(command, { cwd: path.join(temp, "pb-try", "project"), writable: writableIn([path.join(temp, "pb-try"), ...roots], []), installs: true, credentials: true, env: scrubbedEnv(env) }),
   };
   const noTmp = { ...process.env } as Record<string, string | undefined>;
@@ -1255,6 +1255,15 @@ test("paths: a link is read as the file it stands for, even when that file isn't
     // A link that points at itself is followed as far as it goes, never around.
     fs.symlinkSync("loop", path.join(repo, "loop"), "file");
     assert.equal(realLanding(path.join(repo, "loop")), path.join(repo, "loop"));
+    // An install is never writable, by segment, at any depth, existing or not — and only by segment.
+    const noInstalls = writableIn([repo], [], ["node_modules"]);
+    assert.equal(noInstalls(path.join(repo, "node_modules/pkg/index.js")), false, "an install that does not exist yet is still not the build's to write");
+    assert.equal(noInstalls(path.join(repo, "packages/a/node_modules/x.js")), false, "at any depth in the tree");
+    assert.equal(noInstalls(path.join(repo, "src/node_modules-backup.js")), true, "a name that merely contains it is not a segment");
+    // Through a link, the segment is judged where the bytes land.
+    fs.mkdirSync(path.join(dir, "node_modules/pkg"), { recursive: true });
+    fs.symlinkSync(path.join(dir, "node_modules"), path.join(repo, "deps"), "dir");
+    assert.equal(noInstalls(path.join(repo, "deps/pkg/index.js")), false, "a link standing for an install is an install");
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }

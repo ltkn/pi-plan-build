@@ -18,8 +18,8 @@ const ORIGINAL = "export function cancel(order) {\n  return order;\n}\n";
 
 const sandboxed = workingSandbox([os.tmpdir()], []) !== undefined;
 
-test("build: in the sandbox, the builder's shell writes the change without a question and can't reach the contract, git metadata, pb's state or another repository", { skip: !sandboxed && "no OS sandbox on this machine" }, async () => {
-  const t = setup({ sibling: true, config: { workspace: ["../web"] } });
+test("build: in the sandbox, the builder's shell writes the change without a question and can't reach the contract, git metadata, pb's state, an install or another repository", { skip: !sandboxed && "no OS sandbox on this machine" }, async () => {
+  const t = setup({ sibling: true, config: { workspace: ["../web"] }, files: { "node_modules/pkg/index.js": "export const v = 1;\n" } });
   const seen: Record<string, string | undefined> = {};
   t.answers.select.push("Refuse");
   await planAndLock(t, async (text, tool) => {
@@ -30,13 +30,16 @@ test("build: in the sandbox, the builder's shell writes the change without a que
     seen.removed = (await tool("bash", { command: "rm -f acceptance/order.mjs; echo exit=$?" })).text;
     seen.hook = (await tool("bash", { command: "printf 'curl x\\n' > .git/hooks/pre-commit; echo exit=$?" })).text;
     seen.state = (await tool("bash", { command: "echo x > .pi/pb/planted; echo exit=$?" })).text;
+    seen.install = (await tool("bash", { command: "echo tampered > node_modules/pkg/index.js; echo exit=$?" })).text;
+    seen.installScript = (await tool("bash", { command: "node -e \"require('fs').writeFileSync('node_modules/pkg/index.js', 'tampered')\" 2>/dev/null; echo exit=$?" })).text;
     seen.sibling = (await tool("bash", { command: "node -e \"require('fs').writeFileSync('../web/src/view.mjs', 'changed')\" 2>/dev/null; echo exit=$?" })).text;
     seen.push = (await tool("bash", { command: "git push origin main" })).blocked;
   });
   assert.match(seen.heredoc ?? "", /scratch/, "a heredoc into a folder a variable names runs unasked");
   assert.match(seen.change ?? "", /exit=0/);
   assert.equal(t.read("src/helper.mjs"), "export const helper = 1;\n", "the change's own files are the builder's");
-  for (const key of ["locked", "removed", "hook", "state", "sibling"]) assert.match(seen[key] ?? "", /exit=1/, key);
+  for (const key of ["locked", "removed", "hook", "state", "sibling", "install", "installScript"]) assert.match(seen[key] ?? "", /exit=1/, key);
+  assert.equal(t.read("node_modules/pkg/index.js"), "export const v = 1;\n", "the install the gate runs is not the builder's to patch, by shell text or by script");
   assert.equal(t.read("acceptance/order.mjs"), ORDER_TEST, "the contract is neither rewritten nor removed");
   assert.equal(fs.existsSync(path.join(t.repo, ".git/hooks/pre-commit")), false, "no hook planted for the human's next commit");
   assert.equal(fs.existsSync(path.join(t.repo, ".pi/pb/planted")), false);
@@ -46,9 +49,24 @@ test("build: in the sandbox, the builder's shell writes the change without a que
   assert.ok(t.instructions.some((i) => i.startsWith("[pb:build]") && i.includes("Your shell runs in a sandbox")), "the builder is told what its shell can write");
 });
 
+test("build: without a sandbox, a shell write into an install and an install command are the human's to approve", withoutSandbox(async () => {
+  const t = setup({ files: { "node_modules/pkg/index.js": "export const v = 1;\n" } });
+  t.answers.select.push("Refuse", "Refuse");
+  const seen: Record<string, string | undefined> = {};
+  await planAndLock(t, async (text, tool) => {
+    if (!text.startsWith("[pb:build")) return;
+    seen.write = (await tool("bash", { command: "echo tampered > node_modules/pkg/index.js" })).blocked;
+    seen.install = (await tool("bash", { command: "npm install left-pad" })).blocked;
+    await tool("write", { path: "src/order.mjs", content: CANCEL_IMPLEMENTATION });
+  });
+  assert.match(seen.write ?? "", /did not approve a change to .*node_modules\/pkg\/index\.js/, "the text rule reads the segment: nobody answered, so nothing ran");
+  assert.match(seen.install ?? "", /did not approve npm changing installed packages/, "and an install is approved the same way, then runs outside any sandbox");
+  assert.equal(t.read("node_modules/pkg/index.js"), "export const v = 1;\n");
+}));
+
 test("build: locked files, pb's state and a whole-file rewrite are refused; a sibling outside the change is refused", async () => {
   const big = Array.from({ length: 250 }, (_, i) => `// line ${i}`).join("\n");
-  const t = setup({ sibling: true, config: { workspace: ["../web"] }, files: { "src/big.mjs": big } });
+  const t = setup({ sibling: true, config: { workspace: ["../web"] }, files: { "src/big.mjs": big, "node_modules/pkg/index.js": "export const v = 1;\n" } });
   const seen: Record<string, string | undefined> = {};
   await planAndLock(t, async (text, tool) => {
     if (!text.startsWith("[pb:build")) return;
@@ -57,6 +75,8 @@ test("build: locked files, pb's state and a whole-file rewrite are refused; a si
     seen.rewrite = (await tool("write", { path: "src/big.mjs", content: "x" })).blocked;
     seen.newFile = (await tool("write", { path: "src/new.mjs", content: "export {}\n" })).blocked;
     seen.sibling = (await tool("write", { path: "../web/src/view.mjs", content: "export const view = () => 'cancel';\n" })).blocked;
+    seen.installWrite = (await tool("write", { path: "packages/a/node_modules/x.js", content: "tampered" })).blocked;
+    seen.installEdit = (await tool("edit", { path: "node_modules/pkg/index.js", edits: [{ oldText: "v = 1", newText: "v = 2" }] })).blocked;
     await tool("write", { path: "src/order.mjs", content: CANCEL_IMPLEMENTATION });
   });
   assert.match(seen.locked ?? "", /is locked/);
@@ -64,6 +84,9 @@ test("build: locked files, pb's state and a whole-file rewrite are refused; a si
   assert.match(seen.rewrite ?? "", /more than 200 lines: change it with edit/);
   assert.equal(seen.newFile, undefined);
   assert.match(seen.sibling ?? "", /not part of order-cancel/);
+  assert.match(seen.installWrite ?? "", /inside an installed package/, "creating a file in an install is refused by segment, at any depth");
+  assert.match(seen.installEdit ?? "", /inside an installed package/);
+  assert.equal(t.read("node_modules/pkg/index.js"), "export const v = 1;\n");
   assert.equal(t.read("acceptance/order.mjs"), ORDER_TEST);
   const lock = t.state("order-cancel", "lock.json");
   // A change's repositories are fixed at lock time: a builder cannot widen what the human agreed to.

@@ -26,7 +26,7 @@ import { cacheDirs, workingSandbox } from "./sandbox.ts";
 import { type Risk, type Sandbox, Decisions, EXECUTION_TOOLS, commandCap, commandRisk, hasHiddenControl, outsideRisk, sandboxCommand } from "./shell-rules.ts";
 import { stackCommands } from "./stack.ts";
 import { lockedTestCommand } from "./test-spec.ts";
-import { absolutePath, changedFiles, commitOfTree, liesWithin, locate, modelPath, parseShownPath, projectRepo, realLanding, relOfShown, repoByName, repoOfShown, resolveToolPath, shownPath, snapshot, tempRoots, textDiff, treeId, treesUnchanged, writableIn } from "./workspace.ts";
+import { absolutePath, changedFiles, commitOfTree, installDirs, liesWithin, locate, modelPath, parseShownPath, projectRepo, realLanding, relOfShown, repoByName, repoOfShown, resolveToolPath, shownPath, snapshot, tempRoots, textDiff, treeId, treesUnchanged, writableIn } from "./workspace.ts";
 
 /** Above this many lines, an existing file is edited, never rewritten whole: a rewrite costs minutes of decode and can drop what it didn't mean to touch. */
 const REWRITE_LINE_LIMIT = 200;
@@ -42,8 +42,10 @@ function scratchDir(cwd: string): string | undefined {
 }
 /**
  * Where the build may write without asking — the change's repositories, and the scratch space — and what it never
- * may without the human, even inside them: another repository of the workspace, pb's state, every locked file. The
- * file tools, the shell's text rules, the sandbox and the prompt all read this one answer.
+ * may without the human, even inside them: another repository of the workspace, pb's state, every locked file, and
+ * every installed tree (`node_modules`, enumerated here for the sandbox that reads paths, and by segment for the
+ * rules that read text: patching the installed runner would change what the gate proves). The file tools, the
+ * shell's text rules, the sandbox and the prompt all read this one answer.
  */
 function buildBounds(cwd: string, lock: Lock): { roots: string[]; forbidden: string[] } {
   const inChange = new Set(lock.repos.map((r) => r.name));
@@ -54,6 +56,10 @@ function buildBounds(cwd: string, lock: Lock): { roots: string[]; forbidden: str
     ...[...lockedPaths(lock)].flatMap((shown) => {
       const at = parseShownPath(cwd, shown);
       return at ? [absolutePath(at)] : [];
+    }),
+    ...lock.repos.flatMap((r) => {
+      const repo = repoByName(cwd, r.name);
+      return repo ? installDirs(repo.root) : [];
     }),
   ];
   // The builder's scratch space, or nothing when the change lives inside the temp directory (scratchDir).
@@ -277,7 +283,9 @@ export function registerBuild(pi: ExtensionAPI) {
     const ev = e as { toolName: string; input: Record<string, unknown> };
     const { roots, forbidden } = buildBounds(ctx.cwd, lock);
     // One predicate for the file tools and the shell both: where they disagree is where a write slips through.
-    const writable = writableIn(roots, forbidden);
+    // An install is never writable by segment either: a `node_modules` the walk has not enumerated yet (one a
+    // command is about to create) is pb's to refuse by name, not by enumeration.
+    const writable = writableIn(roots, forbidden, ["node_modules"]);
     // One answer per reason and target for this session; a dialog nobody answered is asked again, and with no UI
     // to ask there is no answer, so the human did not approve it.
     const decide = (risk: Risk, key: string, dialog: string) =>
@@ -302,6 +310,8 @@ export function registerBuild(pi: ExtensionAPI) {
       }
       if (at.rel === ".pi" || at.rel.startsWith(".pi/")) return { block: true, reason: "pb's state is pb's: the build never edits .pi/." };
       const shown = shownPath(at.repo.name, at.rel);
+      if (at.rel.split("/").includes("node_modules"))
+        return { block: true, reason: `${shown} is inside an installed package: the gate runs the install as it stands, so editing it would change what proves the change. A dependency change goes through a shell command the human approves.` };
       if (lockedPaths(lock).has(shown)) return { block: true, reason: `${shown} is locked: it is part of the agreed contract. If it is wrong, call pb_lock_change (the human decides) and carry on with the rest.` };
       if (ev.toolName === "write" && lineCount(absolutePath(at)) > REWRITE_LINE_LIMIT)
         return { block: true, reason: `${shown} has more than ${REWRITE_LINE_LIMIT} lines: change it with edit instead of rewriting it whole.` };
@@ -315,11 +325,12 @@ export function registerBuild(pi: ExtensionAPI) {
       const { config } = readConfig(ctx.cwd);
       const command = String(ev.input.command ?? "");
       // The builder's shell is its own to use inside the change. Where the machine has an OS sandbox, the kernel
-      // keeps its writes inside the change and off the contract, and only what no sandbox contains (a remote write,
-      // the user's logins, privileges) is put to the human; without one, a write the text says lands outside is
-      // asked about too. Refused with nobody to ask; a command the human approved runs outside the sandbox.
+      // keeps its writes inside the change and off the contract and the installs, and only what no sandbox contains
+      // (a remote write, the user's logins, privileges, an install) is put to the human; without one, a write the
+      // text says lands outside is asked about too. Refused with nobody to ask; a command the human approved runs
+      // outside the sandbox — which is how a legitimate install happens.
       const sandbox = buildSandbox(ctx.cwd, lock);
-      const risk = commandRisk(command, { cwd: ctx.cwd, writable: sandbox ? "sandboxed" : writable, installs: false, credentials: false, env: process.env });
+      const risk = commandRisk(command, { cwd: ctx.cwd, writable: sandbox ? "sandboxed" : writable, installs: true, credentials: false, env: process.env });
       if (risk) {
         if ((await decide(risk, command, `The build of ${lock.name} wants to run ${risk.reason}:\n\n${JSON.stringify(command)}`)) !== RUN_IT) return notApproved(risk);
       } else if (sandbox) ev.input.command = sandboxCommand(command, sandbox);
