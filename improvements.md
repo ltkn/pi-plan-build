@@ -386,7 +386,18 @@ Suggested picking order is at the end. Nothing here is implemented yet.
   **Proof:** unit test with python `os.setsid()` sleeper (verified failing
   today) + normal-command regression.
 
-- [ ] **GATE-5 · P1 — Submodules: gate copy is an empty directory**
+- [x] **GATE-5 · P1 — Submodules: gate copy is an empty directory**
+  **Done (option 1 as analysed):** the gate copy materialises each
+  recorded gitlink at its recorded commit (`git clone --shared` +
+  detached checkout, nested to depth 3, `.git` dropped) instead of
+  judging an empty directory — clone+checkout, not `git archive`, whose
+  `export-ignore` can omit files a build needs. `submoduleProblems`
+  refuses by name at lock and at gate validation when a submodule is not
+  checked out or carries uncommitted changes (the snapshot records its
+  commit, so dirty contents would silently not be judged); a recorded
+  commit missing from the live store fails materialisation by name. No
+  interim lock refusal: the lock checks are the permanent form of it for
+  the cases that cannot be materialised.
   `stageTree` records gitlinks (`workspace.ts:347–360`); `read-tree`/
   `checkout-index` materialise empty dirs (`gate-workspace.ts:86–107`).
   Submodule changes are invisible to snapshots/diffs/hygiene; builds

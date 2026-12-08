@@ -18,7 +18,7 @@ import { lockedTestCommand } from "./test-spec.ts";
 import { stackCommands } from "./stack.ts";
 import { commandInputText, proveLocked } from "./locked-tests.ts";
 import { type ReportedCase, type TestFailure, type TestReport, type TestRunner, expectsReport, failureLines, testsFailed, withReport } from "./test-reports.ts";
-import { type Repo, absolutePath, changedFiles, parseShownPath, relOfShown, repoByName, repoOfShown, shownPath, snapshot, treesUnchanged, treeId } from "./workspace.ts";
+import { type Repo, absolutePath, changedFiles, parseShownPath, relOfShown, repoByName, repoOfShown, shownPath, snapshot, submoduleProblems, treesUnchanged, treeId } from "./workspace.ts";
 
 export type CheckName = "lock" | "contract fixtures" | "format" | "build" | "locked tests" | "tests" | "lint" | "analyzer";
 
@@ -171,6 +171,10 @@ export async function runGate(input: GateInput): Promise<GateResult> {
   for (const { repo, base } of input.repos) {
     const progress = (what: string) => input.onProgress?.(`${repo.name === "." ? "" : `${repo.name} · `}${what}`);
     const stack = stackCommands(repo.root, repo.name, config);
+    // A submodule the snapshot would record at a commit its working tree has moved away from is refused by
+    // name here, as at the lock: judging the recorded commit while the builder's submodule work sits
+    // uncommitted would prove a tree nobody has.
+    for (const problem of submoduleProblems(repo.root)) throw new Error(repo.name === "." ? problem : `${repo.name}: ${problem}`);
     // The first snapshot only selects the files to format; a formatter can change the tree afterwards.
     const first = snapshot(repo, "pb: gate: before formatting");
     if (!first) throw new Error(`pb could not snapshot ${repo.name === "." ? "the project" : repo.name}: is it a git repository with a commit?`);

@@ -435,6 +435,54 @@ export function treesUnchanged(repos: Repo[], snapshots: Record<string, string> 
 
 export const head = (repo: Repo): string | undefined => tryGit(repo.root, ["rev-parse", "--verify", "-q", "HEAD"])?.trim() || undefined;
 
+/** A submodule as a tree records it: its path in the tree and the commit that tree pins it at. */
+export interface SubmoduleRef {
+  rel: string;
+  sha: string;
+}
+
+const GITLINK_TREE = /^160000 commit ([0-9a-f]{40}(?:[0-9a-f]{24})?)\t([\s\S]*)$/;
+
+/** The gitlinks a tree (commit or tree id) records, at every depth of that tree: the submodules a snapshot of it holds. */
+export function gitlinksInTree(root: string, treeish: string): SubmoduleRef[] {
+  if (!COMMIT_ID.test(treeish)) return [];
+  return split0(tryGit(root, ["ls-tree", "-r", "-z", "--end-of-options", treeish]) ?? "").flatMap((line) => {
+    const m = GITLINK_TREE.exec(line);
+    return m ? [{ sha: m[1], rel: m[2] }] : [];
+  });
+}
+
+/** The gitlinks a repository's index records, with the commit each is pinned at there. */
+export function indexedSubmodules(root: string): SubmoduleRef[] {
+  return split0(tryGit(root, ["ls-files", "-z", "-s", "--cached"]) ?? "").flatMap((line) => {
+    const m = /^160000 ([0-9a-f]{40}(?:[0-9a-f]{24})?) \d+\t([\s\S]*)$/.exec(line);
+    return m ? [{ sha: m[1], rel: m[2] }] : [];
+  });
+}
+
+/**
+ * What would stop this repository's submodules being snapshotted and materialised as recorded, each named with
+ * its remedy: a submodule never checked out, or one whose working tree differs from the commit the
+ * superproject records — pb snapshots that commit, so uncommitted work inside a submodule would silently not
+ * be judged unless it is committed there first (the submodule workflow as it already is).
+ */
+export function submoduleProblems(root: string): string[] {
+  const problems: string[] = [];
+  for (const { rel } of indexedSubmodules(root)) {
+    const sub = path.join(root, ...rel.split("/"));
+    let checkedOut = false;
+    try {
+      checkedOut = !fs.lstatSync(sub).isSymbolicLink() && fs.existsSync(path.join(sub, ".git")) && tryGit(sub, ["rev-parse", "--verify", "-q", "HEAD"]) !== undefined;
+    } catch {
+      checkedOut = false;
+    }
+    if (!checkedOut) problems.push(`submodule ${rel} is recorded but not checked out: run \`git submodule update --init ${rel}\` first`);
+    else if ((tryGit(sub, ["status", "--porcelain", "-z"]) ?? "").length > 0)
+      problems.push(`submodule ${rel} has uncommitted changes: pb snapshots the commit recorded for it, so commit or stash them inside ${rel} first`);
+  }
+  return problems;
+}
+
 /** The files that differ between two commits. */
 /**
  * Where the installs of a tree stand, relative to its root: the root's `node_modules`, and a workspace

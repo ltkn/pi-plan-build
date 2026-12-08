@@ -8,7 +8,7 @@ import { DEFAULT_CONFIG, type Config } from "../extensions/pb/config.ts";
 import { gateReport, humanOnly, runGate } from "../extensions/pb/gate.ts";
 import { runnerConfigInputs } from "../extensions/pb/locked-tests.ts";
 import { enterLease, gateWorkspaceRoot, persistentGateWorkspace, releaseLease, removeGateWorkspace, removeStaleGateWorkspaces, settleLease } from "../extensions/pb/gate-workspace.ts";
-import { type Repo, cloneInstalls, projectRepo, snapshot } from "../extensions/pb/workspace.ts";
+import { type Repo, cloneInstalls, projectRepo, snapshot, submoduleProblems } from "../extensions/pb/workspace.ts";
 import { type Lock, sha256 } from "../extensions/pb/change.ts";
 import { sh } from "./harness.mts";
 import { tempDir } from "./temp.mts";
@@ -253,6 +253,31 @@ test("gate: a gate command writing into its copy's install cannot rewrite the re
   const result = await runGate({ cwd: r.root, config: config({ test: "node tamper.mjs" }), repos: [{ repo: r.repo, base: r.base }], format: false });
   assert.equal(result.ok, true, gateReport(result));
   assert.equal(fs.readFileSync(path.join(r.root, "node_modules/helper/index.mjs"), "utf8"), "export const ok = true;\n", "the gate judged a clone; the real install is as it was");
+});
+
+test("gate: a submodule's recorded tree is materialised in the copy, nested ones included, at the recorded commits", async () => {
+  const r = repoWith({
+    "src/a.mjs": "a\n",
+    "build.mjs": "import fs from 'node:fs';\nconst v = fs.readFileSync('vendor/sub/lib.mjs', 'utf8');\nconst inner = fs.readFileSync('vendor/sub/inner/deep.mjs', 'utf8');\nif (!v.includes('v = 2') || !inner.includes('v = 3')) process.exit(1);\n",
+  });
+  sh(r.root, [
+    "git config user.email t@t && git config user.name t",
+    "mkdir -p ../innersrc && git -C ../innersrc init -q && git -C ../innersrc config user.email t@t && git -C ../innersrc config user.name t && printf 'export const v = 3;\\n' > ../innersrc/deep.mjs && git -C ../innersrc add -A && git -C ../innersrc commit -qm inner",
+    "mkdir -p ../subsrc && git -C ../subsrc init -q && git -C ../subsrc config user.email t@t && git -C ../subsrc config user.name t && printf 'export const v = 1;\\n' > ../subsrc/lib.mjs && git -C ../subsrc -c protocol.file.allow=always submodule add -q ../innersrc inner && git -C ../subsrc add -A && git -C ../subsrc commit -qm sub-v1",
+    "git -c protocol.file.allow=always submodule add -q ../subsrc vendor/sub && git -C vendor/sub -c protocol.file.allow=always submodule update --init -q",
+    "printf 'export const v = 2;\\n' > vendor/sub/lib.mjs && git -C vendor/sub add -A && git -C vendor/sub -c user.email=t@t -c user.name=t commit -qm sub-v2 && git -C vendor/sub -c protocol.file.allow=always submodule update --init -q",
+    "git add -A && git commit -qm 'submodule at v2'",
+  ].join(" && "));
+  const base = snapshot(r.repo, "pb: test base")!;
+  r.write("src/a.mjs", "b\n");
+  const gate = () => runGate({ cwd: r.root, config: config({ build: "node build.mjs" }), repos: [{ repo: r.repo, base }], format: false });
+  const result = await gate();
+  assert.equal(result.ok, true, `the build in the copy reads the recorded submodule trees, nested included: ${gateReport(result)}`);
+  fs.writeFileSync(path.join(r.root, "vendor/sub/lib.mjs"), "export const v = 99;\n");
+  assert.deepEqual(submoduleProblems(r.root), ["submodule vendor/sub has uncommitted changes: pb snapshots the commit recorded for it, so commit or stash them inside vendor/sub first"], "the lock-side check names it the same way");
+  await assert.rejects(gate(), /submodule vendor\/sub has uncommitted changes/, "the gate refuses by name instead of judging the recorded commit over the builder's uncommitted work");
+  fs.writeFileSync(path.join(r.root, "vendor/sub/lib.mjs"), "export const v = 2;\n");
+  assert.deepEqual(submoduleProblems(r.root), [], "committed again, the submodule is the lock's to snapshot");
 });
 
 test("gate: a workspace package's own install is there in the private copy too", async () => {

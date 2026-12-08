@@ -20,7 +20,7 @@ import * as path from "node:path";
 import { type LockedFile, now, processAlive, sha256 } from "./change.ts";
 import type { GateRepo } from "./gate.ts";
 import { KEBAB_NAME } from "./names.ts";
-import { COMMIT_ID, type Repo, cloneInstalls, git, realPath, relOfShown, repoOfShown, split0, tryGit } from "./workspace.ts";
+import { COMMIT_ID, type Repo, cloneInstalls, git, gitlinksInTree, realPath, relOfShown, repoOfShown, shownPath, split0, tryGit } from "./workspace.ts";
 
 /** Report folders a build tool writes into its own root: cleared from the copy so any report found there is this run's. */
 const REPORT_DIRS = new Set(["surefire-reports", "failsafe-reports", "test-results"]);
@@ -140,6 +140,47 @@ function removeStray(sourceRoot: string, dest: string, index: string): void {
   }
 }
 
+/** How deep materialisation follows submodules nested in submodules: past this the gate refuses by name rather than half-copying a tree. */
+const MAX_SUBMODULE_DEPTH = 3;
+
+/**
+ * Fill each gitlink of the snapshot with the tree its recorded commit holds, cloned shared from the live
+ * submodule and checked out at that commit — the empty directory checkout-index leaves is not a buildable
+ * tree. Keyed to the recorded sha, never to the live checkout's HEAD or working files: what the gate judges
+ * is the snapshot, and a submodule whose working tree has moved since (refused earlier by `submoduleProblems`)
+ * is not silently judged either. A recorded commit missing from the live store fails by name here, loudly,
+ * instead of leaving an empty folder the build then fails on opaquely.
+ */
+function materialiseSubmodules(repo: Repo, commit: string, dest: string): void {
+  const walk = (treeRoot: string, treeish: string, destBase: string, liveBase: string, prefix: string, depth: number): void => {
+    for (const ref of gitlinksInTree(treeRoot, treeish)) {
+      const shown = shownPath(repo.name, prefix ? `${prefix}/${ref.rel}` : ref.rel);
+      const target = path.join(destBase, ...ref.rel.split("/"));
+      const live = path.join(liveBase, ...ref.rel.split("/"));
+      let liveStat: fs.Stats;
+      try {
+        liveStat = fs.lstatSync(live);
+      } catch {
+        throw new Error(`pb cannot materialise submodule ${shown}: it is not checked out in the working tree (run \`git submodule update --init ${ref.rel}\`)`);
+      }
+      if (liveStat.isSymbolicLink()) throw new Error(`pb cannot materialise submodule ${shown}: a link stands where the submodule is recorded, and pb does not follow it into somebody else's tree`);
+      if (!fs.existsSync(path.join(live, ".git")))
+        throw new Error(`pb cannot materialise submodule ${shown}: it is recorded but not checked out in the working tree (a nested submodule is initialised with \`git submodule update --init --recursive\` in its parent)`);
+      fs.rmSync(target, { recursive: true, force: true });
+      if (tryGit(destBase, ["clone", "--quiet", "--shared", "--no-checkout", "--", live, target]) === undefined)
+        throw new Error(`pb cannot materialise submodule ${shown}: ${live} is not a repository pb can clone from`);
+      if (tryGit(target, ["checkout", "-q", "-f", "--end-of-options", ref.sha]) === undefined)
+        throw new Error(`pb cannot materialise submodule ${shown}: commit ${ref.sha} is not present in ${live} (fetch it there first)`);
+      fs.rmSync(path.join(target, ".git"), { recursive: true, force: true });
+      const nested = gitlinksInTree(live, ref.sha);
+      if (!nested.length) continue;
+      if (depth >= MAX_SUBMODULE_DEPTH) throw new Error(`pb cannot materialise submodule ${shown}: submodules nested past depth ${MAX_SUBMODULE_DEPTH} are not materialised`);
+      walk(live, ref.sha, target, live, prefix ? `${prefix}/${ref.rel}` : ref.rel, depth + 1);
+    }
+  };
+  walk(repo.root, commit, dest, repo.root, "", 0);
+}
+
 /** The locked bytes, written read-only: a build script cannot change the contract the tests run against. */
 function writeLocked(copies: Map<string, string>, locked: LockedFile[], lockedBytes: Map<string, string>): void {
   for (const f of locked) {
@@ -187,6 +228,7 @@ function fillWorkspace(root: string, repos: GateRepo[], snapshots: Record<string
     if (warm) unlockLocked(root, repo.name, locked);
     resetCopy(repo, commit, dest, path.join(root, `index-${copyName(repo.name)}`));
     clearReportDirs(dest);
+    materialiseSubmodules(repo, commit, dest);
     copies.set(repo.name, dest);
     out.push({ repo: { name: repo.name, root: dest }, base });
   }

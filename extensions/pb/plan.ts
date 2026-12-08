@@ -32,7 +32,7 @@ import { MAX_TEST_FILES } from "./review-tools.ts";
 import { stackCommands } from "./stack.ts";
 import { writeTests } from "./test-writer.ts";
 import { cannotLoad, runnerOf, testScriptName, testsFailed } from "./test-reports.ts";
-import { type Located, type Repo, PROJECT, absolutePath, changedFiles, installDirs, locate, modelPath, parseShownPath, projectRepo, repoByName, shownPath, siblingRepo, snapshot, tempRoots, treeId, writableIn } from "./workspace.ts";
+import { type Located, type Repo, PROJECT, absolutePath, changedFiles, installDirs, locate, modelPath, parseShownPath, projectRepo, repoByName, shownPath, siblingRepo, snapshot, submoduleProblems, tempRoots, treeId, writableIn } from "./workspace.ts";
 
 /** One behaviour the writer turns into a test: a line, not a specification. */
 const MAX_BEHAVIOUR_CHARS = 1_000;
@@ -879,6 +879,11 @@ export function registerPlan(pi: ExtensionAPI) {
       const repos = new Map<string, Repo>([[PROJECT, projectRepo(ctx.cwd)]]);
       for (const f of [...tests, ...fixtures.flatMap((x) => [x.source, ...x.copies])]) repos.set(f.at.repo.name, f.at.repo);
       for (const r of named) if (r) repos.set(r.name, r);
+      // A submodule is snapshotted at the commit recorded for it: one never checked out, or carrying
+      // uncommitted work the snapshot would silently leave behind, stops the lock by name here instead of
+      // the gate judging an empty folder or stale bytes later.
+      const submoduleIssues = [...repos.values()].flatMap((repo) => submoduleProblems(repo.root).map((p) => (repo.name === PROJECT ? p : `${repo.name}: ${p}`)));
+      if (submoduleIssues.length) throw new Error(`Not locked:\n${submoduleIssues.map((p) => `- ${p}`).join("\n")}`);
       const bases: { name: string; base: string }[] = [];
       for (const repo of repos.values()) {
         const base = snapshot(repo, `pb: base of ${name}`);
