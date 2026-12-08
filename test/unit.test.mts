@@ -21,6 +21,7 @@ import { builderPrompt } from "../extensions/pb/prompts.ts";
 import { cacheDirs } from "../extensions/pb/sandbox.ts";
 import { recoverPendingLock } from "../extensions/pb/plan.ts";
 import { writerSteps } from "../extensions/pb/test-writer.ts";
+import { recordFreshRun } from "../extensions/pb/runner.ts";
 import { writableIn } from "../extensions/pb/workspace.ts";
 import { Decisions, commandCap, commandRisk, sandboxCommand, scrubPrefix, scrubbedEnv } from "../extensions/pb/shell-rules.ts";
 import { cannotLoad, expectsReport, failureLines, parseJUnitXml, parseVitestJson } from "../extensions/pb/test-reports.ts";
@@ -39,6 +40,32 @@ const workspace = () => {
   }
   return { ws, app: path.join(ws, "app") };
 };
+
+test("fresh runs: recordFreshRun writes pb's log and the session usage Pi counts", () => {
+  const root = fs.realpathSync(tempDir("pb-runlog-"));
+  const recorded: unknown[] = [];
+  const pi = { appendUsage: (rec: unknown) => { recorded.push(rec); } } as unknown as Parameters<typeof recordFreshRun>[0];
+  const usage = { tokens: { input: 100, output: 40, cacheRead: 10, cacheWrite: 5, peakContext: 155 }, costs: { input: 0.1, output: 0.2, cacheRead: 0.01, cacheWrite: 0.02 }, cost: 0.33, turns: 3, ms: 1234 };
+  recordFreshRun(pi, root, "explorer", { ...usage, provider: "p", model: "m" });
+  assert.deepEqual(recorded, [
+    {
+      kind: "pb",
+      provider: "p",
+      model: "m",
+      usage: { input: 100, output: 40, cacheRead: 10, cacheWrite: 5, totalTokens: 155, cost: { input: 0.1, output: 0.2, cacheRead: 0.01, cacheWrite: 0.02, total: 0.33 } },
+      note: "explorer",
+    },
+  ]);
+  const logged = JSON.parse(fs.readFileSync(path.join(root, ".pi/pb/log.jsonl"), "utf8").trim().split("\n")[0]);
+  assert.deepEqual(
+    { type: logged.type, role: logged.role, provider: logged.provider, model: logged.model, input: logged.input, cacheRead: logged.cacheRead, peakContext: logged.peakContext, cost: logged.cost, turns: logged.turns, ms: logged.ms },
+    { type: "run", role: "explorer", provider: "p", model: "m", input: 100, cacheRead: 10, peakContext: 155, cost: 0.33, turns: 3, ms: 1234 },
+  );
+  // A stream that named no provider/model is still logged; there is nothing to attribute session usage to.
+  recordFreshRun(pi, root, "trier", usage);
+  assert.equal(recorded.length, 1, "no appendUsage without a provider and model");
+  assert.equal(JSON.parse(fs.readFileSync(path.join(root, ".pi/pb/log.jsonl"), "utf8").trim().split("\n")[1]).type, "run");
+});
 
 test("writer steps: the budget scales with the behaviours, floored and capped", () => {
   assert.equal(writerSteps(1), 40, "one behaviour gets the floor, not the flat 80");
@@ -424,16 +451,18 @@ test("report: the cost line counts the human's interruptions and where the time 
     { at: "2026-12-04 11:40:00", type: "asked", change: "order-cancel", body: "asks to change the locked file x", ms: 150_000 },
     { at: "2026-12-04 11:41:00", type: "asked", change: "order-cancel", body: "shows a requested change to a locked file", ms: 400_000, requested: true },
     { at: "2026-12-04 11:42:00", type: "asked", change: "another-change", body: "not this change's", ms: 999_000 },
+    { at: "2026-12-04 11:20:00", type: "run", role: "test-writer", input: 200_000, output: 50_000, cacheRead: 0, cacheWrite: 0, cost: 0.25 },
     { at: "2026-12-04 12:00:00", type: "gate", change: "order-cancel", ok: false, ms: 300_000 },
     { at: "2026-12-04 12:30:00", type: "gate", change: "order-cancel", ok: true, ms: 420_000 },
     { at: "2026-12-04 12:45:00", type: "review", change: "order-cancel", mode: "full", ms: 750_000 },
+    { at: "2026-12-04 12:46:00", type: "run", role: "reviewer", input: 1_200_000, output: 300_000, cacheRead: 500_000, cacheWrite: 100_000, cost: 1.5 },
   ];
   fs.mkdirSync(path.join(root, ".pi/pb"), { recursive: true });
   fs.writeFileSync(path.join(root, ".pi/pb/log.jsonl"), `${entries.map((e) => JSON.stringify(e)).join("\n")}\nnot json\n`);
   const lock = { requests: [{ status: "granted" }, { status: "refused" }] } as unknown as Lock;
   assert.equal(
     costLine(root, "order-cancel", lock, Date.parse("2026-12-04T13:00:00Z")),
-    "Cost: you were asked 2 times (4 min answering) · planning 75 min · building 105 min, of which 2 gate runs 12 min and 1 review 13 min · 2 requests to change a locked test (1 granted).",
+    "Cost: you were asked 2 times (4 min answering) · planning 75 min · building 105 min, of which 2 gate runs 12 min and 1 review 13 min · 2 fresh runs · 2.35M tokens · $1.75 · 2 requests to change a locked test (1 granted).",
   );
   assert.equal(costLine(root, "never-locked", lock), undefined);
 });

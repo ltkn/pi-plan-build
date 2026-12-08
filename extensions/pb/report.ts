@@ -124,12 +124,17 @@ const minutes = (ms: number): string => {
 };
 
 const logTime = (entry: Record<string, unknown>): number => Date.parse(`${String(entry.at).replace(" ", "T")}Z`);
-const msOf = (entry: Record<string, unknown>): number => (typeof entry.ms === "number" && Number.isFinite(entry.ms) && entry.ms >= 0 ? entry.ms : 0);
+const numOf = (v: unknown): number => (typeof v === "number" && Number.isFinite(v) && v >= 0 ? v : 0);
+const msOf = (entry: Record<string, unknown>): number => numOf(entry.ms);
+
+/** A token count as a person reads it in the cost line. */
+const tokensText = (n: number): string => (n >= 1_000_000 ? `${(n / 1_000_000).toFixed(2)}M` : n >= 1_000 ? `${Math.round(n / 1_000)}k` : `${Math.round(n)}`);
 
 /**
  * What a change cost, from pb's own log: how often the human was interrupted and how long they took to answer
- * (a dialog they asked for is not an interruption), and where the time went — planning, building, and of the
- * building the gate's runs and the reviews. Counted from the planning that led to this lock; undefined without one.
+ * (a dialog they asked for is not an interruption), where the time went — planning, building, and of the
+ * building the gate's runs and the reviews — and what the fresh runs spent in tokens and cost. Counted from
+ * the planning that led to this lock; undefined without one.
  */
 export function costLine(cwd: string, name: string, lock: Lock, nowMs = Date.now()): string | undefined {
   const log = readLog(cwd);
@@ -143,12 +148,16 @@ export function costLine(cwd: string, name: string, lock: Lock, nowMs = Date.now
   const gates = since.filter((e) => e.type === "gate" && e.change === name);
   const reviews = since.filter((e) => e.type === "review" && e.change === name);
   const answering = asked.reduce((sum, e) => sum + msOf(e), 0);
+  const runs = since.filter((e) => e.type === "run");
+  const runTokens = runs.reduce((sum, e) => sum + numOf(e.input) + numOf(e.output) + numOf(e.cacheRead) + numOf(e.cacheWrite), 0);
+  const runCost = runs.reduce((sum, e) => sum + numOf(e.cost), 0);
   const granted = lock.requests.filter((r) => r.status === "granted").length;
   const byReferee = lock.requests.filter((r) => r.status === "granted" && r.decidedBy === "referee").length;
   const parts = [
     asked.length ? `you were asked ${asked.length} time${asked.length === 1 ? "" : "s"} (${minutes(answering)} answering)` : "you were asked nothing",
     ...(planned >= 0 ? [`planning ${minutes(logTime(log[locked]) - logTime(log[planned]))}`] : []),
     `building ${minutes(nowMs - logTime(log[locked]))}${gates.length || reviews.length ? `, of which ${[gates.length ? `${gates.length} gate run${gates.length === 1 ? "" : "s"} ${minutes(gates.reduce((sum, e) => sum + msOf(e), 0))}` : "", reviews.length ? `${reviews.length} review${reviews.length === 1 ? "" : "s"} ${minutes(reviews.reduce((sum, e) => sum + msOf(e), 0))}` : ""].filter(Boolean).join(" and ")}` : ""}`,
+    ...(runs.length ? [`${runs.length} fresh run${runs.length === 1 ? "" : "s"} · ${tokensText(runTokens)} tokens${runCost > 0 ? ` · $${runCost.toFixed(2)}` : ""}`] : []),
     ...(lock.requests.length ? [`${lock.requests.length} request${lock.requests.length === 1 ? "" : "s"} to change a locked test (${granted} granted${byReferee ? `, ${byReferee} by the referee` : ""})`] : []),
   ];
   return `Cost: ${parts.join(" · ")}.`;

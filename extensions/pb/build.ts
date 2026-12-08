@@ -528,6 +528,7 @@ async function afterGreenGate(
   // The follow-up checks those, and the P2s a human's direction gave the builder: neither is ever counted as owed.
   const checked = judged ? sentToCheck(judged, o.lock) : [];
   const run = await runReviewer({
+    pi,
     cwd: ctx.cwd,
     config: o.config,
     model: o.config.reviewer.model ?? (ctx.model ? `${ctx.model.provider}/${ctx.model.id}` : undefined),
@@ -791,6 +792,7 @@ async function decideLockChanges(pi: ExtensionAPI, ctx: ExtensionContext, lock: 
   const judged = pending.filter((r) => !weakens.has(r.id) && r.ruledKey !== keyOf(r));
   const { rulings, questions } = judged.length
     ? await runReferee({
+        pi,
         cwd: ctx.cwd,
         model: o.config.reviewer.model ?? (ctx.model ? `${ctx.model.provider}/${ctx.model.id}` : undefined),
         thinking: o.config.reviewer.thinking ?? o.thinking,

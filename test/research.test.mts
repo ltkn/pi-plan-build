@@ -34,6 +34,16 @@ test("explore: answers from a fresh context with read tools only, no shell and n
   for (const flag of ["--no-context-files", "--no-skills", "--no-prompt-templates"]) assert.ok(args.includes(flag), `${flag} keeps a fresh run to its brief`);
 });
 
+test("explore: the run's spend is logged for the change's cost line", async () => {
+  const t = setup();
+  await t.tool("pb_explore", { question: "where is cancel?" });
+  const entries = fs.readFileSync(path.join(t.repo, ".pi/pb/log.jsonl"), "utf8").trim().split("\n").map((l) => JSON.parse(l));
+  const run = entries.find((e: { type?: string }) => e.type === "run");
+  assert.equal(run?.role, "explorer");
+  assert.equal(run?.input, 3_000, "the mock's reported input tokens, summed over the run");
+  assert.equal(run?.output, 400);
+});
+
 test("explore: the system prompt carries the context file's headings index, not its body", async () => {
   const t = setup();
   fs.writeFileSync(path.join(t.repo, "AGENTS.md"), "# Map\nbody that stays on disk\n## Standards\nengineering body that also stays on disk\n");

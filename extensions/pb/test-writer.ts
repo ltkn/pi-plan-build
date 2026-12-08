@@ -13,7 +13,7 @@ import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import { fileURLToPath } from "node:url";
-import type { AgentToolResult, ExtensionContext } from "@earendil-works/pi-coding-agent";
+import type { AgentToolResult, ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { TEXT_LIMITS } from "./change.ts";
 import type { Config } from "./config.ts";
 import { nativeRunnerOf } from "./locked-tests.ts";
@@ -21,7 +21,7 @@ import { safeLine } from "./markdown.ts";
 import { WRITER_PROMPT, testWriterSystem, writerBrief, writerFinalTurn } from "./prompts.ts";
 import { askHuman, painter, privateWorkspace } from "./research.ts";
 import { WRITER_TOOL } from "./review-tools.ts";
-import { type RunResult, runFresh } from "./runner.ts";
+import { type RunResult, recordFreshRun, runFresh } from "./runner.ts";
 import { workingSandbox } from "./sandbox.ts";
 import { workspaceSiblings } from "./session.ts";
 import { stackCommands } from "./stack.ts";
@@ -86,6 +86,7 @@ function silence(r: RunResult): string {
  * planner wrote itself, are in the copy before it starts, so a test can read them as it will in the real tree.
  */
 export async function writeTests(o: {
+  pi: ExtensionAPI;
   ctx: ExtensionContext;
   config: Config;
   model?: string;
@@ -138,6 +139,7 @@ export async function writeTests(o: {
       onActivity: painter(o.onUpdate),
       ask: (dialog) => askHuman(ctx, dialog),
     });
+    recordFreshRun(o.pi, ctx.cwd, "test-writer", run);
     const call = [...run.toolCalls].reverse().find((c) => c.name === WRITER_TOOL);
     const args = call?.arguments;
     if (!isRecord(args) || !Array.isArray(args.tests)) return { tests: [], problem: silence(run) };

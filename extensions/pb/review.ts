@@ -22,7 +22,7 @@ import { safeLine, scrubSecrets } from "./markdown.ts";
 import { FOLLOW_UP_SYSTEM, REVIEW_PROMPT, REVIEWER_SYSTEM, followUpBrief, reviewBrief, reviewFinalTurn } from "./prompts.ts";
 import { finalReport, findingsReport, openBlocking, silenceOf, verdictOf } from "./report.ts";
 import { FOLLOW_UP_TOOL, MAX_FINDINGS, REPORT_TOOL } from "./review-tools.ts";
-import { runFresh } from "./runner.ts";
+import { recordFreshRun, runFresh } from "./runner.ts";
 import { activeChange, changeRepos, cmd, post, sessionOf, workspaceSiblings } from "./session.ts";
 import { commitTree, diffText, head, projectRepo, snapshot, treeId } from "./workspace.ts";
 
@@ -140,6 +140,7 @@ export interface ReviewerRun {
 }
 
 export interface ReviewInput {
+  pi: ExtensionAPI;
   cwd: string;
   config: Config;
   model?: string;
@@ -291,6 +292,7 @@ export async function runReviewer(o: ReviewInput): Promise<ReviewerRun> {
     sessionDir: o.sessionDir,
     onActivity: (line) => o.onActivity(line),
   });
+  recordFreshRun(o.pi, o.cwd, "reviewer", run);
   const call = [...run.toolCalls].reverse().find((c) => c.name === tool);
   const parsed = call ? (followUp ? parseFollowUp(call.arguments) : parseReport(call.arguments)) : undefined;
   return {
@@ -343,6 +345,7 @@ export function registerReview(pi: ExtensionAPI) {
 
       status("review running");
       const run = await runReviewer({
+        pi,
         cwd: ctx.cwd,
         config,
         model: config.reviewer.model ?? (ctx.model ? `${ctx.model.provider}/${ctx.model.id}` : undefined),

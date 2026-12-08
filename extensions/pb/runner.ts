@@ -7,6 +7,8 @@ import { spawn } from "node:child_process";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
+import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
+import { appendLog } from "./change.ts";
 import { TRY_GUARD_ENV, TRY_GUARD_EXTENSION, readTryGuardSettings } from "./try-guard.ts";
 import { projectContextIndex } from "./workspace.ts";
 
@@ -81,6 +83,11 @@ export interface RunResult {
   turns: number;
   /** token usage summed over all turns; peakContext = the largest prompt one turn sent (how full the context got) */
   tokens: { input: number; output: number; cacheRead: number; cacheWrite: number; peakContext: number };
+  /** cost summed over all turns, by kind, where providers reported the breakdown */
+  costs: { input: number; output: number; cacheRead: number; cacheWrite: number };
+  /** provider and model the run's messages came from (last wins), when the stream named them */
+  provider?: string;
+  model?: string;
   /** wall-clock duration of the call */
   ms: number;
   /** the caller's signal stopped it */
@@ -89,6 +96,47 @@ export interface RunResult {
   stoppedBy?: "time" | "idle" | "steps";
   /** the saved session file (with sessionDir) */
   sessionFile?: string;
+}
+
+/** What one fresh run cost, as the ledgers record it: `RunResult` whole, or the same read back from a reviewer. */
+export type RunUsage = Pick<RunResult, "tokens" | "cost" | "costs" | "provider" | "model" | "turns" | "ms" | "stoppedBy">;
+
+/**
+ * Records one fresh run in both ledgers that read it: pb's own log (the final report's cost line sums it) and
+ * the caller session's usage via `pi.appendUsage` (Pi 1.8+: footer cost and `/session` stats count a subagent's
+ * spend; on Pi 1.7 the log alone stands). `cwd` is the real project, never the run's scratch copy.
+ */
+export function recordFreshRun(pi: ExtensionAPI, cwd: string, role: string, r: RunUsage): void {
+  appendLog(cwd, {
+    type: "run",
+    role,
+    ...(r.provider ? { provider: r.provider } : {}),
+    ...(r.model ? { model: r.model } : {}),
+    input: r.tokens.input,
+    output: r.tokens.output,
+    cacheRead: r.tokens.cacheRead,
+    cacheWrite: r.tokens.cacheWrite,
+    peakContext: r.tokens.peakContext,
+    cost: r.cost,
+    turns: r.turns,
+    ms: r.ms,
+    ...(r.stoppedBy ? { stoppedBy: r.stoppedBy } : {}),
+  });
+  if (r.provider && r.model)
+    pi.appendUsage?.({
+      kind: "pb",
+      provider: r.provider,
+      model: r.model,
+      usage: {
+        input: r.tokens.input,
+        output: r.tokens.output,
+        cacheRead: r.tokens.cacheRead,
+        cacheWrite: r.tokens.cacheWrite,
+        totalTokens: r.tokens.input + r.tokens.output + r.tokens.cacheRead + r.tokens.cacheWrite,
+        cost: { input: r.costs.input, output: r.costs.output, cacheRead: r.costs.cacheRead, cacheWrite: r.costs.cacheWrite, total: r.cost },
+      },
+      note: role,
+    });
 }
 
 function piInvocation(args: string[]): { command: string; args: string[] } {
@@ -182,6 +230,7 @@ async function runFreshProcess(o: RunOptions): Promise<RunResult> {
     cost: 0,
     turns: 0,
     tokens: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, peakContext: 0 },
+    costs: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
     ms: 0,
     aborted: false,
   };
@@ -300,6 +349,12 @@ async function runFreshProcess(o: RunOptions): Promise<RunResult> {
         t.cacheRead += u.cacheRead ?? u.cached_tokens ?? 0;
         t.cacheWrite += u.cacheWrite ?? 0;
         t.peakContext = Math.max(t.peakContext, (u.input ?? 0) + (u.cacheRead ?? 0) + (u.cacheWrite ?? 0));
+        res.costs.input += u.cost?.input ?? 0;
+        res.costs.output += u.cost?.output ?? 0;
+        res.costs.cacheRead += u.cost?.cacheRead ?? 0;
+        res.costs.cacheWrite += u.cost?.cacheWrite ?? 0;
+        if (typeof m.provider === "string") res.provider = m.provider;
+        if (typeof m.model === "string") res.model = m.model;
         o.onUsage?.({ input: t.input, output: t.output, cacheRead: t.cacheRead, cacheWrite: t.cacheWrite });
         if (m.stopReason) res.stopReason = m.stopReason;
         if (m.errorMessage) res.error = m.errorMessage;

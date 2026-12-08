@@ -405,6 +405,7 @@ async function testsFromWriter(
   // The tests are written in a fresh context, from the brief and the behaviours: the conversation keeps its room
   // for the plan, and a behaviour the brief can't carry shows up now rather than in the build.
   const wrote = await writeTests({
+    pi,
     ctx,
     config,
     model: ctx.model ? `${ctx.model.provider}/${ctx.model.id}` : undefined,

@@ -6,7 +6,7 @@ import { askConfirm, askSelect } from "./ask.ts";
 import { STATE_DIR, readActive } from "./change.ts";
 import { readConfig } from "./config.ts";
 import { EXPLORER_SYSTEM, explorerBrief, trierSystem, tryBrief } from "./prompts.ts";
-import { type Dialog, type RunResult, runFresh } from "./runner.ts";
+import { type Dialog, type RunResult, recordFreshRun, runFresh } from "./runner.ts";
 import { Type } from "./schema.ts";
 import { workingSandbox } from "./sandbox.ts";
 import { TRY_GUARD_ENV, TRY_GUARD_EXTENSION, type TryGuardSettings, trySandboxRoots } from "./try-guard.ts";
@@ -293,6 +293,7 @@ export function registerResearch(pi: ExtensionAPI) {
         sessionDir: sessionDir(ctx.cwd),
         onActivity: paint,
       });
+      recordFreshRun(pi, ctx.cwd, "explorer", r);
       const result = outcome("The explorer", r, config.maxResearchSteps, `exploreTimeoutSec (${config.exploreTimeoutSec}s)`);
       if ("error" in result) throw new Error(result.error);
       return answer(result.text);
@@ -355,6 +356,7 @@ export function registerResearch(pi: ExtensionAPI) {
       } finally {
         await fs.promises.rm(copy.root, { recursive: true, force: true });
       }
+      recordFreshRun(pi, ctx.cwd, "trier", r);
       const note = "\n\npb ran this in a scratch copy of the workspace. It is not a sandbox: what the human approved ran as them.";
       const result = outcome("The experiment", r, config.maxResearchSteps, `tryTimeoutSec (${settings.runSec}s)`);
       if ("error" in result) throw new Error(`${result.error}${note}`);

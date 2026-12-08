@@ -9,12 +9,13 @@
  */
 import * as fs from "node:fs";
 import { fileURLToPath } from "node:url";
+import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { TEXT_LIMITS } from "./change.ts";
 import { countAssertions, countTestCases, hasSkippedCase } from "./diff-checks.ts";
 import { safeLine } from "./markdown.ts";
 import { REFEREE_PROMPT, REFEREE_SYSTEM, refereeBrief, refereeFinalTurn } from "./prompts.ts";
 import { REFEREE_TOOL } from "./review-tools.ts";
-import { runFresh } from "./runner.ts";
+import { recordFreshRun, runFresh } from "./runner.ts";
 import { textDiff } from "./workspace.ts";
 
 const REVIEW_TOOLS = fileURLToPath(new URL("./review-tools.ts", import.meta.url));
@@ -70,6 +71,7 @@ export interface Rulings {
  * only requests it ruled contract, each in one question at most; whatever it leaves unasked, pb asks in its own words.
  */
 export async function runReferee(o: {
+  pi: ExtensionAPI;
   cwd: string;
   model?: string;
   thinking?: string;
@@ -96,6 +98,7 @@ export async function runReferee(o: {
     sessionDir: o.sessionDir,
     onActivity: () => {},
   });
+  recordFreshRun(o.pi, o.cwd, "referee", run);
   const call = [...run.toolCalls].reverse().find((c) => c.name === REFEREE_TOOL);
   return readRulings(call?.arguments, new Set(o.cases.map((c) => c.id)));
 }

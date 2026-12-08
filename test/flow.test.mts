@@ -51,7 +51,7 @@ test("flow: the final report says what the change cost: each interruption, plann
   };
   await t.run("plan", "cancel orders");
   await t.run("build");
-  assert.match(t.lastPost(), /\nCost: you were asked 1 time \(under a minute answering\) · planning under a minute · building under a minute, of which 1 gate run under a minute and 1 review under a minute\.\n/);
+  assert.match(t.lastPost(), /\nCost: you were asked 1 time \(under a minute answering\) · planning under a minute · building under a minute, of which 1 gate run under a minute and 1 review under a minute · 2 fresh runs · [\d.]+k tokens\.\n/, "in fresh runs: the writer's and the reviewer's spend, counted");
   const asked = fs.readFileSync(path.join(t.repo, ".pi/pb/log.jsonl"), "utf8").split("\n").filter((l) => l.includes('"asked"'));
   assert.equal(asked.length, 1);
   assert.doesNotMatch(asked[0], /echo x/, "the log holds pb's reason, never the command's text");
