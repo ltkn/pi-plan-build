@@ -55,6 +55,8 @@ export interface LockChangeRequest {
   decidedBy?: "human" | "referee";
   /** the referee's reason, when it ruled */
   ruling?: string;
+  /** sha256 of brief + locked hash + this proposal, when the referee last ruled on exactly that: an unchanged request is not re-ruled */
+  ruledKey?: string;
 }
 
 export interface Lock {
@@ -296,7 +298,8 @@ const decodeRequest = (x: unknown): LockChangeRequest | undefined => {
   if (status !== "pending" && status !== "granted" && status !== "refused") return undefined;
   if (x.decidedBy !== undefined && x.decidedBy !== "human" && x.decidedBy !== "referee") return undefined;
   if (x.ruling !== undefined && !(isString(x.ruling) && x.ruling.length <= TEXT_LIMITS.refereeWhy && !hasHiddenControl(x.ruling))) return undefined;
-  return { id: x.id, path: x.path, reason: x.reason, content: x.content, status, at: x.at, ...(x.decidedBy ? { decidedBy: x.decidedBy } : {}), ...(isString(x.ruling) ? { ruling: x.ruling } : {}) };
+  if (x.ruledKey !== undefined && !(isString(x.ruledKey) && /^[0-9a-f]{64}$/.test(x.ruledKey))) return undefined;
+  return { id: x.id, path: x.path, reason: x.reason, content: x.content, status, at: x.at, ...(x.decidedBy ? { decidedBy: x.decidedBy } : {}), ...(isString(x.ruling) ? { ruling: x.ruling } : {}), ...(isString(x.ruledKey) ? { ruledKey: x.ruledKey } : {}) };
 };
 
 /** Decode a lock from any source: the one validation rule shared by read-back and writes. */
@@ -376,7 +379,8 @@ const decodeGateResult = (x: unknown): GateResult | undefined => {
   const unattributed = arrayOf(x.unattributed, (s) => (isString(s) ? s : undefined));
   const snapshots = recordOf(x.snapshots, (v) => (isCommit(v) ? v : undefined));
   if (!checks || !weakening || !blocking || !notes || !unattributed || !snapshots) return undefined;
-  return { at: x.at, ok: x.ok, checks, weakening, blocking, notes, unattributed, snapshots };
+  if (x.key !== undefined && !(isString(x.key) && /^[0-9a-f]{64}$/.test(x.key))) return undefined;
+  return { at: x.at, ok: x.ok, ...(isString(x.key) ? { key: x.key } : {}), checks, weakening, blocking, notes, unattributed, snapshots };
 };
 
 export function readGate(cwd: string, name: string): GateState {

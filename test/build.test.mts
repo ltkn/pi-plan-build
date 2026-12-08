@@ -9,6 +9,7 @@ import { afterEach, test } from "node:test";
 import { type Finding, type Lock, TEXT_LIMITS, markLiveSession, forgetLiveSession } from "../extensions/pb/change.ts";
 import { CANCEL_IMPLEMENTATION, LOCK, ORDER_TEST, planAndLock, setup, sh, type ToolResult, withoutSandbox } from "./harness.mts";
 import { anotherPass } from "../extensions/pb/build.ts";
+import { gateWorkspaceRoot } from "../extensions/pb/gate-workspace.ts";
 import { mechanicallyWeakens, readRulings } from "../extensions/pb/referee.ts";
 
 afterEach(() => delete process.env.MOCK_REVIEW);
@@ -324,6 +325,31 @@ test("referee: with nobody to ask, a repair is still granted and anything else w
   const contract = await requestChange({ content: REPAIRED_TEST, ui: false, referee: JSON.stringify({ ruling: "contract", why: "changes what it checks" }) });
   assert.equal(contract.request.status, "pending");
   assert.equal(contract.t.read("acceptance/order.mjs"), ASSERTING_TEST);
+});
+
+test("referee: a headless contract ruling is not re-asked of the referee on the next pb_done", async () => {
+  process.env.MOCK_REVIEW = "[]";
+  process.env.MOCK_REFEREE = JSON.stringify({ ruling: "contract", why: "changes what it checks" });
+  const t = setup({ ui: false });
+  const briefOut = path.join(t.workspace, "referee-brief.md");
+  process.env.MOCK_REFEREE_BRIEF_OUT = briefOut;
+  const done = async (tool: (name: string, params: Record<string, unknown>) => Promise<ToolResult>) => tool("pb_done", {});
+  await planAndLock(t, async (text, tool) => {
+    if (!text.startsWith("[pb:build")) return;
+    await tool("pb_lock_change", { path: "acceptance/order.mjs", content: REPAIRED_TEST, reason: "trust me, this is only a repair" });
+    await tool("write", { path: "src/order.mjs", content: CANCEL_IMPLEMENTATION });
+    await done(tool);
+  }, LOCK({ tests: [{ path: "acceptance/order.mjs", content: ASSERTING_TEST }] }));
+  assert.ok(fs.existsSync(briefOut), "the referee ran once");
+  const request = t.state("order-cancel", "lock.json").requests[0];
+  assert.equal(request.status, "pending", "with nobody to ask, a contract ruling waits");
+  assert.match(request.ruledKey ?? "", /^[0-9a-f]{64}$/, "the ruling is memoised against this proposal and brief");
+  fs.rmSync(briefOut);
+  await t.tool("pb_done", {});
+  assert.equal(fs.existsSync(briefOut), false, "the unchanged request is not re-ruled");
+  assert.equal(t.state("order-cancel", "lock.json").requests[0].status, "pending");
+  delete process.env.MOCK_REFEREE;
+  delete process.env.MOCK_REFEREE_BRIEF_OUT;
 });
 
 test("referee: what no ruling can grant is read from the text — a dropped case, a removed assertion, a skip", () => {
@@ -700,6 +726,43 @@ test("build: after the fix pass the next green pb_done runs the follow-up review
   assert.match(t.lastPost(), /order-cancel — PASS/);
 });
 
+test("build: a red gate on an unchanged tree is reused, not re-run — and a changed tree runs it again", async () => {
+  process.env.MOCK_REVIEW = "[]";
+  const t = setup({ config: { commands: { ".": { format: null, build: "node counter.mjs", test: null, lint: null, analyzers: [] } } } });
+  t.write(".gitignore", "out/\n");
+  t.write("counter.mjs", `import fs from "node:fs"; fs.mkdirSync(new URL("./out", import.meta.url), { recursive: true }); fs.appendFileSync(new URL("./out/counter.txt", import.meta.url), "x");\n`);
+  const runs = () => {
+    const counter = path.join(gateWorkspaceRoot(t.repo, "order-cancel"), "project", "out", "counter.txt");
+    return fs.existsSync(counter) ? fs.readFileSync(counter, "utf8").length : 0;
+  };
+  const wrong = "export function cancel(order) { return order; }\n";
+  await planAndLock(t, async (text, tool) => {
+    if (!text.startsWith("[pb:build")) return;
+    await tool("write", { path: "src/order.mjs", content: wrong });
+    await tool("pb_done", {});
+    const again = await tool("pb_done", {});
+    assert.match(again.text, /Fix everything above/, "the replayed done is answered with the same red gate");
+    await tool("write", { path: "src/order.mjs", content: CANCEL_IMPLEMENTATION });
+    await tool("pb_done", {});
+  });
+  assert.equal(runs(), 2, "the build ran for the first done and for the changed tree — not for the replay between them");
+  assert.equal(t.state("order-cancel", "gate.json").last.ok, true);
+});
+
+test("check: a /pb:check on the active change records its gate for the next reader", async () => {
+  const t = setup();
+  await planAndLock(t, async (text, tool) => {
+    if (!text.startsWith("[pb:build")) return;
+    await tool("write", { path: "src/order.mjs", content: "export function cancel(order) { return order; }\n" });
+  });
+  assert.equal(t.state("order-cancel", "gate.json").last, undefined, "no gate has run yet");
+  await t.run("check");
+  const gate = t.state("order-cancel", "gate.json");
+  assert.equal(gate.last.ok, false, "the check's verdict is recorded");
+  assert.match(gate.last.key, /^[0-9a-f]{64}$/, "under the key pb_done reuses formatted gates by");
+  assert.match(t.lastPost(), /Gate: RED/, "and still reported");
+});
+
 test("build: a finding still open after the follow-up review reads CHANGES NEEDED and pauses; a third pb_done starts no review", async () => {
   process.env.MOCK_REVIEW = JSON.stringify([FINDING]);
   process.env.MOCK_FOLLOW_UP = JSON.stringify({ results: [{ id: 1, fixed: false, why: "the guard is in one caller only" }], findings: [] });
@@ -1014,8 +1077,12 @@ test("build: Esc mid-follow-up advances nothing, so the retry still checks the f
   const replies: ToolResult[] = [];
   let before = "";
   let after = "";
+  let sessions = 0;
   await planAndLock(t, async (text, tool) => {
     if (!text.startsWith("[pb:build")) return;
+    // The dispatched fix pass replays this script in its own session; the choreography below is the first
+    // builder session's alone (a real fix-pass builder is told the findings, it does not replay an abort).
+    if (++sessions > 1) return;
     await tool("write", { path: "src/order.mjs", content: OPEN_PASS });
     await tool("pb_done", {}); // the full review sends finding 1 back
     await tool("edit", { path: "src/order.mjs", edits: [{ oldText: "  const next", newText: "  const firstFix = 1;\n  const next" }] });

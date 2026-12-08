@@ -34,6 +34,8 @@ export interface CheckOutcome {
 export interface GateResult {
   at: string;
   ok: boolean;
+  /** what this gate was judged under (lock + commands + formatting): a recorded gate is reused only under the same key */
+  key?: string;
   checks: CheckOutcome[];
   weakening: string[];
   blocking: string[];
@@ -132,13 +134,20 @@ export function humanOnly(r: GateResult): string[] {
  */
 export const gateJudgesTree = (repos: { repo: Repo }[], gate: GateResult | undefined): boolean => !!gate?.ok && treesUnchanged(repos.map(({ repo }) => repo), gate.snapshots);
 
+/**
+ * What a gate result was judged under: the lock it proved, the commands it ran and whether it formatted the
+ * tree first. A recorded gate (green or red) speaks for the tree in front of pb only under the same key —
+ * a lock edited, a command reconfigured or a formatting pass owed since makes it a different gate.
+ */
+export const gateReuseKey = (lock: Lock | undefined, config: Config, formatted: boolean): string => sha256(JSON.stringify({ lock: lock ?? null, commands: config.commands, formatted }));
+
 const failedDetail = (r: CommandResult, failures?: TestFailure[]) =>
   failures?.length ? [`${failures.length} failing:`, ...failureLines(failures)].join("\n") : `${outcomeOf(r)}\n${outputSummary(r.output)}`;
 
 export async function runGate(input: GateInput): Promise<GateResult> {
   const { cwd, config, lock, signal } = input;
   const checks: CheckOutcome[] = [];
-  const result: GateResult = { at: now(), ok: false, checks, weakening: [], blocking: [], notes: [], unattributed: [], snapshots: {} };
+  const result: GateResult = { at: now(), ok: false, key: gateReuseKey(lock, config, input.format), checks, weakening: [], blocking: [], notes: [], unattributed: [], snapshots: {} };
   const timeoutSec = config.gateTimeoutSec;
   const lockedFiles = [...(lock?.tests ?? []), ...(lock?.fixtureFiles ?? [])];
   const locked = new Set(lockedFiles.map((f) => f.path));

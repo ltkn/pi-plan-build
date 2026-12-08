@@ -97,7 +97,18 @@ Suggested picking order is at the end. Nothing here is implemented yet.
   **Proof:** golden-prompt update; a >cap diff fixture asserting all file
   names appear in the brief.
 
-- [ ] **COST-5 · P2 — Re-runs on unchanged trees**
+- [x] **COST-5 · P2 — Re-runs on unchanged trees**
+  **Done:** (a) *rejected after implementation*: a judged-tree guard on
+  `/pb:review` collided with the designed silent-pass semantics (a human
+  pass that says nothing records NO VERDICT and the status then names the
+  review owed — pinned by an existing test), so a human-typed review
+  always runs fresh; COST-5(a) closed as designed behaviour.
+  (b) `/pb:check` records its gate (human authority, re-read after await);
+  (c) `pb_done` reuses a recorded gate of either colour under the same
+  `gateReuseKey` (lock + commands + formatted) on unchanged snapshots —
+  never one only the human can settle; (d) referee rulings memoised by
+  `ruledKey` (brief + locked hash + proposal) on the request, silences
+  not memoised.
   (a) `/pb:review` always respawns a reviewer even when `pb_done` judged these
   bytes (`review.ts:283–298` vs guard at `build.ts:516`).
   (b) `/pb:check` always re-runs the gate and doesn't record it (`status.ts:38`),

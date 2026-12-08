@@ -12,7 +12,7 @@ import { Markdown } from "@earendil-works/pi-tui";
 import { askEditor, askSelect } from "./ask.ts";
 import { type Active, type Finding, type Lock, type LockChangeRequest, type ReviewState, TEXT_LIMITS, appendLog, buildAuthority, changeDir, humanAuthority, liveElsewhere, lockedFileOf, markLiveSession, now, readActive, readGate, readLock, readReview, sha256, writeActive, writeGate, writeLock, writeReview } from "./change.ts";
 import { type Config, readConfig } from "./config.ts";
-import { type GateResult, changedCommandInputs, gateJudgesTree, gatePaused, gateProgress, gateReport, gotFurther, humanOnly, runGate } from "./gate.ts";
+import { type GateResult, changedCommandInputs, gatePaused, gateProgress, gateReport, gateReuseKey, gotFurther, humanOnly, runGate } from "./gate.ts";
 import { progressOrWhere, refreshWhere } from "./footer.ts";
 import { capText, safeBlock, safeLine } from "./markdown.ts";
 import { type BuildStage, builderPrompt, compactionSummary, lockNowPrompt, reviseNowPrompt } from "./prompts.ts";
@@ -397,10 +397,14 @@ export function registerBuild(pi: ExtensionAPI) {
           gateMs += Date.now() - started;
         }
       };
-      // A green gate that already judged these exact bytes is this tree's gate: pb spends a suite once per tree,
-      // so a review the human interrupted costs the review again and not the whole build.
+      // A gate that already judged these exact bytes, under this lock and these commands, is this tree's gate —
+      // green or red: pb spends a suite once per tree, so an interrupted review costs the review again and a
+      // replayed pb_done on an unchanged tree costs neither. A recorded gate only the human can settle is
+      // never reused: settling it needs the fresh run that offers the choice.
       const recorded = readGate(ctx.cwd, change.name).last;
-      let result = recorded && gateJudgesTree(changeRepos(ctx.cwd, lock), recorded) ? recorded : undefined;
+      let result =
+        recorded && recorded.key === gateReuseKey(lock, config, true) && treesUnchanged(changeRepos(ctx.cwd, lock).map(({ repo }) => repo), recorded.snapshots) && !humanOnly(recorded).length ? recorded : undefined;
+
       const reused = !!result;
       if (!result) {
         result = await gate(lock);
@@ -779,7 +783,12 @@ async function decideLockChanges(pi: ExtensionAPI, ctx: ExtensionContext, lock: 
     const why = mechanicallyWeakens(lockedOf.get(r.id)!, r.content);
     return why ? [[r.id, why] as const] : [];
   }));
-  const judged = pending.filter((r) => !weakens.has(r.id));
+  // A request the referee already ruled on — this proposal, this brief, this locked file — is not ruled on
+  // again: with nobody to ask, a contract ruling stays pending across pb_dones, and re-running the referee
+  // over the identical brief would only re-buy the same answer. A silence is not memoised: it may yet report.
+  const briefKey = sha256(o.brief);
+  const keyOf = (r: LockChangeRequest): string => sha256(`${briefKey}\0${[...lock.tests, ...lock.fixtureFiles].find((t) => t.path === r.path)?.sha256 ?? ""}\0${r.content}`);
+  const judged = pending.filter((r) => !weakens.has(r.id) && r.ruledKey !== keyOf(r));
   const { rulings, questions } = judged.length
     ? await runReferee({
         cwd: ctx.cwd,
@@ -795,13 +804,18 @@ async function decideLockChanges(pi: ExtensionAPI, ctx: ExtensionContext, lock: 
   const notes = new Map<number, string>();
   for (const r of pending) {
     const ruling = rulings.get(r.id);
-    if (ruling) r.ruling = ruling.why;
+    if (ruling) {
+      r.ruling = ruling.why;
+      r.ruledKey = keyOf(r);
+    }
     const weak = weakens.get(r.id);
     if (weak) notes.set(r.id, `pb sends this to you because ${weak}.`);
     else if (ruling?.repair) {
       r.decidedBy = "referee";
       granted.add(r.id);
-    } else notes.set(r.id, ruling ? `a change to the contract: ${ruling.why}` : "no ruling, so this is yours.");
+    } else if (ruling) notes.set(r.id, `a change to the contract: ${ruling.why}`);
+    else if (r.ruledKey === keyOf(r) && r.ruling) notes.set(r.id, `a change to the contract: ${r.ruling}`);
+    else notes.set(r.id, "no ruling, so this is yours.");
   }
   // Without a UI, what is the human's stays pending.
   if (ctx.hasUI) {

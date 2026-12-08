@@ -3,7 +3,7 @@
  * (it never formats your own work there). /pb:status says where the active change stands and what's next.
  */
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
-import { changeState, readActive, readGate, readLock, readReview } from "./change.ts";
+import { changeState, humanAuthority, readActive, readGate, readLock, readReview, writeGate } from "./change.ts";
 import { readConfig } from "./config.ts";
 import { progressOrWhere } from "./footer.ts";
 import { gateReport, runGate } from "./gate.ts";
@@ -36,6 +36,17 @@ export function registerStatus(pi: ExtensionAPI) {
       if (!repos.length) return ctx.ui.notify("Nothing to check: no uncommitted change here or beside it.", "info");
       const progress = progressOrWhere(ctx);
       const result = await runGate({ cwd: ctx.cwd, config, repos, lock: change?.lock, brief: change?.brief, format: false, signal: ctx.signal, onProgress: (t) => progress(`gate · ${t}`) });
+      // Recorded as the change's gate, as /pb:review records its own: the next status, review and pb_done
+      // build on it instead of re-running the suite — pb_done's formatted reuse takes its own formatted key,
+      // so this unformatted result is never mistaken for one. A session that may not write state still got
+      // its check.
+      if (change) {
+        try {
+          writeGate(ctx.cwd, change.name, { ...readGate(ctx.cwd, change.name), last: result }, humanAuthority(sessionOf(ctx)));
+        } catch {
+          // unsaved session or a state a concurrent change rewrote: the report below still stands
+        }
+      }
       progress();
       post(pi, `**pb · check${change ? ` of ${change.name}` : ""}**\n\n${gateReport(result)}`);
     },
