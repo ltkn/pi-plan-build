@@ -31,7 +31,7 @@ import { registerBuild } from "./build.ts";
 import { registerCommit } from "./commit.ts";
 import { forgetLiveSession, markLiveSession, readActive } from "./change.ts";
 import { registerFooter } from "./footer.ts";
-import { recoverPendingLock, registerPlan } from "./plan.ts";
+import { forgetSeededTests, recoverPendingLock, registerPlan } from "./plan.ts";
 import { removeStaleGateWorkspaces } from "./gate-workspace.ts";
 import { registerResearch } from "./research.ts";
 import { registerReview } from "./review.ts";
@@ -86,6 +86,7 @@ export default function pb(pi: ExtensionAPI) {
     if (session) {
       forgetDispatch(session);
       forgetLockRequest(session);
+      forgetSeededTests(session);
       forgetLiveSession(session);
     }
     dropPrivateIndexes();

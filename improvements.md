@@ -129,7 +129,12 @@ Suggested picking order is at the end. Nothing here is implemented yet.
   attempt counting); (d) brief edits (revision) must invalidate via brief hash.
   **Proof:** harness tests counting gate/reviewer invocations on replay.
 
-- [ ] **COST-6 · P2 — Lock retries restart the test writer from zero; broken-test loop unbounded**
+- [x] **COST-6 · P2 — Lock retries restart the test writer from zero; broken-test loop unbounded**
+  **Done:** previous attempt's tests seeded into the next writer's copy
+  (in-memory per planning session, survives a failed red check, forgotten
+  at lock/revision/plan-off/session end); unrunnable rounds counted on
+  `lockRounds` and bounded at 3 with a stop-and-tell-the-human error;
+  writer steps scale with behaviours (`writerSteps`: 40 floor, 80 cap).
   Each `pb_lock`/`pb_revise` makes a fresh workspace copy and writer run
   (`plan.ts:391`, `test-writer.ts:104`); `MAX_RED_ROUNDS=2` bounds only
   still-passing tests (`plan.ts:482–488`), unrunnable ones can loop forever.

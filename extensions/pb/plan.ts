@@ -293,6 +293,7 @@ function stopPlanning(ctx: ExtensionContext) {
     if (liveElsewhere(active, sessionOf(ctx))) return ctx.ui.notify("The revision is being worked on in another session: turn it off there.", "warning");
     discardStagedLock(active.planning);
     if (active.planning) forgetLockRequest(active.planning);
+    forgetSeededTests(active.planning);
     const { revising: _revising, ...rest } = active;
     writeActive(ctx.cwd, rest, humanAuthority(sessionOf(ctx)));
     appendLog(ctx.cwd, { type: "revise-off", change: active.name });
@@ -302,6 +303,7 @@ function stopPlanning(ctx: ExtensionContext) {
   if (liveElsewhere(active, sessionOf(ctx))) return ctx.ui.notify("The plan is being worked on in another session: turn it off there.", "warning");
   discardStagedLock(active.planning);
   if (active.planning) forgetLockRequest(active.planning);
+  forgetSeededTests(active.planning);
   clearActive(ctx.cwd);
   appendLog(ctx.cwd, { type: "plan-off" });
   ctx.ui.notify(`Planning is off: this is plain Pi, with the conversation as it is. /${cmd("plan")} plans again from here.`, "info");
@@ -346,6 +348,18 @@ interface StagedRevision {
 
 const stagedLocks = new Map<string, StagedLock | StagedRevision>();
 
+/**
+ * The previous writer attempt's tests per planning session, seeded into the next writer's copy so a retry
+ * revises the tests that are broken instead of rewriting every test from zero. Kept in memory like the
+ * staged lock; unlike it, a failed red check keeps them, which is exactly when the next round needs them.
+ */
+const writerSeeds = new Map<string, { path: string; content: string }[]>();
+
+/** Forgets a session's seeded tests: its plan ended, locked, or the session itself ended. */
+export const forgetSeededTests = (session: string | undefined): void => {
+  if (session) writerSeeds.delete(session);
+};
+
 /** Puts back what a staged lock wrote: a new pb_lock, a new plan or `/pb:plan off` replaces it. */
 function discardStagedLock(session: string | undefined): void {
   const staged = session ? stagedLocks.get(session) : undefined;
@@ -386,6 +400,8 @@ async function testsFromWriter(
   o: { brief: string; behaviours: string[]; notes?: string; fixtures: LockFile[]; signal?: AbortSignal; onUpdate?: (r: AgentToolResult<undefined>) => void; parseNew: ParseNew; problems: string[]; tool: string },
 ): Promise<{ tests: LockFile[]; behaviourOf: Map<string, number | undefined>; note?: string }> {
   const { problems } = o;
+  const session = sessionOf(ctx);
+  const seed = session ? writerSeeds.get(session) : undefined;
   // The tests are written in a fresh context, from the brief and the behaviours: the conversation keeps its room
   // for the plan, and a behaviour the brief can't carry shows up now rather than in the build.
   const wrote = await writeTests({
@@ -397,12 +413,15 @@ async function testsFromWriter(
     behaviours: o.behaviours,
     ...(o.notes ? { notes: o.notes } : {}),
     fixtures: o.fixtures.map((f) => ({ path: f.shown, content: f.content })),
+    ...(seed?.length ? { seed } : {}),
     signal: o.signal,
     sessionDir: path.join(ctx.cwd, STATE_DIR, "research"),
     onUpdate: o.onUpdate,
   });
   const writerNote = wrote.note ? `\nThe test writer's note: ${wrote.note}` : "";
   if (wrote.problem) throw new Error(`Not locked: ${wrote.problem}.${writerNote}\nCall ${o.tool} again, with notes for the writer if the behaviours or the brief need more.`);
+  // This attempt seeds the next, whatever the red check says about it: a retry revises these files in place.
+  if (session && wrote.tests.length) writerSeeds.set(session, wrote.tests.map((t) => ({ path: t.path, content: t.content })));
   if (wrote.tests.length > MAX_TEST_FILES) problems.push(`tests: the writer wrote ${wrote.tests.length} files; at most ${MAX_TEST_FILES}`);
   const tests = wrote.tests.slice(0, MAX_TEST_FILES).flatMap((t) => {
     const f = o.parseNew(t.path, "test", t.content);
@@ -424,7 +443,7 @@ async function testsFromWriter(
  * tests nothing new, and one that can't run is never red, whatever it would assert. Every test is run before any is
  * refused, so one call names every problem instead of one per resend. Throws when one can't run at all.
  */
-async function redCheck(config: Config, tests: LockFile[], written: Written, writerNote: string, tool: string, signal?: AbortSignal): Promise<{ passing: string[]; red: string[] }> {
+async function redCheck(config: Config, tests: LockFile[], written: Written, signal?: AbortSignal): Promise<{ passing: string[]; red: string[]; unrunnable: string[] }> {
   for (const t of tests) written.write(absolutePath(t.at), t.content);
   for (const repo of new Set(tests.map((t) => t.at.repo))) {
     const mine = tests.filter((t) => t.at.repo === repo).map((t) => t.at.rel);
@@ -473,9 +492,21 @@ async function redCheck(config: Config, tests: LockFile[], written: Written, wri
     else if (!testsFailed(r.result, r.failures)) passing.push(t.shown);
     else red.push(`- ${t.shown}: ${outcomeOf(r.result)}\n${outputSummary(r.result.output, RED_EVIDENCE_CHARS).replace(/^/gm, "    ")}`);
   }
-  if (unrunnable.length)
-    throw new Error(`Not locked:\n${unrunnable.map((u) => `- ${u}`).join("\n")}${writerNote}\nAn acceptance test must load, finish and fail on what it asserts: call ${tool} again with notes telling the writer what to fix.`);
-  return { passing, red };
+  return { passing, red, unrunnable };
+}
+
+/** Rounds of tests that cannot run at all after which pb stops the planner instead of buying another rewrite. */
+const MAX_UNRUNNABLE_ROUNDS = 3;
+
+/** A round whose tests could not load, finish or fail on what they assert: counted like a still-passing round, and bounded — the last such round is the human's to settle, not a fourth writer's to repeat. */
+function refuseUnrunnable(cwd: string, active: Active, session: string, unrunnable: string[], writerNote: string, tool: string): void {
+  if (!unrunnable.length) return;
+  const rounds = (active.lockRounds ?? 0) + 1;
+  writeActive(cwd, { ...active, lockRounds: rounds }, planningAuthority(active, session));
+  const listed = unrunnable.map((u) => `- ${u}`).join("\n");
+  if (rounds >= MAX_UNRUNNABLE_ROUNDS)
+    throw new Error(`Not locked: these tests still can't run after ${rounds} rounds:\n${listed}${writerNote}\nStop here and tell the human what couldn't be made to run and why: pb will not keep rewriting tests that cannot load, finish or fail on what they assert. The human decides what happens next.`);
+  throw new Error(`Not locked:\n${listed}${writerNote}\nAn acceptance test must load, finish and fail on what it asserts: call ${tool} again with notes telling the writer what to fix.`);
 }
 
 /** A round of tests that already pass is sent back to be rewritten, twice at most; after that they lock as they are. */
@@ -586,6 +617,7 @@ async function applyRevision(pi: ExtensionAPI, ctx: ExtensionContext, active: Ac
     // The human's /pb:build, flags and direction kept, with what this pass is for: the revision at the brief's end.
     dispatchAfterRun(session, `${lockRequested(session) ?? `/${cmd("build")}`} (pb: this pass builds revision ${revision}, at the end of the brief)`);
     forgetLockRequest(session);
+    forgetSeededTests(session);
     return { content: [{ type: "text", text: `Recorded as revision ${revision}. pb starts the fix pass in a fresh session: stop here.` }], details: undefined, terminate: true };
   } catch (e) {
     written.rollback();
@@ -621,6 +653,7 @@ async function startRevision(ctx: ExtensionCommandContext, active: Active, what:
       if (!session) return next.ui.notify("pb needs a saved session to revise in.", "warning");
       discardStagedLock(current.planning);
       if (current.planning) forgetLockRequest(current.planning);
+      forgetSeededTests(current.planning);
       markLiveSession(session);
       // The build's session no longer owns the change: nothing builds while its plan is open.
       const { build: _build, ...rest } = current;
@@ -837,7 +870,8 @@ export function registerPlan(pi: ExtensionAPI) {
       const written = new Written(pendingLockRecord(ctx.cwd), session);
       try {
         for (const x of fixtures) for (const f of [x.source, ...x.copies]) written.write(absolutePath(f.at), f.content);
-        const { passing, red } = await redCheck(config, tests, written, writerNote, "pb_lock", signal);
+        const { passing, red, unrunnable } = await redCheck(config, tests, written, signal);
+        refuseUnrunnable(ctx.cwd, active, session!, unrunnable, writerNote, "pb_lock");
         refuseStillPassing(ctx.cwd, active, session!, passing, "pb_lock");
 
         // Not locked yet: the planner reads why each test fails, while a test broken by its own setup can still be fixed.
@@ -940,6 +974,7 @@ export function registerPlan(pi: ExtensionAPI) {
         if (session) {
           dispatchAfterRun(session, lockRequested(session) ?? `/${cmd("build")}`);
           forgetLockRequest(session);
+          forgetSeededTests(session);
         }
         return { content: [{ type: "text", text: "Locked. pb starts the build in a fresh session: stop here." }], details: undefined, terminate: true };
       } catch (e) {
@@ -1016,7 +1051,9 @@ export function registerPlan(pi: ExtensionAPI) {
         // The writer reads the brief with this revision in it: what the new tests prove is what the fix pass builds.
         const brief = `${readBrief(ctx.cwd, lock.name) ?? ""}\n\n## Revision ${revision} (proposed)\n\n${decisions}`;
         const { tests, behaviourOf, note } = await testsFromWriter(pi, ctx, config, { brief, behaviours, ...(params.notes ? { notes: params.notes } : {}), fixtures: [], signal, onUpdate, parseNew: newFileParser(ctx.cwd, problems, repos), problems, tool: "pb_revise" });
-        const { passing, red } = await redCheck(config, tests, written, note ? `\nThe test writer's note: ${note}` : "", "pb_revise", signal);
+        const writerNote = note ? `\nThe test writer's note: ${note}` : "";
+        const { passing, red, unrunnable } = await redCheck(config, tests, written, signal);
+        refuseUnrunnable(ctx.cwd, active, session!, unrunnable, writerNote, "pb_revise");
         refuseStillPassing(ctx.cwd, active, session!, passing, "pb_revise");
         stagedLocks.set(session!, { kind: "revision", written, name: lock.name, decisions, tests, passing, changes, trees: changeTrees(ctx.cwd, lock) });
         const report = redReport({ tests, red, passing, behaviourOf, note, adds: "the fix pass adds", tool: "pb_revise" });

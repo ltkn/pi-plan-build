@@ -238,7 +238,7 @@ Run each test the way pb's red check will — a test in the project's framework 
 
 When a behaviour can't be tested as written (the brief doesn't say what it needs, or it contradicts another), test what the brief does say and name the gap in your report's note: the planner settles it. Report once with report_tests, then stop.`;
 
-export function writerBrief(o: { brief: string; behaviours: string[]; notes?: string; fixtures: string[]; repos: { name: string; test: string | null; native?: string }[]; steps: number }): string {
+export function writerBrief(o: { brief: string; behaviours: string[]; notes?: string; fixtures: string[]; seed?: string[]; repos: { name: string; test: string | null; native?: string }[]; steps: number }): string {
   return [
     "## Brief",
     safeBlock(o.brief).trim(),
@@ -247,6 +247,7 @@ export function writerBrief(o: { brief: string; behaviours: string[]; notes?: st
     ...o.behaviours.map((b, i) => `${i + 1}. ${safeLine(b)}`),
     ...(o.notes ? ["", "## The planner's notes on the last attempt", safeBlock(o.notes).trim()] : []),
     ...(o.fixtures.length ? ["", "## Contract fixtures already written (read them; never change them)", ...o.fixtures.map((f) => `- ${safeLine(f)}`)] : []),
+    ...(o.seed?.length ? ["", "## Previous attempt's tests (already in the copy at these paths — fix the broken ones in place)", ...o.seed.map((f) => `- ${safeLine(f)}`), "Report every test file you want locked, revised or not, with report_tests."] : []),
     "",
     "## The repositories",
     ...o.repos.map((r) => `- ${r.name === "." ? "the project" : `${safeLine(r.name)} (\`../sibling-${safeLine(r.name.slice(3))}\` in your copy)`}: test command ${r.test ? `\`${safeLine(r.test)}\`` : "none detected"}; ${r.native ? `pb proves tests in its own framework (${r.native}) from its report` : "pb can't prove a test from its runner's report here: write standalone Node scripts"}`),

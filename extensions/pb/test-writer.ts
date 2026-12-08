@@ -29,8 +29,8 @@ import { TRY_GUARD_ENV, TRY_GUARD_EXTENSION, type TryGuardSettings, trySandboxRo
 import { parseShownPath, projectRepo } from "./workspace.ts";
 
 const REVIEW_TOOLS = fileURLToPath(new URL("./review-tools.ts", import.meta.url));
-/** Writing three to eight tests, compiling and running each until it fails for the right reason, takes room. */
-const WRITER_STEPS = 80;
+/** Steps for writing `behaviours` tests, compiling and running each until it fails for the right reason: one behaviour needs a fraction of the room eight do, so the budget scales instead of always granting the most. */
+export const writerSteps = (behaviours: number): number => Math.min(80, Math.max(40, 30 + 8 * behaviours));
 const WRITER_GRACE = 2;
 const WRITER_IDLE_MS = 10 * 60 * 1000;
 
@@ -94,6 +94,8 @@ export async function writeTests(o: {
   behaviours: string[];
   notes?: string;
   fixtures: { path: string; content: string }[];
+  /** The previous attempt's tests, seeded into the copy so a retry revises the broken ones instead of rewriting every test from zero. */
+  seed?: { path: string; content: string }[];
   signal?: AbortSignal;
   sessionDir: string;
   onUpdate?: (r: AgentToolResult<undefined>) => void;
@@ -103,13 +105,14 @@ export async function writeTests(o: {
   const settings: TryGuardSettings = { commandSec: config.commandTimeoutSec, runSec: config.tryTimeoutSec, protect: repos.map((r) => r.root) };
   const copy = await privateWorkspace(ctx.cwd, o.signal);
   try {
-    for (const f of o.fixtures) {
+    for (const f of [...o.fixtures, ...(o.seed ?? [])]) {
       const at = parseShownPath(ctx.cwd, f.path);
       if (!at) continue;
       const file = path.join(copyRootOf(copy, at.repo.name), at.rel);
       fs.mkdirSync(path.dirname(file), { recursive: true });
       fs.writeFileSync(file, f.content);
     }
+    const steps = writerSteps(o.behaviours.length);
     const runners = repos.map((repo) => {
       const test = stackCommands(repo.root, repo.name, config).test;
       return { name: repo.name, test, native: nativeRunnerOf(test, repo.root) };
@@ -119,7 +122,7 @@ export async function writeTests(o: {
       cwd: copy.project,
       role: "test-writer",
       systemPrompt: testWriterSystem(os.tmpdir(), workingSandbox(trySandboxRoots(copy.project), settings.protect) !== undefined),
-      brief: writerBrief({ brief: o.brief, behaviours: o.behaviours, notes: o.notes, fixtures: o.fixtures.map((f) => f.path), repos: runners, steps: WRITER_STEPS }),
+      brief: writerBrief({ brief: o.brief, behaviours: o.behaviours, notes: o.notes, fixtures: o.fixtures.map((f) => f.path), ...(o.seed?.length ? { seed: o.seed.map((f) => f.path) } : {}), repos: runners, steps }),
       prompt: WRITER_PROMPT,
       tools: ["read", "grep", "find", "ls", "write", "edit", "bash", WRITER_TOOL],
       extensions: [TRY_GUARD_EXTENSION, REVIEW_TOOLS],
@@ -128,7 +131,7 @@ export async function writeTests(o: {
       thinking: o.thinking,
       timeoutMs: settings.runSec > 0 ? settings.runSec * 1000 : 0,
       idleMs: WRITER_IDLE_MS,
-      maxToolCalls: WRITER_STEPS,
+      maxToolCalls: steps,
       finalTurn: { message: writerFinalTurn, grace: WRITER_GRACE },
       signal: o.signal,
       sessionDir: o.sessionDir,

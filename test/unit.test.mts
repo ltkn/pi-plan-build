@@ -20,6 +20,7 @@ import reviewTools, { findingsSchema, followUpSchema, writtenTestsSchema } from 
 import { builderPrompt } from "../extensions/pb/prompts.ts";
 import { cacheDirs } from "../extensions/pb/sandbox.ts";
 import { recoverPendingLock } from "../extensions/pb/plan.ts";
+import { writerSteps } from "../extensions/pb/test-writer.ts";
 import { writableIn } from "../extensions/pb/workspace.ts";
 import { Decisions, commandCap, commandRisk, sandboxCommand, scrubPrefix, scrubbedEnv } from "../extensions/pb/shell-rules.ts";
 import { cannotLoad, expectsReport, failureLines, parseJUnitXml, parseVitestJson } from "../extensions/pb/test-reports.ts";
@@ -38,6 +39,14 @@ const workspace = () => {
   }
   return { ws, app: path.join(ws, "app") };
 };
+
+test("writer steps: the budget scales with the behaviours, floored and capped", () => {
+  assert.equal(writerSteps(1), 40, "one behaviour gets the floor, not the flat 80");
+  assert.equal(writerSteps(3), 54);
+  assert.equal(writerSteps(6), 78);
+  assert.equal(writerSteps(8), 80, "eight behaviours keep the old ceiling");
+  assert.equal(writerSteps(20), 80, "and never more");
+});
 
 test("context index: a fresh run's system prompt gets the context file's headings, never its body", () => {
   const dir = fs.realpathSync(tempDir("pb-ctx-"));

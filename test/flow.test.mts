@@ -158,6 +158,49 @@ test("flow: the red check shows why each test fails before anything is locked, s
   assert.equal(t.state("order-cancel", "lock.json").tests[0].sha256.length, 64);
 });
 
+test("flow: a lock retry seeds the writer with the previous attempt's tests instead of starting from zero", async () => {
+  const t = setup();
+  const briefOut = path.join(t.workspace, "writer-brief.txt");
+  process.env.MOCK_WRITER_BRIEF_OUT = briefOut;
+  const seen: { first?: string; briefAfterFirst?: string; second?: string; briefAfterSecond?: string; confirmed?: string } = {};
+  t.agent.script = async (text, tool) => {
+    if (!text.startsWith("[pb:lock]")) return;
+    seen.first = (await tool("pb_lock", LOCK({ tests: [{ path: "acceptance/order.mjs", content: "console.log('ok');\n" }] }))).error ?? "";
+    seen.briefAfterFirst = fs.readFileSync(briefOut, "utf8");
+    // The planner fixes the behaviour to prove what is missing; the retry revises round one's test in place.
+    seen.second = (await tool("pb_lock", LOCK())).text;
+    seen.briefAfterSecond = fs.readFileSync(briefOut, "utf8");
+    seen.confirmed = (await tool("pb_lock_confirm", {})).text;
+  };
+  await t.run("plan", "cancel orders");
+  await t.run("build");
+  assert.match(seen.first ?? "", /already pass/, "round one is refused for passing");
+  assert.doesNotMatch(seen.briefAfterFirst ?? "", /Previous attempt/, "the first writer starts from zero");
+  assert.match(seen.briefAfterSecond ?? "", /Previous attempt's tests \(already in the copy[^)]*\)\n- acceptance\/order\.mjs/, "the retry is seeded with round one's test");
+  assert.match(seen.briefAfterSecond ?? "", /Budget: pb stops you after 40 tool calls/, "one behaviour gets the floor budget, not the flat 80");
+  assert.match(seen.confirmed ?? "", /^Locked\./);
+  delete process.env.MOCK_WRITER_BRIEF_OUT;
+});
+
+test("flow: tests that cannot run are retried twice, then pb stops the planner and puts it to the human", async () => {
+  const t = setup();
+  const errors: string[] = [];
+  t.agent.script = async (text, tool) => {
+    if (!text.startsWith("[pb:lock]")) return;
+    for (let i = 0; i < 4; i++) errors.push((await tool("pb_lock", LOCK({ tests: [{ path: "acceptance/order.mjs", content: "const = 1;\n" }] }))).error ?? "");
+  };
+  await t.run("plan", "cancel orders");
+  await t.run("build");
+  assert.match(errors[0] ?? "", /can't run/, "round one names the broken test");
+  assert.match(errors[0] ?? "", /call pb_lock again/, "and sends the planner back to the writer");
+  assert.match(errors[1] ?? "", /can't run/, "round two likewise");
+  assert.match(errors[2] ?? "", /still can't run after 3 rounds/, "the third broken round stops the loop");
+  assert.match(errors[2] ?? "", /tell the human/, "and puts it to the human instead of a fourth rewrite");
+  assert.match(errors[3] ?? "", /still can't run after 4 rounds/, "the stop holds if the planner asks again");
+  assert.equal(t.active().name, undefined, "nothing locked");
+  assert.equal(fs.existsSync(path.join(t.repo, "acceptance/order.mjs")), false, "every attempt rolled back");
+});
+
 test("flow: pb_lock_confirm locks only what the red check ran", async () => {
   const outcomes: Record<string, string> = {};
   for (const [label, between] of [
