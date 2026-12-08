@@ -683,11 +683,12 @@ test("build: after the fix pass the next green pb_done runs the follow-up review
     replies.push(await tool("pb_done", {}));
   }));
   const brief = fs.readFileSync(path.join(t.workspace, "follow-up-brief.txt"), "utf8");
-  const fixes = brief.slice(brief.indexOf("## The fixes"), brief.indexOf("## The whole change"));
+  const fixes = brief.slice(brief.indexOf("## The fixes"), brief.indexOf("## Files changed"));
   assert.match(brief, /## The findings you are checking \(report one result for each id\)\n\n1\. \[P1 bug\] src\/order\.mjs:2 — a cancelled order can be cancelled again/);
   assert.match(fixes, /if \(order\.status !== "PENDING"\) throw/, "its diff is from the snapshot the review judged to now");
-  assert.doesNotMatch(fixes, /^\+  const next = \{/m, "the whole change belongs to the reference section, not to the fix's diff");
-  assert.match(brief, /## The whole change, for reference/, "and it still sees the change as a whole");
+  assert.doesNotMatch(fixes, /^\+  const next = \{/m, "the whole change is not in the fix's diff");
+  assert.equal(brief.split("```diff").length - 1, 1, "the whole change is not sent a second time as a diff");
+  assert.match(brief, /## Files changed in the whole change\n\n- acceptance\/order\.mjs\n- src\/order\.mjs/, "and it still sees the change as a whole, as a file list");
   assert.match(brief, /Budget: about 20 tool calls\./, "a follow-up is a smaller question than a full review");
   const review = t.state("order-cancel", "findings.json");
   assert.deepEqual(review.findings.map((f: Finding) => f.status), ["fixed"]);

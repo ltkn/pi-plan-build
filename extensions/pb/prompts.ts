@@ -430,7 +430,7 @@ Two kinds of finding:
 Report once with report_findings: every finding, most severe first, an empty list when there is nothing. Then stop.`;
 
 /** The full review's brief: the change as the reviewer sees it, with the proof pb already has (the gate). */
-export function reviewBrief(o: { title: string; brief: string; lockedTests: string[]; gate: string; diff: string; notCommitted?: boolean; steps: number }): string {
+export function reviewBrief(o: { title: string; brief: string; lockedTests: string[]; gate: string; diff: string; truncated?: string[]; notCommitted?: boolean; steps: number }): string {
   return [
     `# ${o.notCommitted ? "An uncommitted change (no plan)" : `Change: ${safeLine(o.title)}`}`,
     "",
@@ -449,8 +449,12 @@ export function reviewBrief(o: { title: string; brief: string; lockedTests: stri
     "```diff",
     o.diff,
     "```",
+    ...(o.truncated?.length ? truncatedBlock(o.truncated) : []),
   ].join("\n");
 }
+
+/** The files whose diff was cut to fit the brief's budget: named, so the reviewer reads them in full rather than judging a part unseen. */
+const truncatedBlock = (files: string[]): string[] => ["", "## Diff truncated to fit the budget — read these files in full", "", ...files.map((f) => `- ${safeLine(f)}`)];
 
 export const FOLLOW_UP_SYSTEM = `You are an ADVERSARIAL REVIEWER in a fresh context, checking one fix pass: you never saw the change built and you never saw these fixes written. Findings were reported against it, handed to the builder, and now you decide whether each is actually fixed — and whether the fixes broke anything.
 
@@ -462,20 +466,22 @@ Read the code yourself with read, grep, find and ls; you have no shell. Cite fil
 
 Report once with report_follow_up: one result per finding you were given — its id, whether it is fixed, and one line why — and \`findings\` holding only new P0/P1 problems the fixes introduced, empty when there are none. Then stop.`;
 
-/** What the follow-up reviewer reads: the findings it is checking, the fix diff, and the change for reference. */
+/** What the follow-up reviewer reads: the findings it is checking, the fix diff, and the whole change's file list. */
 export function followUpBrief(o: {
   title: string;
   brief: string;
   findings: Finding[];
   gate: string;
   fixDiff: string;
-  referenceDiff: string;
+  /** The whole change's files, by shown path: context for what a fix may have broken, read on demand — not a second diff. */
+  changedFiles: string[];
+  truncated?: string[];
   steps: number;
 }): string {
   return [
     `# ${safeLine(o.title)}: checking a fix pass`,
     "",
-    `Budget: about ${o.steps} tool calls. The fix diff is the subject; the whole change is below it for reference. Read the fix first, then only what it touches.`,
+    `Budget: about ${o.steps} tool calls. The fix diff is the subject; the whole change's files are listed below it. Read the fix first, then only what it touches.`,
     "",
     "## Brief",
     safeBlock(o.brief).trim() || "(not given)",
@@ -491,11 +497,11 @@ export function followUpBrief(o: {
     "```diff",
     o.fixDiff,
     "```",
+    ...(o.truncated?.length ? truncatedBlock(o.truncated) : []),
     "",
-    "## The whole change, for reference",
-    "```diff",
-    o.referenceDiff,
-    "```",
+    "## Files changed in the whole change",
+    "",
+    ...(o.changedFiles.length ? o.changedFiles.map((f) => `- ${safeLine(f)}`) : ["(none)"]),
   ].join("\n");
 }
 

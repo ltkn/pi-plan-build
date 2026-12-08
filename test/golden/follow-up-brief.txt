@@ -1,8 +1,8 @@
-words: 158
+words: 157
 
 # Admins can cancel a pending order: checking a fix pass
 
-Budget: about 20 tool calls. The fix diff is the subject; the whole change is below it for reference. Read the fix first, then only what it touches.
+Budget: about 20 tool calls. The fix diff is the subject; the whole change's files are listed below it. Read the fix first, then only what it touches.
 
 ## Brief
 # Admins can cancel a pending order
@@ -26,7 +26,7 @@ Gate: GREEN
 + guard the transition
 ```
 
-## The whole change, for reference
-```diff
-+ the whole change
-```
+## Files changed in the whole change
+
+- src/order.mjs
+- ../web/src/order.mjs

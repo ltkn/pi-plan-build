@@ -18,7 +18,7 @@ import { type Finding, type FollowUpResult, type ReviewState, STATE_DIR, TEXT_LI
 import { type Config, readConfig } from "./config.ts";
 import { progressOrWhere } from "./footer.ts";
 import { type GateRepo, type GateResult, gateJudgesTree, gateReport, runGate } from "./gate.ts";
-import { capText, safeLine, scrubSecrets } from "./markdown.ts";
+import { safeLine, scrubSecrets } from "./markdown.ts";
 import { FOLLOW_UP_SYSTEM, REVIEW_PROMPT, REVIEWER_SYSTEM, followUpBrief, reviewBrief, reviewFinalTurn } from "./prompts.ts";
 import { finalReport, findingsReport, openBlocking, silenceOf, verdictOf } from "./report.ts";
 import { FOLLOW_UP_TOOL, MAX_FINDINGS, REPORT_TOOL } from "./review-tools.ts";
@@ -27,9 +27,8 @@ import { activeChange, changeRepos, cmd, post, sessionOf, workspaceSiblings } fr
 import { commitTree, diffText, head, projectRepo, snapshot, treeId } from "./workspace.ts";
 
 const REVIEW_TOOLS = fileURLToPath(new URL("./review-tools.ts", import.meta.url));
+/** The diff budget one review brief may spend, shared out per file when the change is larger (see `assembleDiff`). */
 const REVIEW_DIFF_CHARS = 150_000;
-/** The whole change, shown to the follow-up reviewer for reference: context, so it gets less room than the fix diff. */
-const REFERENCE_DIFF_CHARS = 60_000;
 const REVIEW_IDLE_MS = 15 * 60 * 1000;
 /** Tool calls allowed after the steering turn, enough to report and nothing else. */
 const REVIEW_FINAL_GRACE = 3;
@@ -163,16 +162,76 @@ export interface ReviewInput {
   onActivity: (line: string) => void;
 }
 
-/** Each repository's diff to the tree under review, from its base or from where `since` says to start. */
-function reposDiff(repos: GateRepo[], snapshots: Record<string, string>, since?: Record<string, string>): string {
-  return repos
-    .map(({ repo, base }) => {
-      const current = snapshots[repo.name] ?? snapshot(repo, "pb: review");
-      if (!current) return "";
-      const from = since?.[repo.name] ?? base;
-      return `${repo.name === "." ? "" : `# repository ${repo.name}\n`}${diffText(repo, from, current)}`;
+/** One changed file's diff section, as shown in the brief: its shown path and its diff text. */
+export interface DiffSection {
+  file: string;
+  text: string;
+}
+
+/** The path a diff section is for, from its `diff --git a/<p> b/<p>` header (renames off, so a/ and b/ name one path). */
+function sectionFile(header: string, repoName: string): string {
+  const rest = header.slice("diff --git a/".length);
+  for (let at = rest.indexOf(" b/"); at >= 0; at = rest.indexOf(" b/", at + 1)) {
+    const path = rest.slice(at + 3);
+    if (rest.slice(0, at) === path) return repoName === "." ? path : `${repoName}/${path}`;
+  }
+  return repoName === "." ? rest : `${repoName}/${rest}`;
+}
+
+/** Each changed file's diff to the tree under review, from its base or from where `since` says to start. */
+function diffSections(repos: GateRepo[], snapshots: Record<string, string>, since?: Record<string, string>): DiffSection[] {
+  return repos.flatMap(({ repo, base }) => {
+    const current = snapshots[repo.name] ?? snapshot(repo, "pb: review");
+    if (!current) return [];
+    const from = since?.[repo.name] ?? base;
+    const diff = diffText(repo, from, current);
+    if (!diff.trim()) return [];
+    const sections = diff
+      .split(/(?=^diff --git )/m)
+      .filter((s) => s.trim())
+      .map((text) => ({ file: sectionFile(text.slice(0, text.indexOf("\n")), repo.name), text: text.endsWith("\n") ? text : `${text}\n` }));
+    // A sibling repository's files are named by repo in their shown path; the header says which tree they are in.
+    if (repo.name !== "." && sections.length) sections[0] = { ...sections[0], text: `# repository ${repo.name}\n${sections[0].text}` };
+    return sections;
+  });
+}
+
+/**
+ * Sections joined within `budget`: under it, verbatim — the common case, byte for byte what the head-only cut
+ * used to send. Over it, every file keeps a share (small files whole, the remainder water-filled over the
+ * large ones) and the cut files are named, so a truncated file is read in full instead of silently unseen.
+ */
+export function assembleDiff(sections: readonly DiffSection[], budget: number): { text: string; truncated: string[] } {
+  const total = sections.reduce((n, s) => n + s.text.length, 0);
+  if (total <= budget) return { text: sections.map((s) => s.text).join(""), truncated: [] };
+  const caps = sections.map(() => 0);
+  const open = new Set(sections.map((_, i) => i));
+  let remaining = budget;
+  while (open.size) {
+    const share = Math.floor(remaining / open.size);
+    let settled = false;
+    for (const i of [...open]) {
+      if (sections[i].text.length <= share) {
+        caps[i] = sections[i].text.length;
+        remaining -= caps[i];
+        open.delete(i);
+        settled = true;
+      }
+    }
+    if (!settled) {
+      for (const i of open) caps[i] = share;
+      break;
+    }
+  }
+  const truncated: string[] = [];
+  const text = sections
+    .map((s, i) => {
+      if (s.text.length <= caps[i]) return s.text;
+      truncated.push(s.file);
+      return `${s.text.slice(0, caps[i])}\n…[${s.text.length - caps[i]} more characters in this file]\n`;
     })
-    .join("\n");
+    .join("");
+  return { text, truncated };
 }
 
 const missingReport = (run: { error?: string; stoppedBy?: string }): string =>
@@ -187,16 +246,19 @@ export async function runReviewer(o: ReviewInput): Promise<ReviewerRun> {
   const followUp = !!o.check;
   const tool = followUp ? FOLLOW_UP_TOOL : REPORT_TOOL;
   const steps = followUp ? FOLLOW_UP_REVIEW_STEPS : o.config.maxReviewSteps;
-  const whole = reposDiff(o.repos, o.snapshots);
-  const subject = o.check ? reposDiff(o.repos, o.snapshots, o.check.from) : whole;
+  const whole = diffSections(o.repos, o.snapshots);
+  const subject = o.check ? assembleDiff(diffSections(o.repos, o.snapshots, o.check.from), REVIEW_DIFF_CHARS) : assembleDiff(whole, REVIEW_DIFF_CHARS);
   const brief = followUp
     ? followUpBrief({
         title: o.title,
         brief: o.brief,
         findings: o.check!.findings,
         gate: o.gate,
-        fixDiff: capText(subject, REVIEW_DIFF_CHARS),
-        referenceDiff: capText(whole, REFERENCE_DIFF_CHARS),
+        fixDiff: subject.text,
+        // The whole change as a file list, not a second diff: the fixes are the subject, and the reviewer
+        // reads any other file it needs rather than re-reading hunks the fix diff already shows.
+        changedFiles: whole.map((s) => s.file),
+        ...(subject.truncated.length ? { truncated: subject.truncated } : {}),
         steps,
       })
     : reviewBrief({
@@ -204,7 +266,8 @@ export async function runReviewer(o: ReviewInput): Promise<ReviewerRun> {
         brief: o.brief,
         lockedTests: o.lockedTests,
         gate: o.gate,
-        diff: capText(subject, REVIEW_DIFF_CHARS),
+        diff: subject.text,
+        ...(subject.truncated.length ? { truncated: subject.truncated } : {}),
         ...(o.notCommitted ? { notCommitted: true } : {}),
         steps,
       });

@@ -77,7 +77,12 @@ Suggested picking order is at the end. Nothing here is implemented yet.
   **Proof:** config unit tests; a run with session thinking `xhigh` asserting
   explorer argv carries the default instead.
 
-- [ ] **COST-4 · P1 — Follow-up review embeds the diff twice; full review truncates head-only**
+- [x] **COST-4 · P1 — Follow-up review embeds the diff twice; full review truncates head-only**
+  **Done:** follow-up brief carries the fix diff + whole-change file list (no
+  reference diff); both reviews assemble their diff per file under
+  `REVIEW_DIFF_CHARS` (`assembleDiff`, review.ts) — under budget verbatim,
+  over it water-filled per file with cut files named in a
+  "Diff truncated — read these files in full" section.
   `review.ts:30–32,191–201` sends fix diff (≤150k chars ≈37k tok) **and**
   whole-change reference diff (≤60k) though the prompt says judge the fix
   diff (`prompts.ts:454`) and the reviewer has read tools. `capText`
@@ -975,6 +980,38 @@ Suggested picking order is at the end. Nothing here is implemented yet.
   **Proof:** completions fixture from a change with open findings P2s.
 
 ---
+
+## Pi 1.8 leverage (surveyed 2026-12, not yet scheduled)
+
+Upgraded devDependencies to Pi 1.8.0 (peer `^1.7.0` unchanged — it already
+admits 1.8; raise the floor only when a 1.8-only API is adopted). API diff
+1.7→1.8 is small; the leverage candidates:
+
+- **`pi.appendUsage(record)` (new in 1.8)** — record a fresh run's usage
+  (`{kind, provider, model, usage, note}`) into the caller's session;
+  footer cost + `/session` stats count it. Direct fit for COST-9: runner
+  already collects tokens+cost per fresh run (`RunResult`), callers know
+  provider/model. Caveat: absent in 1.7 — guard (`pi.appendUsage?.(...)`)
+  or raise peer floor to `^1.8.0`.
+- **`ctx.modelRegistry.classify()` decision models (API since 1.6.1;
+  catalog expanded in 1.8)** — structured choice/score/bool questions with
+  probabilities, never rejects. Best pb fit: referee pre-triage
+  (repair-vs-contract bool per request; confident answers skip the LLM
+  referee run, uncertain fall back to it). Caveats: availability depends on
+  the user's providers (OpenCode Go/Zen, Baseten, Copilot, Radius…);
+  `mechanicallyWeakens` stays the hard gate; a misclassified "repair" grant
+  is the risk — confidence threshold required.
+- **Breaking changes in 1.8 that do not touch pb:** `getShellConfig()`
+  Windows env transport (pb doesn't call it), `SessionManager.open`
+  default-dir semantics (pb never calls `open()`), OpenRouter image API
+  rename. Verified by grep + 365-test suite on 1.8 types.
+- **Passive gains already banked by the bump:** provider retry fixes
+  (MALFORMED_RESPONSE, Bedrock throttling, upstream SSE), Codex WebSocket
+  no longer resending full history, skill memory fix, minimatch/cross-spawn
+  security updates.
+- **Not in 1.8.0** (in Pi's Unreleased changelog — ignore until shipped):
+  `getAllTools()` outputSchema, codemode `api()` lookup, shorter codemode
+  description.
 
 ## Suggested batches (pick by ID)
 

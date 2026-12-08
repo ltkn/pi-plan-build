@@ -15,7 +15,7 @@ import { safeBlock, safeLine, scrubSecrets } from "../extensions/pb/markdown.ts"
 import { channelFor, clean, setNotifySink } from "../extensions/pb/notify.ts";
 import { describeLockedTest, lockedTestCommand, testTitles, testTitlesOf } from "../extensions/pb/test-spec.ts";
 import { costLine, currentVerdict, findingsForBuilder, verdictOf } from "../extensions/pb/report.ts";
-import { parseFindings } from "../extensions/pb/review.ts";
+import { assembleDiff, parseFindings } from "../extensions/pb/review.ts";
 import reviewTools, { findingsSchema, followUpSchema, writtenTestsSchema } from "../extensions/pb/review-tools.ts";
 import { builderPrompt } from "../extensions/pb/prompts.ts";
 import { cacheDirs } from "../extensions/pb/sandbox.ts";
@@ -369,6 +369,22 @@ test("review: the report tools state the bounds the review is stored with, and a
   assert.equal(parsed?.detail, detail, "kept whole within the bound");
   const prompt = builderPrompt({ lock: { name: "c", title: "t", lockedAt: "", tests: [], fixtures: [], fixtureFiles: [], commandInputs: [], repos: [], others: [], changedWhilePlanning: [], passingAtLock: [], requests: [] }, brief: "b", findings: [parsed!] });
   assert.ok(prompt.includes("The fix: check the order's status first."), "the builder reads the end of the reviewer's fix");
+});
+
+test("review diff budget: under it verbatim; over it, small files whole, large files share the rest and are named", () => {
+  const small = { file: "src/small.ts", text: "s".repeat(100) };
+  const big1 = { file: "src/big1.ts", text: "a".repeat(1_000) };
+  const big2 = { file: "src/big2.ts", text: "b".repeat(1_000) };
+  const under = assembleDiff([small, big1], 5_000);
+  assert.equal(under.text, small.text + big1.text, "under the budget the diff is sent whole");
+  assert.deepEqual(under.truncated, []);
+  const over = assembleDiff([small, big1, big2], 1_200);
+  assert.ok(over.text.includes(small.text), "the small file is sent whole");
+  assert.deepEqual(over.truncated, ["src/big1.ts", "src/big2.ts"], "the cut files are named, in diff order");
+  assert.ok(over.text.length <= 1_200 + 100, `the budget holds bar the cut notes (${over.text.length})`);
+  assert.match(over.text, /…\[450 more characters in this file\]/, "each cut says how much is held back");
+  const tiny = assembleDiff([small, big1, big2], 2);
+  assert.deepEqual(tiny.truncated, ["src/small.ts", "src/big1.ts", "src/big2.ts"], "a budget under one char a file still names every file");
 });
 
 test("sandbox: build tools may write their caches, never a catch-all cache folder where other tools keep code they run", () => {

@@ -1,4 +1,4 @@
-words: 96
+words: 111
 
 # Change: Admins can cancel a pending order
 
@@ -24,3 +24,7 @@ Gate: GREEN
 ```diff
 + cancel()
 ```
+
+## Diff truncated to fit the budget — read these files in full
+
+- src/order/big.ts
