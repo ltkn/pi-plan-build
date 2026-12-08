@@ -158,6 +158,25 @@ test("flow: the red check shows why each test fails before anything is locked, s
   assert.equal(t.state("order-cancel", "lock.json").tests[0].sha256.length, 64);
 });
 
+test("plan: a long planning session compacts early on pb's instructions, below Pi's limit — once", async () => {
+  const t = setup();
+  t.agent.script = async () => {};
+  await t.run("plan", "cancel orders");
+  assert.equal(t.compactions.length, 0, "usage unknown: nothing triggered");
+  t.setContextUsage({ tokens: 50_000, contextWindow: 200_000 });
+  t.say("keep going");
+  await t.run("status");
+  assert.equal(t.compactions.length, 0, "a quarter of the window is no compaction");
+  t.setContextUsage({ tokens: 150_000, contextWindow: 200_000 });
+  t.say("and again");
+  await t.run("status");
+  assert.equal(t.compactions.length, 1, "past pb's threshold the planning session compacts itself");
+  assert.match(t.compactions[0].customInstructions ?? "", /Preserve the conversation's ledger exactly/, "with pb's preservation instructions, not Pi's generic ones");
+  t.say("once more");
+  await t.run("status");
+  assert.equal(t.compactions.length, 1, "not again while that compaction is running");
+});
+
 test("flow: a lock retry seeds the writer with the previous attempt's tests instead of starting from zero", async () => {
   const t = setup();
   const briefOut = path.join(t.workspace, "writer-brief.txt");

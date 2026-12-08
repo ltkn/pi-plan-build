@@ -21,7 +21,7 @@ import { whereNow } from "./next.ts";
 import { packageScript } from "./manifest.ts";
 import { safeBlock, safeLine } from "./markdown.ts";
 import { KEBAB_NAME } from "./names.ts";
-import { PLANNER_SECTION, planPrompt, plannerSection, revisePrompt, reviserSection } from "./prompts.ts";
+import { PLANNER_SECTION, PLANNER_SUMMARY_INSTRUCTIONS, planPrompt, plannerSection, revisePrompt, reviserSection } from "./prompts.ts";
 import { Type } from "./schema.ts";
 import { changeRepos, cmd, dispatchAfterRun, forgetLockRequest, hasRole, lockRequested, post, requireRole, sessionOf, workspaceSiblings } from "./session.ts";
 import { lockedTestCommand, describeLockedTest, testTitlesOf } from "./test-spec.ts";
@@ -40,6 +40,12 @@ const MAX_FIXTURES = 6;
 const MAX_BRIEF_CHARS = 40_000;
 /** Revision sessions whose planner model is still to be set, on their own first turn. */
 const plannerModelOwed = new Set<string>();
+/** Share of the context window at which pb compacts a planning session itself, with its own summary instructions, instead of waiting for Pi's limit. */
+const PLANNER_COMPACT_FRACTION = 0.55;
+/** The most tokens a proactive planning compaction waits for, whatever the window: the summary call's input span stays bounded on very large windows. */
+const PLANNER_COMPACT_MAX_TOKENS = 200_000;
+/** Planning sessions with a pb-triggered compaction still running, so one turn cannot trigger the next. */
+const compactingSessions = new Set<string>();
 
 /** What the human says bothers them, as the revision's first line: the conversation carries the rest. */
 const MAX_REVISION_WORDS = 4_000;
@@ -735,6 +741,25 @@ export function registerPlan(pi: ExtensionAPI) {
     if (hasRole(active, sessionOf(ctx), "planning"))
       sections[PLANNER_SECTION] = (active?.revising ? reviserSection : plannerSection)(readConfig(ctx.cwd).config.extra.plan, os.tmpdir(), planningSandbox(ctx.cwd) !== undefined);
     else delete sections[PLANNER_SECTION];
+  });
+
+  // A planning session compacts early, on pb's instructions, rather than at Pi's limit with Pi's: the ledger
+  // the planner ends every reply with is the plan's live state, and a generic summary drops it first. Pi's
+  // own threshold remains the fallback — this only ever asks earlier, with the instructions attached. (The
+  // build session needs none of this: its compaction is pb's own summary from state, no model call.)
+  pi.on("turn_end", (_e, ctx) => {
+    const session = sessionOf(ctx);
+    if (!session || compactingSessions.has(session)) return;
+    if (!hasRole(readActive(ctx.cwd), session, "planning")) return;
+    const usage = ctx.getContextUsage?.();
+    if (!usage?.tokens || !usage.contextWindow) return;
+    if (usage.tokens < Math.min(Math.floor(PLANNER_COMPACT_FRACTION * usage.contextWindow), PLANNER_COMPACT_MAX_TOKENS)) return;
+    compactingSessions.add(session);
+    ctx.compact({
+      customInstructions: PLANNER_SUMMARY_INSTRUCTIONS,
+      onComplete: () => compactingSessions.delete(session),
+      onError: () => compactingSessions.delete(session),
+    });
   });
 
   /** The workspace's trees before each planning command, to name what the command changed. */

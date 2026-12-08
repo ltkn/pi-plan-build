@@ -1,0 +1,3 @@
+words: 68
+
+Preserve the conversation's ledger exactly as written: every Decided entry with its reason (including decisions the human overruled, with pb's objection and the risk), and every Open entry with the recommendation. Also preserve: constraints the human stated, measurements with the commands that produced them, the paths and file:line references the discussion relies on, and any question still awaiting the human's answer. Exploration that led nowhere may be dropped.

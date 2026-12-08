@@ -230,7 +230,14 @@ Suggested picking order is at the end. Nothing here is implemented yet.
   (COST-9) and only build if it dominates.
   **Proof:** two sequential pb_try calls reusing one copy with isolation test.
 
-- [ ] **COST-12 · P3 — Planner compaction uses Pi's LLM summarizer; build compaction duplicates a 20k tail**
+- [x] **COST-12 · P3 — Planner compaction uses Pi's LLM summarizer; build compaction duplicates a 20k tail**
+  **Done (proactive design, as approved):** planning/revising sessions
+  trigger `ctx.compact({customInstructions})` from `turn_end` at
+  min(55% of window, 200k tokens), with ledger-preservation instructions;
+  Pi's machinery (cut point, split turns, iterative summary) and its own
+  at-limit default remain the fallback. Build compaction unchanged:
+  programmatic summary + Pi's 20k tail (continuity kept; COST-7's digest
+  already bounded the worst overlap).
   Only build registers `session_before_compact` (`build.ts:460`) — an
   exemplary zero-model-call summary. Planner/reviser sessions get Pi's
   default model summarisation at planner thinking, lossy exactly where the

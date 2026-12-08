@@ -18,6 +18,7 @@ import {
   compactionSummary,
   explorerBrief,
   followUpBrief,
+  PLANNER_SUMMARY_INSTRUCTIONS,
   lockNowPrompt,
   testWriterSystem,
   writerBrief,
@@ -65,6 +66,7 @@ const RENDERED: Record<string, string> = {
   "planner-section": plannerSection(undefined, TEMP, false),
   "planner-section-sandboxed": plannerSection(undefined, TEMP, true),
   plan: planPrompt("let admins cancel a pending order"),
+  "planner-summary-instructions": PLANNER_SUMMARY_INSTRUCTIONS,
   // The human's /pb:build during planning: the only message that lets the planner lock.
   // The fresh test writer pb_lock starts: its role, with and without an OS sandbox, its brief and its last turn.
   "test-writer": testWriterSystem(TEMP, false),

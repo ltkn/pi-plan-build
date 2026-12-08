@@ -101,6 +101,10 @@ export function setup(o: { config?: Record<string, unknown>; sibling?: boolean; 
   let withUI = o.ui ?? true;
   let sessions = 0;
   let turnActive = false;
+  /** What `ctx.getContextUsage()` reports, as a test sets it; unset reads as unknown, as Pi's does post-compaction. */
+  let contextUsage: { tokens: number | null; contextWindow: number } | undefined;
+  /** Every `ctx.compact()` pb triggered, with the instructions it carried. */
+  const compactions: { customInstructions?: string }[] = [];
 
   const jobs: (() => Promise<void>)[] = [];
   let draining: Promise<void> | undefined;
@@ -249,6 +253,13 @@ export function setup(o: { config?: Record<string, unknown>; sibling?: boolean; 
       modelRegistry: { find: () => undefined },
       signal: undefined,
       isIdle: () => !turnActive,
+      getContextUsage: () =>
+        contextUsage
+          ? { tokens: contextUsage.tokens, contextWindow: contextUsage.contextWindow, percent: contextUsage.tokens === null || !contextUsage.contextWindow ? null : (contextUsage.tokens / contextUsage.contextWindow) * 100 }
+          : undefined,
+      compact: (o: { customInstructions?: string }) => {
+        compactions.push(o);
+      },
       sessionManager: { getSessionFile: () => file, getSessionName: () => undefined },
       ui: {
         notify: (m: string) => notes.push(m),
@@ -336,6 +347,10 @@ export function setup(o: { config?: Record<string, unknown>; sibling?: boolean; 
     /** A registered tool as Pi sees it: its schema is what the model is told before it calls. */
     toolDefinition: (name: string) => rt.tools[name],
     compact: async () => (await fire("session_before_compact", { preparation: { firstKeptEntryId: "e1", tokensBefore: 1000 }, branchEntries: [], reason: "threshold", willRetry: false })) as { compaction?: { summary: string } }[],
+    compactions,
+    setContextUsage: (u: { tokens: number | null; contextWindow: number } | undefined) => {
+      contextUsage = u;
+    },
     sessionStart: () => fire("session_start", { reason: "startup" }),
     say: (text: string) => void rt.pi.sendUserMessage(text),
     ctx: () => rt.ctx,
