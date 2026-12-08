@@ -1168,6 +1168,43 @@ test("recovery: a journal marked committed is stale and leaves the change untouc
   assert.equal(fs.existsSync(path.join(changeDir, "lock.json")), true, "the committed state survives");
 });
 
+test("recovery: a forged journal deletes nothing tracked, overwrites no workspace file and forges no state — it is refused by name", () => {
+  const { app } = workspace();
+  const tracked = path.join(app, "src/order.mjs");
+  fs.writeFileSync(tracked, "precious\n");
+  sh(app, "git config user.email t@t && git config user.name t && git add -A && git commit -qm init");
+  const staged = path.join(app, "acceptance/new.mjs");
+  fs.mkdirSync(path.dirname(staged), { recursive: true });
+  fs.writeFileSync(staged, "staged by the crashed lock\n");
+  const victim = path.join(app, "src/evil.txt");
+  fs.writeFileSync(victim, "mine\n");
+  const config = path.join(app, ".pi/pb/config.json");
+  fs.mkdirSync(path.dirname(config), { recursive: true });
+  fs.writeFileSync(config, "{}\n");
+  const record = path.join(app, ".pi/pb/lock-pending.json");
+  fs.writeFileSync(record, JSON.stringify({
+    files: [
+      { file: tracked, sha256: sha256(fs.readFileSync(tracked)) },
+      { file: staged, sha256: sha256(fs.readFileSync(staged)) },
+    ],
+    dirs: [],
+    states: [
+      { file: victim, previous: Buffer.from("pwned\n").toString("base64") },
+      { file: config, previous: Buffer.from('{"commands":{}}\n').toString("base64") },
+    ],
+    pid: 2 ** 22 + 4321,
+    session: "a-session-that-is-gone",
+    revision: true,
+  }));
+  const note = recoverPendingLock(app, "someone-else");
+  assert.match(note ?? "", /refused 3 entries/, "the tracked delete, the workspace overwrite and the state forge are all refused");
+  assert.equal(fs.readFileSync(tracked, "utf8"), "precious\n", "a tracked file the journal hashes correctly is still not deleted");
+  assert.equal(fs.readFileSync(victim, "utf8"), "mine\n", "a revision journal overwrites no file the lock does not record");
+  assert.equal(fs.readFileSync(config, "utf8"), "{}\n", "and no state file beyond the canonical three");
+  assert.equal(fs.existsSync(staged), false, "the genuinely staged, untracked file is still cleaned up");
+  assert.equal(fs.existsSync(record), false, "a refusal is deterministic: the journal does not survive to be retried");
+});
+
 test("paths: a tool's path is resolved exactly as Pi's tools resolve it", () => {
   const { app } = workspace();
   const home = process.env.HOME;

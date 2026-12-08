@@ -701,7 +701,21 @@ Suggested picking order is at the end. Nothing here is implemented yet.
   **Proof:** harness write/edit/cp into `.git/hooks/...` and `.git/config`
   refused (file tools blocked, shell asked/blocked).
 
-- [ ] **SEC-2 · P1 — Forged `lock-pending.json` gives session-start arbitrary overwrite/delete** ✓
+- [x] **SEC-2 · P1 — Forged `lock-pending.json` gives session-start arbitrary overwrite/delete** ✓
+  **Done (derivation design):** `recoverPendingLock` treats the journal
+  as evidence only. `files[]` deletes only untracked paths (never
+  `.git`/`.pi/`/`node_modules` segments); `states[]` restores only
+  `active.json` and `changes/<KEBAB>/{brief.md,lock.json}` cross-checked
+  against decoded active/lock, or — revision only — currently locked
+  files whose lock hash the restored bytes match, with decoded
+  `previous` capped at 1MB. A revision that already committed (tracked
+  files already hash to the new lock, or the brief already carries the
+  predicted `## Revision N` heading) drops the journal untouched.
+  Refusals are skipped, named in the session-start note, and do not keep
+  the journal alive. Verified by execution pre-fix (tracked delete +
+  arbitrary overwrite on a scratch repo) and post-fix (forged fixture
+  refused on all three classes; genuine interrupted-lock and
+  halfway-revision recovery tests unchanged green).
   `plan.ts:189–272`, runs at every session start (`index.ts:77`). Verified
   by reading: checks are dead-pid + not-live-session + `locate()` inside a
   repo. With `revision:true`, `states[].previous` base64 overwrites **any**

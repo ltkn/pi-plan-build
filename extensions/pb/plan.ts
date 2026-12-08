@@ -32,7 +32,7 @@ import { MAX_TEST_FILES } from "./review-tools.ts";
 import { stackCommands } from "./stack.ts";
 import { writeTests } from "./test-writer.ts";
 import { cannotLoad, runnerOf, testScriptName, testsFailed } from "./test-reports.ts";
-import { type Located, type Repo, PROJECT, absolutePath, changedFiles, installDirs, locate, modelPath, parseShownPath, projectRepo, repoByName, shownPath, siblingRepo, snapshot, submoduleProblems, tempRoots, treeId, writableIn } from "./workspace.ts";
+import { type Located, type Repo, PROJECT, absolutePath, changedFiles, installDirs, locate, modelPath, parseShownPath, projectRepo, repoByName, shownPath, siblingRepo, snapshot, submoduleProblems, tempRoots, treeId, tryGit, writableIn } from "./workspace.ts";
 
 /** One behaviour the writer turns into a test: a line, not a specification. */
 const MAX_BEHAVIOUR_CHARS = 1_000;
@@ -191,7 +191,20 @@ class Written {
 
 const pendingLockRecord = (cwd: string) => path.join(cwd, STATE_DIR, "lock-pending.json");
 
-/** At session start: files an interrupted lock wrote are removed, those changed since left alone and named. */
+/** The largest previous-bytes a genuine journal holds: a brief or a lock file, with room to spare. */
+const MAX_PREVIOUS_BYTES = 1_000_000;
+
+/**
+ * At session start: files an interrupted lock wrote are removed, those changed since left alone and named.
+ *
+ * The journal is evidence, never authority — a cloned repository can ship a forged one, and its first pb
+ * session start must not become arbitrary overwrite/delete. Every entry is re-derived against decoded
+ * state before it acts: a `files` delete only ever removes a path git does not track (a lock only ever
+ * writes new files), a `states` restore only ever touches the canonical state files `Written.track` is
+ * ever called on, or — for a revision — a currently locked file whose recorded hash the restored bytes
+ * match. Entries naming anything else are refused by name in the note and skipped; a refusal is
+ * deterministic, so it never keeps the journal alive for a retry the way a failed restore does.
+ */
 export function recoverPendingLock(cwd: string, session?: string): string | undefined {
   const record = pendingLockRecord(cwd);
   if (!fs.existsSync(record)) return undefined;
@@ -209,17 +222,69 @@ export function recoverPendingLock(cwd: string, session?: string): string | unde
     fs.rmSync(record, { force: true });
     return undefined;
   }
+  const objects = (xs: unknown): Record<string, unknown>[] =>
+    (Array.isArray(xs) ? xs : []).filter((x): x is Record<string, unknown> => typeof x === "object" && x !== null);
+  const stateEntries = objects(data.states).flatMap((s) =>
+    typeof s.file === "string" && (s.previous === null || typeof s.previous === "string") ? [{ file: s.file, previous: s.previous as string | null }] : [],
+  );
+  /** A states entry's previous bytes, bounded: "refuse" when the journal claims more than a brief or lock could hold. */
+  const decoded = (previous: string | null): Buffer | null | "refuse" => {
+    if (previous === null) return null;
+    const bytes = Buffer.from(previous, "base64");
+    return bytes.length > MAX_PREVIOUS_BYTES ? "refuse" : bytes;
+  };
   // A crash after the lock was committed but before the record was cleared: those files belong to the change. A
-  // revision's change was locked before it began, so only its journal's own mark (above) says it committed.
+  // revision's change was locked before it began, so only its journal's own mark (above) says it committed —
+  // or the decoded lock itself: a revision whose tracked locked files already hash to the lock's recorded
+  // hashes (or, with no locked-file entries, whose brief already carries the revision heading the previous
+  // brief predicts) committed, and its journal is stale like a committed lock's.
   const revision = data.revision === true;
   const active = readActive(cwd);
   const committed = !revision && active?.name ? readLock(cwd, active.name) : undefined;
+  const revisionLock = revision && active?.name ? readLock(cwd, active.name) : undefined;
+  const lockedEntryOf = (file: string) => {
+    if (!revisionLock) return undefined;
+    const at = locate(cwd, file);
+    const shown = at ? shownPath(at.repo.name, at.rel) : undefined;
+    return shown ? [...revisionLock.tests, ...revisionLock.fixtureFiles].find((f) => f.path === shown) : undefined;
+  };
+  if (revision && revisionLock) {
+    const lockedStates = stateEntries.filter((s) => lockedEntryOf(s.file));
+    let revisionCommitted: boolean;
+    if (lockedStates.length) {
+      revisionCommitted = lockedStates.every((s) => {
+        try {
+          return sha256(fs.readFileSync(s.file)) === lockedEntryOf(s.file)?.sha256;
+        } catch {
+          return false;
+        }
+      });
+    } else {
+      const briefState = stateEntries.find((s) => s.file === path.join(changeDir(cwd, revisionLock.name), "brief.md"));
+      const previous = briefState ? decoded(briefState.previous) : null;
+      revisionCommitted = !!previous && previous !== "refuse" && (readBrief(cwd, revisionLock.name) ?? "").includes(`## Revision ${nextRevision(previous.toString("utf8"))} (`);
+    }
+    if (revisionCommitted) {
+      fs.rmSync(record, { force: true });
+      return undefined;
+    }
+  }
   const owned = new Set([...(committed?.tests ?? []), ...(committed?.fixtureFiles ?? [])].map((f) => f.sha256));
   const kept: string[] = [];
+  const refused: string[] = [];
   let removed = 0;
   let failed = 0;
-  for (const f of Array.isArray(data.files) ? data.files : []) {
-    if (!f || typeof f.file !== "string" || typeof f.sha256 !== "string" || !locate(cwd, f.file)) continue;
+  for (const f of objects(data.files)) {
+    if (typeof f.file !== "string" || typeof f.sha256 !== "string") continue;
+    const at = locate(cwd, f.file);
+    if (!at) continue;
+    // A lock only writes new files, so recovery only ever deletes untracked ones: a tracked path, a state
+    // file or an install is never this journal's to remove, whatever hash it claims.
+    const segments = at.rel.split("/");
+    if (segments[0] === ".git" || segments[0] === ".pi" || segments.includes("node_modules") || tryGit(at.repo.root, ["ls-files", "--cached", "--error-unmatch", "--end-of-options", at.rel]) !== undefined) {
+      refused.push(f.file);
+      continue;
+    }
     let content: Buffer;
     try {
       content = fs.readFileSync(f.file);
@@ -251,18 +316,36 @@ export function recoverPendingLock(cwd: string, session?: string): string | unde
   let restored = 0;
   if (!committed) {
     const stateRoot = path.join(fs.realpathSync(cwd), STATE_DIR);
-    for (const s of [...(Array.isArray(data.states) ? data.states : [])].reverse()) {
-      if (!s || typeof s.file !== "string" || (s.previous !== null && typeof s.previous !== "string")) continue;
+    for (const s of [...stateEntries].reverse()) {
       const abs = path.resolve(s.file);
+      const previous = decoded(s.previous);
+      if (previous === "refuse") {
+        refused.push(s.file);
+        continue;
+      }
       const rel = path.relative(stateRoot, abs);
-      // pb's own state, or — for a revision, which rewrites locked files — a file inside the workspace's repositories.
       const inState = !!rel && !rel.startsWith("..") && !path.isAbsolute(rel);
-      if (!inState && !(revision && locate(cwd, abs))) continue;
+      let allowed = false;
+      if (inState) {
+        const parts = rel.split(path.sep);
+        if (rel === "active.json") allowed = true;
+        else if (parts.length === 3 && parts[0] === "changes" && KEBAB_NAME.test(parts[1]) && (parts[2] === "brief.md" || parts[2] === "lock.json")) {
+          const existing = readLock(cwd, parts[1]);
+          allowed = (!active?.name || active.name === parts[1]) && (!existing || existing.name === parts[1]);
+        }
+      } else if (revision) {
+        const entry = lockedEntryOf(abs);
+        allowed = !!entry && previous !== null && sha256(previous) === entry.sha256;
+      }
+      if (!allowed) {
+        refused.push(s.file);
+        continue;
+      }
       try {
-        if (s.previous === null) fs.rmSync(abs, { force: true });
+        if (previous === null) fs.rmSync(abs, { force: true });
         else {
           const tmp = `${abs}.${process.pid}.pb.tmp`;
-          fs.writeFileSync(tmp, Buffer.from(s.previous as string, "base64"));
+          fs.writeFileSync(tmp, previous);
           fs.renameSync(tmp, abs);
         }
         restored++;
@@ -271,11 +354,16 @@ export function recoverPendingLock(cwd: string, session?: string): string | unde
       }
     }
   }
+  const refusedNote = refused.length
+    ? `; refused ${refused.length} entr${refused.length === 1 ? "y" : "ies"} the record named that decoded state does not allow: ${refused.slice(0, 3).map((f) => safeLine(f).slice(0, 80)).join(", ")}${refused.length > 3 ? `, and ${refused.length - 3} more` : ""}`
+    : "";
   // The journal is the only record of what to put back: delete it only when everything was put back.
-  if (failed) return `pb could not finish undoing an interrupted lock${kept.length ? `: ${kept.join(", ")}` : ""}; the record is kept for the next session.`;
+  // A refusal is not a failure: nothing was half-applied, and retrying it would refuse it again.
+  if (failed) return `pb could not finish undoing an interrupted lock${kept.length ? `: ${kept.join(", ")}` : ""}; the record is kept for the next session${refusedNote}.`;
   fs.rmSync(record, { force: true });
-  if (!removed && !kept.length && !restored) return undefined;
-  return `pb removed ${removed} file${removed === 1 ? "" : "s"} a lock wrote before Pi stopped${kept.length ? `; changed since, so left alone: ${kept.join(", ")}` : ""}${restored ? `; put ${restored} state file${restored === 1 ? "" : "s"} back` : ""}.`;
+  if (!removed && !kept.length && !restored && !refused.length) return undefined;
+  if (!removed && !kept.length && !restored) return `pb refused ${refused.length} entr${refused.length === 1 ? "y" : "ies"} an interrupted-lock record named that decoded state does not allow: ${refused.slice(0, 3).map((f) => safeLine(f).slice(0, 80)).join(", ")}${refused.length > 3 ? `, and ${refused.length - 3} more` : ""}.`;
+  return `pb removed ${removed} file${removed === 1 ? "" : "s"} a lock wrote before Pi stopped${kept.length ? `; changed since, so left alone: ${kept.join(", ")}` : ""}${restored ? `; put ${restored} state file${restored === 1 ? "" : "s"} back` : ""}${refusedNote}.`;
 }
 
 interface LockFile {
