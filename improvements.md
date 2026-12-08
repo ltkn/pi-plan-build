@@ -184,7 +184,12 @@ Suggested picking order is at the end. Nothing here is implemented yet.
   with explicit note.
   **Proof:** mock-pi explorer that hits budget then reports on steer.
 
-- [ ] **COST-9 · P2 — Token/cost telemetry collected, then discarded** ✓
+- [x] **COST-9 · P2 — Token/cost telemetry collected, then discarded** ✓
+  **Done:** `recordFreshRun` at all five fresh-run sites writes pb's log
+  (`type:"run"`, tokens by kind + peakContext, cost, turns, ms) and calls
+  Pi 1.8 `appendUsage` (guarded: log-only on Pi 1.7); runner captures
+  provider/model + cost breakdown. `costLine` sums runs since planning:
+  "N fresh runs · X tokens · $Y". No caps anywhere; exact numbers stored.
   `runner.ts:288–296` accumulates tokens+cost; no caller passes `onUsage`.
   Only reviewer `outputTokens` logged. `costLine` reports wall-clock only —
   pb_try/explore/writer/referee spend invisible, so COST-3/COST-4 tuning is
@@ -199,16 +204,16 @@ Suggested picking order is at the end. Nothing here is implemented yet.
   the tuning is measured.
   **Proof:** unit test on log→costLine totals with a synthetic log.
 
-- [ ] **COST-10 · P3 — No wall-clock bound on reviewer/referee; explorer default unlimited**
-  `review.ts:214–231`, `referee.ts:82–98` pass no `timeoutMs` (steps + idle
-  only — a slow-but-alive reviewer can run for hours). `exploreTimeoutSec`
-  defaults 0 (`config.ts:59`).
-  **Clean fix:** `reviewerTimeoutSec` (default ~1800) and
-  `refereeTimeoutSec` (~600); leave explore at 0 default (deliberate: slow
-  local models) but document it.
-  **Caveats:** config surface grows; a timeout mid-review = NO VERDICT path
-  already exists, so failure mode is graceful.
-  **Proof:** fake-run timeout wiring test.
+- [x] **COST-10 · P3 — No wall-clock bound on reviewer/referee; explorer default unlimited**
+  **Rejected (human decision):** wall-clock defaults are dangerous for
+  genuinely long-running tasks — this repo's own log shows legitimate
+  reviews taking 4.5–17.3 minutes (15k–33k output tokens), so a 1800s
+  default sits within 2× of observed-legit and converts slow-but-real work
+  into NO VERDICT + a full re-run. A token-budget redesign (output-token
+  ceilings ~8× observed, steer-then-stop) and an opt-in wall clock
+  (default off) were both offered and also declined: step budgets + idle
+  timers stand as the only bounds. Revisit only if COST-9 telemetry shows
+  a runaway-spend pattern in practice.
 
 - [ ] **COST-11 · P3 — pb_try/writer copy the whole workspace per call**
   `research.ts:182–202`: full copy + `git init`+commit per repo, encouraged
