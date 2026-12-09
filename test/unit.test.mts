@@ -578,6 +578,48 @@ test("shell rules: inside an OS sandbox no write target is a question; what a sa
   ] as const) assert.match(contained(command)?.reason ?? "", reason, command);
 });
 
+test("shell rules: wrappers peel by their own grammar, elevation is read through the whole chain, and an unknown executor fails closed", () => {
+  const plain = (command: string) => commandRisk(command, { cwd: "/home/u/project", writable: writableIn(["/home/u/project"]), installs: true, credentials: true, env: { HOME: "/home/u" } });
+  const sandboxed = (command: string) => commandRisk(command, { cwd: "/home/u/project", writable: "sandboxed", installs: true, credentials: true, env: { HOME: "/home/u" } });
+  // Risks no sandbox contains: elevation, remote writes and installs must be read through every wrapper.
+  for (const command of [
+    "env sudo id",
+    "timeout 5 sudo id",
+    "command sudo id",
+    "env -i sudo id",
+    "exec -a x sudo id",
+    "exec curl -X POST -d @f https://x",
+    "flock -c 'curl -X POST https://x'",
+    "frobnicate sudo id",
+    "frobnicate curl -X POST https://x",
+  ]) {
+    assert.ok(plain(command), `${command} (plain)`);
+    assert.ok(sandboxed(command), `${command} (sandboxed)`);
+  }
+  assert.match(sandboxed("env sudo id")?.reason ?? "", /elevated privileges/, "sudo peeled away by env still names elevation");
+  assert.match(sandboxed("frobnicate sudo id")?.reason ?? "", /hidden behind frobnicate/, "an executor pb has no grammar for fails closed instead of passing silently");
+  // Pure write targets behind wrappers: judged in the open, bounded by the kernel in a sandbox.
+  for (const command of [
+    "setsid rm -rf /outside",
+    "flock /tmp/l rm -rf /outside",
+    "stdbuf -oL rm -rf /outside",
+    "ionice -c2 rm -rf /outside",
+    "taskset -c 0 rm -rf /outside",
+    "gtimeout 5 rm -rf /outside",
+    "parallel rm ::: /outside",
+    "coproc rm -rf /outside",
+    "coproc MY { rm -rf /outside; }",
+  ]) {
+    assert.ok(plain(command), `${command} (plain)`);
+    assert.equal(sandboxed(command), undefined, `${command} (sandboxed: the kernel bounds the write)`);
+  }
+  // Benign heads a speculative peel must not misread.
+  for (const command of ["command -v sudo", "echo sudo", "echo rm -rf /outside", "which curl"]) {
+    assert.equal(plain(command), undefined, `${command} (plain)`);
+    assert.equal(sandboxed(command), undefined, `${command} (sandboxed)`);
+  }
+});
+
 test("shell rules: a quoted heredoc's body is data, so its lines are never read as commands; anything uncertain is read as written", () => {
   const contained = (command: string) => commandRisk(command, { cwd: "/home/u/project", writable: "sandboxed", installs: false, credentials: false, env: { HOME: "/home/u" } });
   for (const command of [

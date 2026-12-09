@@ -193,7 +193,7 @@ const LOOSE_PATTERNS: { name: string; test: RegExp | ((command: string) => boole
 
 /* One set of rules for both guards. A leaf is a plain command after wrappers and shells are peeled away. */
 const SHELLS = new Set(["sh", "bash", "zsh", "dash", "ash", "ksh"]);
-const WRAPPERS = new Set(["sudo", "env", "timeout", "nice", "nohup", "command", "xargs", "busybox"]);
+const WRAPPERS = new Set(["sudo", "env", "timeout", "gtimeout", "nice", "nohup", "command", "xargs", "busybox", "exec", "coproc", "setsid", "flock", "stdbuf", "ionice", "taskset", "parallel"]);
 const INTERPRETERS = new Set(["node", "python", "python3", "perl", "ruby", "php"]);
 /** Any of these can run hidden code from a flag; the list is a floor, not a boundary — see the known gap. */
 const CODE_RUNNERS = new Set([...INTERPRETERS, "tsx", "ts-node", "deno", "bun", "esbuild", "pwsh", "powershell", "qjs", "awk", "gawk"]);
@@ -227,20 +227,35 @@ interface Leaf {
   codeBearing: boolean;
 }
 
-/** Strip a wrapper's own flags so the command it runs becomes the command word. */
+/** Options that take a value for one wrapper only: the same spelling is a boolean flag elsewhere (`env -i` clears the environment; `stdbuf -i` sizes a buffer). */
+const WRAPPER_VALUES: Record<string, readonly string[]> = {
+  stdbuf: ["-i", "-o", "-e"],
+  ionice: ["-c", "-n", "-u", "-p"],
+  taskset: ["-c"],
+  flock: ["-w", "-E", "--timeout", "--conflict-exit-code"],
+};
+
+/** Strip a wrapper's own flags so the command it runs becomes the command word, by each wrapper's grammar: `timeout`'s duration, `flock`'s lockfile operand, `command -v` (which executes nothing) peeling to nothing. */
 function stripWrapper(exe: string, args: string[]): { args: string[]; assignment: boolean } {
+  if (exe === "command" && args.some((a, i) => i === 0 && /^-[A-Za-z]*[vV]/.test(a))) return { args: [], assignment: false };
   const out: string[] = [];
   let started = false;
   let assignment = false;
+  let lockfileSkipped = false;
   for (let i = 0; i < args.length; i++) {
     const a = args[i];
     if (!started && /^[A-Za-z_][\w-]*=/.test(a)) {
       assignment = true;
       continue;
     }
-    if (!started && (exe === "timeout" || exe === "nice") && /^\d+[smhd]?$/.test(a)) continue;
+    if (!started && exe === "flock" && !lockfileSkipped && !a.startsWith("-")) {
+      lockfileSkipped = true;
+      continue;
+    }
+    if (!started && (exe === "timeout" || exe === "gtimeout") && /^\d+(\.\d+)?[smhd]?$/.test(a)) continue;
+    if (!started && exe === "nice" && /^\d+[smhd]?$/.test(a)) continue;
     if (!started && a.startsWith("-")) {
-      if (VALUE_OPTIONS.has(a)) i++;
+      if (VALUE_OPTIONS.has(a) || WRAPPER_VALUES[exe]?.includes(a)) i++;
       continue;
     }
     started = true;
@@ -249,39 +264,66 @@ function stripWrapper(exe: string, args: string[]): { args: string[]; assignment
   return { args: out, assignment };
 }
 
+/** Peel a script string (a shell's `-c` argument, `flock -c`'s) into the commands it runs. */
+function peelScript(script: string, depth: number): { leaves: string[][]; unknown: boolean; assignment: boolean; codeBearing: boolean; elevated: boolean } {
+  const leaves: string[][] = [];
+  let unknown = false;
+  let assignment = false;
+  let codeBearing = false;
+  let elevated = false;
+  for (const part of shellCommands(script)) {
+    const inner = unwrap(part.words, depth + 1);
+    leaves.push(...inner.leaves);
+    unknown ||= inner.unknown || part.substitution;
+    assignment ||= inner.assignment;
+    codeBearing ||= inner.codeBearing;
+    elevated ||= inner.elevated;
+  }
+  return { leaves, unknown, assignment, codeBearing, elevated };
+}
+
 /** Peel wrappers, shells and `eval` down to plain commands; unreadable lines are unknown, interpreter flags code-bearing. */
-function unwrap(words: string[], depth: number): { leaves: string[][]; unknown: boolean; assignment: boolean; codeBearing: boolean } {
-  if (depth > 8) return { leaves: [words], unknown: true, assignment: false, codeBearing: false };
-  if (!words.length) return { leaves: [], unknown: false, assignment: false, codeBearing: false };
+function unwrap(words: string[], depth: number): { leaves: string[][]; unknown: boolean; assignment: boolean; codeBearing: boolean; elevated: boolean } {
+  if (depth > 8) return { leaves: [words], unknown: true, assignment: false, codeBearing: false, elevated: false };
+  if (!words.length) return { leaves: [], unknown: false, assignment: false, codeBearing: false, elevated: false };
   const exe = exeOf(words);
   if (SHELLS.has(exe) || exe === "eval") {
     // `-c` may sit in a flag cluster (`bash -lc '…'`): the script is still the next word.
     const at = exe === "eval" ? 0 : words.findIndex((w, i) => i > 0 && /^-[A-Za-z]*c[A-Za-z]*$/.test(w));
-    if (at >= 0 && at + 1 < words.length) {
-      const leaves: string[][] = [];
-      let unknown = false;
-      let assignment = false;
-      let codeBearing = false;
-      for (const part of shellCommands(words.slice(at + 1).join(" "))) {
-        const inner = unwrap(part.words, depth + 1);
-        leaves.push(...inner.leaves);
-        unknown ||= inner.unknown || part.substitution;
-        assignment ||= inner.assignment;
-        codeBearing ||= inner.codeBearing;
-      }
-      return { leaves, unknown, assignment, codeBearing };
-    }
+    if (at >= 0 && at + 1 < words.length) return peelScript(words.slice(at + 1).join(" "), depth);
+  }
+  if (exe === "flock") {
+    // `flock -c '…'` / `--command '…'` runs a shell string, like a shell's own `-c`.
+    const attached = words.findIndex((w, i) => i > 0 && w.startsWith("--command="));
+    const at = words.findIndex((w, i) => i > 0 && (w === "--command" || /^-[A-Za-z]*c[A-Za-z]*$/.test(w)));
+    const script = attached >= 0 ? words[attached].slice("--command=".length) : at >= 0 && at + 1 < words.length ? words[at + 1] : undefined;
+    if (script !== undefined) return peelScript(script, depth);
+  }
+  if (exe === "coproc") {
+    // `coproc [NAME] { list; }`: the brace group's commands are the leaves (later `;` parts judge themselves).
+    const at = words.indexOf("{");
+    if (at >= 0) return unwrap(words.slice(at + 1).filter((w) => w !== "}"), depth + 1);
   }
   if (WRAPPERS.has(exe)) {
     const stripped = stripWrapper(exe, words.slice(1));
     if (stripped.args.length) {
       const inner = unwrap(stripped.args, depth + 1);
-      return { ...inner, assignment: inner.assignment || stripped.assignment };
+      // Elevation is recorded as wrappers peel: `sudo` is itself a wrapper, so by the leaf it is gone —
+      // the fact that the chain passed through it is the only trace, and it must survive to the loop.
+      return { ...inner, assignment: inner.assignment || stripped.assignment, elevated: inner.elevated || ELEVATE.has(exe) };
     }
   }
   // Shells are included: `bash -lc '…'` is not a plain `-c` word to peel, but its flag cluster still runs code.
-  if ((CODE_RUNNERS.has(exe) || SHELLS.has(exe)) && words.slice(1).some((a) => a.startsWith("-"))) return { leaves: [words], unknown: false, assignment: false, codeBearing: true };
-  return { leaves: [words], unknown: false, assignment: false, codeBearing: false };
+  if ((CODE_RUNNERS.has(exe) || SHELLS.has(exe)) && words.slice(1).some((a) => a.startsWith("-"))) return { leaves: [words], unknown: false, assignment: false, codeBearing: true, elevated: false };
+  // An executor pb has no grammar for, wrapping a command pb does have rules for: fail closed. The peel is
+  // speculative and used only to flag the leaf unknown (the main loop asks); write targets are never judged
+  // through it, so a mis-peel cannot invent an outside path — at worst it asks about a benign oddity once.
+  if (!KNOWN_HEADS.has(exe)) {
+    const stripped = stripWrapper(exe, words.slice(1));
+    const head = stripped.args[0] ? exeOf(stripped.args) : "";
+    if (head && RISKY_HEADS.has(head)) return { leaves: [words], unknown: true, assignment: stripped.assignment, codeBearing: false, elevated: false };
+  }
+  return { leaves: [words], unknown: false, assignment: false, codeBearing: false, elevated: false };
 }
 
 /** Split `-da=1` into `-d a=1` and `-XPOST` into `-X POST`, so flags match with their attached values. */
@@ -417,6 +459,11 @@ const PATH_WRITERS: Record<string, "all" | "last"> = {
 const INSTALL_VERBS = new Set(["install", "i", "add", "remove", "rm", "uninstall", "un", "ci", "update", "up", "upgrade", "link", "unlink", "prune", "dedupe"]);
 const INSTALLERS = new Set(["npm", "pnpm", "yarn", "bun", "pip", "pip3", "pipx", "uv", "poetry", "gem", "cargo", "go", "brew", "apt", "apt-get", "dnf", "yum", "apk", "port", "composer"]);
 const ELEVATE = new Set(["sudo", "doas", "su", "pkexec"]);
+/** Executables whose presence as a peeled head is itself a question: elevation, remote, install, and the clients `matchLeaf` reads. */
+const RISKY_HEADS = new Set([...ELEVATE, ...REMOTE_TOOLS, ...INSTALLERS, ...HTTP_CLIENTS, ...CLOUD, ...DB_CLIENTS, "git", "docker", "kubectl", "helm", "terraform", "tofu", "pulumi", "gh", "npm", "find", "tar"]);
+/** Plain commands pb already judges by their own rules, plus innocuous heads a speculative peel must not misread (`echo sudo`): an unknown executor is only one whose head is in neither set. */
+const SAFE_HEADS = new Set(["echo", "printf", "true", "false", "test", "[", "which", "type", "whereis", "whoami", "hostname", "date", "pwd", "cat", "head", "tail", "wc", "ls", "stat", "file", "sleep", "yes", "id", "uname", "printenv", "basename", "dirname", "realpath", "readlink", "base64", "tr", "cut", "sort", "uniq", "grep", "rg", "fd", "sha256sum", "md5sum", "cd", "pushd", "export", "local", "readonly", "declare", "shift", "read", "set", "unset", "history", "jobs", "fg", "bg", "wait", "kill"]);
+const KNOWN_HEADS = new Set([...WRAPPERS, ...SHELLS, ...CODE_RUNNERS, ...RISKY_HEADS, ...SAFE_HEADS, ...Object.keys(PATH_WRITERS)]);
 /** git verbs that change the working tree, the index or refs: uncommitted work in that repository can be lost. */
 const GIT_TREE_VERBS = new Set(["checkout", "switch", "reset", "clean", "stash", "restore", "rm", "mv", "commit", "merge", "rebase", "pull", "cherry-pick", "revert", "am", "apply", "worktree", "gc", "prune", "branch", "tag", "update-ref", "update-index", "read-tree", "checkout-index"]);
 /** Their read-only forms, which change nothing. */
@@ -652,9 +699,9 @@ export function commandRisk(command: string, o: RiskContext): Risk | undefined {
     // Git reads its config, credentials and target repository from these: what it then does can't be read here.
     if (assigned.some((n) => /^(?:GIT_(?:CONFIG|DIR|WORK_TREE|SSH|ASKPASS|EXEC_PATH|PROXY)|SSH_ASKPASS)/.test(n))) return { reason: "git configured from the environment", needsLogins: true };
     const peeled = unwrap(words, 0);
-    if (ELEVATE.has(exeOf(words))) return { reason: "a command run with elevated privileges", needsLogins: false };
+    if (peeled.elevated || ELEVATE.has(exeOf(words))) return { reason: "a command run with elevated privileges", needsLogins: false };
     for (const leafWords of peeled.leaves) {
-      const leaf = leafOf(leafWords, false, false);
+      const leaf = leafOf(leafWords, peeled.unknown, peeled.codeBearing);
       const { exe, args } = leaf;
       // A plain `$NAME` is read from this: the directory reached so far is where `$PWD` stands, and unknown where
       // a `cd` took the command somewhere pb can't name.
@@ -670,6 +717,9 @@ export function commandRisk(command: string, o: RiskContext): Risk | undefined {
       // A shell reading its script from stdin (`curl … | sh`, `bash <<'EOF'`, `sh < x`) runs code no line shows. A
       // redirection and its target are not a script file, so they are set aside before looking for one.
       if (SHELLS.has(exe) && !withoutRedirects(args).some((a) => a === "-c" || !a.startsWith("-"))) return { reason: "a script piped into a shell", needsLogins: false };
+      // Elevation is judged on the peeled leaf as well as the command's first word: `env`/`timeout`/`command`
+      // around a `sudo` must not launder it, in either mode.
+      if (ELEVATE.has(exe)) return { reason: "a command run with elevated privileges", needsLogins: false };
       if (REMOTE_TOOLS.has(exe)) return { reason: `${exe}, which acts with your logins`, needsLogins: true };
       // A verb or method supplied by a variable or substitution (`git $x`, `curl -X $(…)`) could be a write.
       if ((exe === "git" || HTTP_CLIENTS.has(exe)) && (part.substitution || leafWords.some((w) => /[$`]/.test(w)))) return { reason: `${exe} with arguments pb can't read from the command's text`, needsLogins: true };
@@ -678,6 +728,10 @@ export function commandRisk(command: string, o: RiskContext): Risk | undefined {
         const secret = args.find((a) => CREDENTIAL_PATH.test(a));
         if (secret) return { reason: `a read of ${secret}, which holds credentials`, needsLogins: false };
       }
+      // A wrapper chain pb could not finish reading (too deep, or an unknown executor around a known risky
+      // command): asked about by name, after every rule that could name it precisely has had its say, and
+      // in both modes — a sandbox contains writes, not elevation or remote reach.
+      if (leaf.unknown && !part.substitution) return { reason: `a command hidden behind ${exe}, a wrapper pb can't read`, needsLogins: false };
       // Inside an OS boundary a write lands where the kernel lets it, whatever the text says: nothing to read here.
       const writable = o.writable;
       if (writable === "sandboxed") continue;

@@ -773,7 +773,20 @@ Suggested picking order is at the end. Nothing here is implemented yet.
   **Proof:** writer test that writes outside the tree → red check passes/
   fails on assertion without the outside write landing; env-scrub assertion.
 
-- [ ] **SEC-4 · P1 — `commandRisk` wrapper peeling misses executors; elevation/remote see first word only** ✓
+- [x] **SEC-4 · P1 — `commandRisk` wrapper peeling misses executors; elevation/remote see first word only** ✓
+  **Done (hybrid design):** elevation is recorded *during* the peel
+  (`elevated` threaded through `unwrap`/`peelScript`, since `sudo` peels
+  away like any wrapper) and also checked per leaf — `env`/`timeout`/
+  `command`/`exec -a` around `sudo` now ask in both modes. Wrappers peel
+  by per-wrapper grammar (`WRAPPER_VALUES`: stdbuf/ionice/taskset/flock
+  value options; fractional durations for `timeout`/`gtimeout`; `flock`
+  lockfile operand skipped and `flock -c` peeled like a shell; `coproc`
+  simple and brace forms; `setsid`/`parallel` generic; `command -v/-V`
+  peels to nothing). An executor with no grammar wrapping a known-risky
+  head fails closed via a speculative peel that flags the leaf `unknown`
+  (asked by name; write targets are never judged through it, and benign
+  heads like `echo`/`which` are suppressed). Pure write targets behind
+  wrappers stay kernel-bounded when sandboxed, by design.
   Verified NO RISK: `env sudo id`, `timeout 5 sudo id`, `command sudo id`,
   `exec curl -X POST -d @f`, `setsid rm -rf /outside`, `flock … rm`,
   `stdbuf -oL rm …`, `gtimeout 5 rm …`, `parallel rm ::: …`, `coproc rm …`
