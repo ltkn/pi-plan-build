@@ -1,7 +1,8 @@
 /**
- * Where pb stands, always on screen: the footer line under Pi's prompt, the terminal title, and alt+n, which puts
- * the next step's command in the editor so one key and Enter runs it. All three read `whereNow`, so what you see
- * is what `/pb:status` says.
+ * Where pb stands, always on screen: the footer line under Pi's prompt, the terminal title, a small dashboard
+ * widget below the editor while a change is active, and alt+n, which puts the next step's command in the editor
+ * so one key and Enter runs it. All read `whereNow`, so what you see is what `/pb:status` says. While a step
+ * runs, its progress (with elapsed time) takes the footer, the working message and the widget instead.
  *
  * Best-effort by design: a session Pi has already replaced (you switched away, a command opened a new session)
  * has nothing to draw on, and a footer that can't be drawn must never break the command that refreshed it.
@@ -20,24 +21,56 @@ const piTitle = (ctx: ExtensionContext, change: string | undefined, state: strin
   return `${PI_TITLE} - ${subject ? `${subject} - ` : ""}${path.basename(ctx.cwd)}`;
 };
 
-/** Redraw the footer and the title from what is on disk now. Never throws: the next refresh draws it instead. */
+/** Redraw the footer, the title and the dashboard widget from what is on disk now. Never throws: the next refresh draws it instead. */
 export function refreshWhere(ctx: ExtensionContext): void {
   try {
     if (!ctx.hasUI) return;
     const where = whereNow(ctx.cwd, sessionOf(ctx));
     ctx.ui.setStatus("pb", statusLine(where));
     ctx.ui.setTitle(piTitle(ctx, where.change, where.state));
+    // The dashboard: where the one-line footer cannot fit — state, the detail line, and the next step with
+    // its example — shown only while a change (or a plan) is active, so plain Pi stays plain.
+    const show = !!where.change || where.state.startsWith("planning");
+    ctx.ui.setWidget?.(
+      "pb",
+      show ? [`pb · ${where.change ?? "planning"} — ${where.state}`, ...(where.detail ? [where.detail] : []), `next: ${nextStep(where)}`] : undefined,
+      { placement: "belowEditor" },
+    );
   } catch {
     // A session Pi has replaced, or a state file being rewritten: nothing to draw on, and nothing broken.
   }
 }
 
+const elapsedText = (ms: number): string => {
+  const s = Math.floor(ms / 1000);
+  return s < 60 ? `${s}s` : `${Math.floor(s / 60)}m${String(s % 60).padStart(2, "0")}s`;
+};
+
 /**
- * pb's own live progress ("pb · gate · …", "pb · review · …") replaces the where line while a step runs; this puts
- * the where line back when it ends, so the footer never goes blank.
+ * pb's own live progress ("pb · gate · …", "pb · review · …") replaces the where line while a step runs — in
+ * the footer status and in the working message beside the spinner, with how long it has run; this puts the
+ * where line back when it ends, so the footer never goes blank.
  */
-export const progressOrWhere = (ctx: ExtensionContext) => (step?: string) =>
-  step === undefined ? refreshWhere(ctx) : ctx.ui.setStatus("pb", `pb · ${step}`);
+export const progressOrWhere = (ctx: ExtensionContext) => {
+  let startedAt: number | undefined;
+  return (step?: string) => {
+    try {
+      if (step === undefined) {
+        startedAt = undefined;
+        ctx.ui.setWorkingMessage?.();
+        refreshWhere(ctx);
+        return;
+      }
+      startedAt ??= Date.now();
+      const line = `pb · ${step} — ${elapsedText(Date.now() - startedAt)}`;
+      ctx.ui.setStatus("pb", `pb · ${step}`);
+      ctx.ui.setWorkingMessage?.(line);
+      ctx.ui.setWidget?.("pb", [line], { placement: "belowEditor" });
+    } catch {
+      // A session Pi has replaced: progress is best-effort, like the where line it replaces.
+    }
+  };
+};
 
 /** alt+n: the next step's command into the editor — one key, then Enter. */
 export function registerNextShortcut(pi: ExtensionAPI): void {

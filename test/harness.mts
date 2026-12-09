@@ -92,6 +92,10 @@ export function setup(o: { config?: Record<string, unknown>; sibling?: boolean; 
   const editorTexts: string[] = [];
   // What pb draws: the footer line per key, the terminal title, and what a shortcut put into the prompt editor.
   const statuses: Record<string, string | undefined> = {};
+  /** The dashboard widget's last content per key, and every working message set (undefined clears it). */
+  const widgets: Record<string, string[] | undefined> = {};
+  const workingMessages: (string | undefined)[] = [];
+  const messageRenderers: Record<string, unknown> = {};
   const titles: string[] = [];
   const editorSet: string[] = [];
   const blocked: string[] = [];
@@ -229,6 +233,7 @@ export function setup(o: { config?: Record<string, unknown>; sibling?: boolean; 
       sendMessage: (m: { content: string; display?: boolean }) => void (m.display && posts.push(m.content)),
       appendEntry: (customType: string, data?: unknown) => void entries.push({ customType, data }),
       registerEntryRenderer: (customType: string, renderer: unknown) => void (entryRenderers[customType] = renderer),
+      registerMessageRenderer: (customType: string, renderer: unknown) => void (messageRenderers[customType] = renderer),
       sendUserMessage: (text: string, opts?: { expandPromptTemplates?: boolean }) => {
         const [, command, args = ""] = text.match(/^\/(\S+)(?: ([\s\S]*))?$/) ?? [];
         if (opts?.expandPromptTemplates && command) {
@@ -264,6 +269,8 @@ export function setup(o: { config?: Record<string, unknown>; sibling?: boolean; 
       ui: {
         notify: (m: string) => notes.push(m),
         setStatus: (key: string, text: string | undefined) => (statuses[key] = text),
+        setWidget: (key: string, content: string[] | undefined) => void (widgets[key] = content),
+        setWorkingMessage: (m?: string) => void workingMessages.push(m),
         setTitle: (t: string) => void titles.push(t),
         setEditorText: (t: string) => void editorSet.push(t),
         confirm: async (title: string, body: string) => {
@@ -334,6 +341,9 @@ export function setup(o: { config?: Record<string, unknown>; sibling?: boolean; 
     editorSet,
     blocked,
     sections,
+    widgets,
+    workingMessages,
+    messageRenderers,
     answers,
     agent,
     run,

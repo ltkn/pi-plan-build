@@ -23,7 +23,7 @@ import { safeBlock, safeLine } from "./markdown.ts";
 import { KEBAB_NAME } from "./names.ts";
 import { PLANNER_SECTION, PLANNER_SUMMARY_INSTRUCTIONS, planPrompt, plannerSection, revisePrompt, reviserSection } from "./prompts.ts";
 import { Type } from "./schema.ts";
-import { changeRepos, cmd, dispatchAfterRun, forgetLockRequest, hasRole, lockRequested, post, requireRole, sessionOf, workspaceSiblings } from "./session.ts";
+import { changeRepos, cmd, dispatchAfterRun, forgetLockRequest, hasRole, lockRequested, pbToolRenderers, post, requireRole, sessionOf, workspaceSiblings } from "./session.ts";
 import { lockedTestCommand, describeLockedTest, testTitlesOf } from "./test-spec.ts";
 import { cacheDirs, workingSandbox } from "./sandbox.ts";
 import { type Sandbox, Decisions, EXECUTION_TOOLS, commandCap, commandRisk, hasHiddenControl, sandboxCommand, scrubPrefix } from "./shell-rules.ts";
@@ -952,6 +952,7 @@ export function registerPlan(pi: ExtensionAPI) {
     name: "pb_lock",
     label: "Lock the plan",
     description: "Only when pb asks you to lock (the human typed /pb:build): lock the plan as a brief and red acceptance tests; pb starts the build after pb_lock_confirm. Follow the lock rules of the planning instructions.",
+    ...pbToolRenderers("pb_lock"),
     parameters: Type.Object({
       name: Type.String({ description: "the change's name: lowercase letters, digits and hyphens" }),
       title: Type.String({ description: "one line" }),
@@ -1058,6 +1059,7 @@ export function registerPlan(pi: ExtensionAPI) {
     name: "pb_lock_confirm",
     label: "Confirm the lock",
     description: "After pb_lock's red check: lock the tests it checked, once every failure it showed is the behaviour the change adds. pb then starts the build.",
+    ...pbToolRenderers("pb_lock_confirm"),
     parameters: Type.Object({}),
     async execute(_id, _params, _signal, _onUpdate, ctx) {
       const session = sessionOf(ctx);
@@ -1158,6 +1160,7 @@ export function registerPlan(pi: ExtensionAPI) {
     name: "pb_revise",
     label: "Record the revision",
     description: "Only while revising a locked change, once pb asks you to record it (the human typed /pb:build): the decisions the brief gains, new acceptance tests, changes to locked ones. Follow the revision rules of your instructions.",
+    ...pbToolRenderers("pb_revise"),
     parameters: Type.Object({
       decisions: Type.String({ minLength: 1, maxLength: MAX_DECISIONS_CHARS, description: "markdown, no headings: what was settled and why, for a builder who wasn't in this conversation, naming the review findings it settles by id" }),
       behaviours: Type.Optional(Type.Array(Type.String({ minLength: 1, maxLength: MAX_BEHAVIOUR_CHARS, description: "one new acceptance test: the behaviour it proves, through which entry point, the input and the expected outcome" }), { minItems: 1, maxItems: MAX_TEST_FILES, description: "new acceptance tests, which a fresh test writer writes from the brief, this revision and these lines" })),

@@ -44,7 +44,7 @@ test("next: nothing active, and planning — in this session and in another", as
   assert.deepEqual(here(t), { state: "no change", next: "/pb:plan <what> starts one", example: "/pb:plan add rate limiting to the login endpoint" });
 
   await t.run("plan", "let admins cancel a pending order");
-  assert.deepEqual(here(t), { state: "planning", next: "/pb:build when you are happy with the plan: it locks the tests and builds", command: "/pb:build" }, "only the session that plans can answer the plan");
+  assert.deepEqual(here(t), { state: "planning", next: "/pb:build when you are happy with the plan: it locks the tests and builds", command: "/pb:build", detail: "not locked yet" }, "only the session that plans can answer the plan");
   assert.equal(elsewhere(t).state, "planning in another session");
   assert.equal(elsewhere(t).command, undefined, "no command runs someone else's plan");
 
@@ -63,12 +63,12 @@ test("next: nothing active, and planning — in this session and in another", as
 test("next: locked, then building on a red gate, then paused when red gates stop getting further", async () => {
   const t = setup();
   await planAndLock(t, async () => {});
-  assert.deepEqual(here(t), { change: "order-cancel", state: "building", next: "the builder works until pb_done; /pb:build if it stops" }, "the build session owns it before its first gate");
+  assert.deepEqual(here(t), { change: "order-cancel", state: "building", next: "the builder works until pb_done; /pb:build if it stops", detail: "gate not run yet · review owed after a green gate" }, "the build session owns it before its first gate");
   assert.equal(elsewhere(t).state, "building in another session");
   // A build session that never started (or whose Pi is gone and never wrote a gate) leaves /pb:build to type.
   const owned = t.active();
   fs.writeFileSync(path.join(t.repo, ".pi/pb/active.json"), JSON.stringify({ ...owned, build: undefined, planning: undefined }));
-  assert.deepEqual(here(t), { change: "order-cancel", state: "locked, the gate hasn't run", next: "/pb:build builds it", command: "/pb:build" }, "nothing has run yet");
+  assert.deepEqual(here(t), { change: "order-cancel", state: "locked, the gate hasn't run", next: "/pb:build builds it", command: "/pb:build", detail: "review owed after a green gate" }, "nothing has run yet");
   fs.writeFileSync(path.join(t.repo, ".pi/pb/active.json"), JSON.stringify(owned));
 
   // The locked test stays red until the change is built, so each pb_done here is one more red gate.
@@ -84,6 +84,7 @@ test("next: locked, then building on a red gate, then paused when red gates stop
     next: "/pb:check to see it, /pb:build to go on",
     command: "/pb:build",
     example: "/pb:build fix 1 and 3, leave 2",
+    detail: "attempts 3/3",
   });
 
   // The human looked and resumed: what the build reached before is not the bar the next try must beat.
@@ -107,6 +108,7 @@ test("next: a gate only the human can settle says so, and unreadable state is na
     next: "put back what changed outside the change, then /pb:build",
     command: "/pb:build",
     example: "/pb:build fix 1 and 3, leave 2",
+    detail: "attempts 0/3",
   });
 
   const lock = setup();
@@ -157,6 +159,7 @@ test("next: findings in the builder's hands are fixing; still open after the fol
         change: "order-cancel",
         state: "fixing: 1 finding open",
         next: "the builder works until pb_done; /pb:build if it stops",
+        detail: "gate green · 1 finding open",
       }, "pb's own fix pass holds them: nothing is the human's to type");
       return;
     }
@@ -178,7 +181,7 @@ test("next: nothing open is PASS; a reviewer that said nothing is no verdict; a 
     await tool("write", { path: "src/order.mjs", content: CANCEL_IMPLEMENTATION });
     await tool("pb_done", {});
   });
-  assert.deepEqual(here(passed), { change: "order-cancel", state: "PASS", next: "/pb:commit ships it, /pb:plan <what bothers you> to rethink it first, /pb:undo puts it back", command: "/pb:commit", example: "/pb:plan the fallback path should not ping anyone" });
+  assert.deepEqual(here(passed), { change: "order-cancel", state: "PASS", next: "/pb:commit ships it, /pb:plan <what bothers you> to rethink it first, /pb:undo puts it back", command: "/pb:commit", example: "/pb:plan the fallback path should not ping anyone", detail: "gate green · 0 findings open" });
 
   process.env.MOCK_REVIEW = "silent";
   const silent = setup();

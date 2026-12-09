@@ -48,7 +48,7 @@ export interface RunOptions {
   finalTurn?: { message: string; grace: number };
   signal?: AbortSignal;
   /** Each tool call the fresh model makes, as it happens: the action in words (`describeCall`) and the call itself. */
-  onActivity?: (line: string, call: ToolCall) => void;
+  onActivity?: (line: string, call: ToolCall, step?: { step: number; max?: number }) => void;
   /** The run's tokens so far, after each of its messages. */
   onUsage?: (tokens: { input: number; output: number; cacheRead: number; cacheWrite: number }) => void;
   /** The file the run's session is saved to, as soon as it exists (with `sessionDir`). */
@@ -364,7 +364,7 @@ async function runFreshProcess(o: RunOptions): Promise<RunResult> {
           else if (part.type === "toolCall") {
             const call = { name: part.name, arguments: part.arguments ?? {} };
             res.toolCalls.push(call);
-            o.onActivity?.(describeCall(call, o.cwd), call);
+            o.onActivity?.(describeCall(call, o.cwd), call, { step: res.toolCalls.length, ...(o.maxToolCalls ? { max: o.maxToolCalls } : {}) });
           }
         }
         // Every message's text is kept: answers routinely span turns (analysis, calls, conclusion).

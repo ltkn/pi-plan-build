@@ -3,7 +3,8 @@
  * as a whole when one is active, the repositories that make up the workspace, and what pb dispatches
  * after a session's run settles.
  */
-import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
+import { type ExtensionAPI, type ExtensionContext, type ToolRenderers, getMarkdownTheme } from "@earendil-works/pi-coding-agent";
+import { Markdown, Text } from "@earendil-works/pi-tui";
 import { type Active, type Lock, readActive, readBrief, readLock } from "./change.ts";
 import { readConfig } from "./config.ts";
 import type { GateRepo } from "./gate.ts";
@@ -74,6 +75,35 @@ export function workspaceSiblings(cwd: string): Repo[] {
 
 export function post(pi: ExtensionAPI, text: string): void {
   pi.sendMessage({ customType: "pb", content: text, display: true });
+}
+
+/** pb's own messages in the transcript: marked `pb ·` and rendered as markdown, so hand-offs, pauses and reports scan apart from the model's prose. */
+export function registerPbMessages(pi: ExtensionAPI): void {
+  pi.registerMessageRenderer("pb", (message, options) => {
+    const content = typeof message.content === "string" ? message.content : "";
+    const marked = content.startsWith("pb ·") || content.startsWith("**pb") ? content : `pb · ${content}`;
+    return new Markdown(marked, options.outputPad, 0, getMarkdownTheme());
+  });
+}
+
+/** One tool result as a row: its first line, markdown marks gone, capped — the full text is one expand away. */
+export function toolSummary(text: string): string {
+  const plain = (text.split("\n").map((l) => l.trim()).find(Boolean) ?? "").replace(/\*\*/g, "");
+  return plain.length > 110 ? `${plain.slice(0, 109)}…` : plain;
+}
+
+/** Compact rendering for pb's long-output tools: the call names itself, the result is its summary line until expanded. */
+export function pbToolRenderers(label: string): ToolRenderers {
+  return {
+    renderCall: (_args, theme) => new Text(theme.fg("toolTitle", theme.bold(`${label} `)), 0, 0),
+    renderResult: (result, { expanded }, theme, context) => {
+      const part = result.content.find((c) => c.type === "text");
+      const text = part && part.type === "text" && typeof part.text === "string" ? part.text : "";
+      if (expanded) return new Markdown(text, 0, 0, getMarkdownTheme());
+      const hint = context.keyHint("app.tools.expand", "to expand");
+      return new Text(theme.fg("success", toolSummary(text)) + (hint ? theme.fg("dim", ` (${hint})`) : ""), 0, 0);
+    },
+  };
 }
 
 /** A fix pass pb sends on its own after a review: what the pass's first message says about how the last one went. */

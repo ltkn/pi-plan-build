@@ -5,6 +5,8 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { test } from "node:test";
 import { forgetLiveSession, markLiveSession, sha256 } from "../extensions/pb/change.ts";
+import { initTheme } from "@earendil-works/pi-coding-agent";
+import { progressOrWhere } from "../extensions/pb/footer.ts";
 import { gateReport } from "../extensions/pb/gate.ts";
 import { setNotifySink } from "../extensions/pb/notify.ts";
 import { PLANNER_SECTION } from "../extensions/pb/prompts.ts";
@@ -622,6 +624,24 @@ test("lock: the red check runs the writer's tests in a scrubbed copy, never in t
   } finally {
     delete process.env.PB_REDCHECK_SECRET;
   }
+});
+
+test("flow: the dashboard widget, the working message and pb's message rendering follow the change", async () => {
+  const t = setup();
+  await planAndLock(t, async () => {}, LOCK());
+  const widget = t.widgets.pb ?? [];
+  assert.ok(widget[0]?.includes("order-cancel"), widget.join("\n"));
+  assert.ok(widget.some((l) => l.startsWith("next:")), "the widget names the next step, like the footer does");
+  const progress = progressOrWhere(t.ctx());
+  progress("gate · tests");
+  assert.match(t.workingMessages.at(-1) ?? "", /^pb · gate · tests — \d+s$/, "the working message carries the step and how long it has run");
+  assert.match((t.widgets.pb ?? []).join("\n"), /pb · gate · tests/, "the widget shows the running step too");
+  progress(undefined);
+  assert.equal(t.workingMessages.at(-1), undefined, "and the working message is restored when the step ends");
+  initTheme("dark");
+  const render = t.messageRenderers.pb as (m: unknown, o: unknown, th: unknown) => { render: (w: number) => string[] };
+  const lines = render({ customType: "pb", content: "**pb · order-cancel — PASS**\n\nNext: /pb:commit." }, { outputPad: 0, expanded: false, keyHint: () => "" }, {}).render(80);
+  assert.match(lines.join("\n"), /pb · order-cancel — PASS/, "pb's own messages render as pb's, marked");
 });
 
 test("flow: a red gate goes back to the builder with every failure, and the build pauses once maxAttempts gates get no further", async () => {

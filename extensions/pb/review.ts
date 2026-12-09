@@ -160,7 +160,7 @@ export interface ReviewInput {
   notCommitted?: boolean;
   sessionDir: string;
   signal?: AbortSignal;
-  onActivity: (line: string) => void;
+  onActivity: (line: string, step?: { step: number; max?: number }) => void;
 }
 
 /** One changed file's diff section, as shown in the brief: its shown path and its diff text. */
@@ -290,7 +290,7 @@ export async function runReviewer(o: ReviewInput): Promise<ReviewerRun> {
     finalTurn: { message: reviewFinalTurn(tool), grace: REVIEW_FINAL_GRACE },
     idleMs: REVIEW_IDLE_MS,
     sessionDir: o.sessionDir,
-    onActivity: (line) => o.onActivity(line),
+    onActivity: (line, _call, step) => o.onActivity(line, step),
   });
   recordFreshRun(o.pi, o.cwd, "reviewer", run);
   const call = [...run.toolCalls].reverse().find((c) => c.name === tool);
@@ -359,7 +359,7 @@ export function registerReview(pi: ExtensionAPI) {
         ...(change ? {} : { notCommitted: true }),
         sessionDir: change ? path.join(changeDir(ctx.cwd, change.name), "sessions") : path.join(ctx.cwd, STATE_DIR, "reviews"),
         signal: ctx.signal,
-        onActivity: (line) => status(`review · ${line}`),
+        onActivity: (line, step) => status(`review · ${line}${step ? ` · step ${step.step}${step.max ? `/${step.max}` : ""}` : ""}`),
       });
       status();
       appendLog(ctx.cwd, { type: "review", change: change?.name, mode: "full", reported: run.reported, findings: run.findings.length, ms: run.ms, outputTokens: run.outputTokens });

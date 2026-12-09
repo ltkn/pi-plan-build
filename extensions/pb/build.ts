@@ -8,7 +8,7 @@ import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import { type AgentToolResult, type ExtensionAPI, type ExtensionContext, getMarkdownTheme } from "@earendil-works/pi-coding-agent";
-import { Markdown } from "@earendil-works/pi-tui";
+import { type AutocompleteItem, Markdown } from "@earendil-works/pi-tui";
 import { askEditor, askSelect } from "./ask.ts";
 import { type Active, type Finding, type Lock, type LockChangeRequest, type ReviewState, TEXT_LIMITS, appendLog, buildAuthority, changeDir, humanAuthority, liveElsewhere, lockedFileOf, markLiveSession, now, readActive, readGate, readLock, readReview, sha256, writeActive, writeGate, writeLock, writeReview } from "./change.ts";
 import { type Config, readConfig } from "./config.ts";
@@ -19,7 +19,7 @@ import { type BuildStage, builderPrompt, compactionSummary, lockNowPrompt, revis
 import { finalReport, findingsForBuilder, hasJudgedBaseline, notBlockingOpen, openBlocking, reviewJudged, sentOpen, sentToCheck, silenceOf, verdictOf } from "./report.ts";
 import { mergeFollowUp, runReviewer } from "./review.ts";
 import { Type } from "./schema.ts";
-import { type FixPass, activeChange, changeRepos, cmd, dispatchAfterRun, hasRole, post, requestLock, requireRole, sessionOf, takeFixPass, workspaceSiblings } from "./session.ts";
+import { type FixPass, activeChange, changeRepos, cmd, dispatchAfterRun, hasRole, pbToolRenderers, post, requestLock, requireRole, sessionOf, takeFixPass, workspaceSiblings } from "./session.ts";
 import { nativeRunLine } from "./locked-tests.ts";
 import { mechanicallyWeakens, runReferee } from "./referee.ts";
 import { cacheDirs, workingSandbox } from "./sandbox.ts";
@@ -180,11 +180,30 @@ function ownBuild(ctx: ExtensionContext) {
   return change;
 }
 
+/** Open finding ids as `/pb:build` argument completions: a direction names findings by id, so the ids are offered where the words go. */
+export function findingIdCompletions(findings: Finding[], prefix: string): AutocompleteItem[] | null {
+  const word = prefix.split(/\s+/).at(-1) ?? "";
+  const items = findings
+    .filter((f) => f.status === "open" && String(f.id).startsWith(word))
+    .map((f) => ({ value: String(f.id), label: String(f.id), description: `${f.priority} · ${safeLine(f.title).slice(0, 60)}` }));
+  return items.length ? items : null;
+}
+
 export function registerBuild(pi: ExtensionAPI) {
   // A lock-change question's evidence, rendered in the transcript: the human reads it there, the model never does.
   pi.registerEntryRenderer<{ markdown?: unknown }>(LOCK_CHANGE_ENTRY, (entry) => (typeof entry.data?.markdown === "string" ? new Markdown(entry.data.markdown, 1, 1, getMarkdownTheme()) : undefined));
   pi.registerCommand(cmd("build"), {
     description: "While planning: lock the plan and build it. Then: build the locked change in a fresh session (--here: in this one); resumes a paused build, or sends the open findings to the builder again with your direction after it.",
+    getArgumentCompletions: (prefix) => {
+      try {
+        const active = readActive(process.cwd());
+        if (!active?.name) return null;
+        const review = readReview(process.cwd(), active.name);
+        return review ? findingIdCompletions(review.findings, prefix) : null;
+      } catch {
+        return null;
+      }
+    },
     handler: async (args, ctx) => {
       // Taken first, whatever happens next: only the dispatch pb_done made carries it, once.
       const fixPass = sessionOf(ctx) ? takeFixPass(sessionOf(ctx)!) : undefined;
@@ -385,6 +404,7 @@ export function registerBuild(pi: ExtensionAPI) {
     name: "pb_done",
     label: "Done: run the gate and the review",
     description: "In a pb build: you believe it's done. pb runs the whole gate, then whichever review this change is owed, and says what comes next.",
+    ...pbToolRenderers("pb_done"),
     parameters: Type.Object({
       assumed: Type.Optional(Type.String({ description: "what you assumed where the brief was silent" })),
     }),
@@ -554,7 +574,7 @@ async function afterGreenGate(
     ...(judged ? { check: { findings: checked, from: judged.reviewedSnapshots } } : {}),
     sessionDir: path.join(changeDir(ctx.cwd, o.name), "sessions"),
     signal: o.signal,
-    onActivity: (line) => status(`review · ${line}`),
+    onActivity: (line, step) => status(`review · ${line}${step ? ` · step ${step.step}${step.max ? `/${step.max}` : ""}` : ""}`),
   });
   status();
   if (run.aborted) {

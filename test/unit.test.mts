@@ -26,7 +26,8 @@ import { recordFreshRun } from "../extensions/pb/runner.ts";
 import { writableIn } from "../extensions/pb/workspace.ts";
 import { Decisions, commandCap, commandRisk, sandboxCommand, scrubPrefix, scrubbedEnv } from "../extensions/pb/shell-rules.ts";
 import { cannotLoad, expectsReport, failureLines, parseJUnitXml, parseVitestJson } from "../extensions/pb/test-reports.ts";
-import { hasRole, requireRole } from "../extensions/pb/session.ts";
+import { findingIdCompletions } from "../extensions/pb/build.ts";
+import { hasRole, requireRole, toolSummary } from "../extensions/pb/session.ts";
 import { changedLines, diffText, head, locate, modelPath, parseShownPath, projectContextIndex, projectRepo, realLanding, resolveToolPath, siblingRepo, tempRoots } from "../extensions/pb/workspace.ts";
 import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
 import type { Finding, Lock, ReviewState, Verdict } from "../extensions/pb/change.ts";
@@ -668,6 +669,22 @@ test("shell rules: extraction and target-directory writes are judged where they 
   }
   assert.match(build("echo x | env xargs rm")?.reason ?? "", /on paths read from its input/, "xargs behind env is still xargs");
   assert.equal(buildSandboxed("echo x | env xargs rm"), undefined, "sandboxed, the kernel bounds where those paths can land");
+});
+
+test("ux: a tool result summarises to its first line, and finding completions offer open ids by the typed word", () => {
+  assert.equal(toolSummary("**pb · order-cancel — PASS**\n\nBuilt: x."), "pb · order-cancel — PASS");
+  assert.equal(toolSummary("\n\n  second line  \nthird"), "second line");
+  assert.equal(toolSummary(""), "");
+  assert.equal(toolSummary("x".repeat(200)).length, 110, "capped with an ellipsis");
+  const findings = [
+    { id: 1, priority: "P1", title: "first", status: "open" },
+    { id: 12, priority: "P2", title: "second", status: "open" },
+    { id: 2, priority: "P0", title: "fixed", status: "fixed" },
+  ] as never[];
+  assert.deepEqual(findingIdCompletions(findings, "fix ")?.map((i) => i.value), ["1", "12"], "after the verb, every open id");
+  assert.deepEqual(findingIdCompletions(findings, "fix 1")?.map((i) => i.value), ["1", "12"], "filtered by the typed word");
+  assert.deepEqual(findingIdCompletions(findings, "fix 2"), null, "a fixed finding is not offered");
+  assert.equal(findingIdCompletions(findings, "fix 1")?.[0].description, "P1 · first");
 });
 
 test("shell rules: a quoted heredoc's body is data, so its lines are never read as commands; anything uncertain is read as written", () => {
