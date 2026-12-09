@@ -193,7 +193,7 @@ const LOOSE_PATTERNS: { name: string; test: RegExp | ((command: string) => boole
 
 /* One set of rules for both guards. A leaf is a plain command after wrappers and shells are peeled away. */
 const SHELLS = new Set(["sh", "bash", "zsh", "dash", "ash", "ksh"]);
-const WRAPPERS = new Set(["sudo", "env", "timeout", "gtimeout", "nice", "nohup", "command", "xargs", "busybox", "exec", "coproc", "setsid", "flock", "stdbuf", "ionice", "taskset", "parallel"]);
+const WRAPPERS = new Set(["sudo", "env", "timeout", "gtimeout", "nice", "nohup", "command", "builtin", "xargs", "busybox", "exec", "coproc", "setsid", "flock", "stdbuf", "ionice", "taskset", "parallel"]);
 const INTERPRETERS = new Set(["node", "python", "python3", "perl", "ruby", "php"]);
 /** Any of these can run hidden code from a flag; the list is a floor, not a boundary — see the known gap. */
 const CODE_RUNNERS = new Set([...INTERPRETERS, "tsx", "ts-node", "deno", "bun", "esbuild", "pwsh", "powershell", "qjs", "awk", "gawk"]);
@@ -225,6 +225,8 @@ interface Leaf {
   unknown: boolean;
   /** a dash-prefixed argument to an interpreter can load or run code, however it is spelled */
   codeBearing: boolean;
+  /** the peel passed through `xargs`: this command's path operands come from its input, not its text */
+  viaXargs: boolean;
 }
 
 /** Options that take a value for one wrapper only: the same spelling is a boolean flag elsewhere (`env -i` clears the environment; `stdbuf -i` sizes a buffer). */
@@ -235,10 +237,12 @@ const WRAPPER_VALUES: Record<string, readonly string[]> = {
   flock: ["-w", "-E", "--timeout", "--conflict-exit-code"],
 };
 
-/** Strip a wrapper's own flags so the command it runs becomes the command word, by each wrapper's grammar: `timeout`'s duration, `flock`'s lockfile operand, `command -v` (which executes nothing) peeling to nothing. */
-function stripWrapper(exe: string, args: string[]): { args: string[]; assignment: boolean } {
-  if (exe === "command" && args.some((a, i) => i === 0 && /^-[A-Za-z]*[vV]/.test(a))) return { args: [], assignment: false };
+/** Strip a wrapper's own flags so the command it runs becomes the command word, by each wrapper's grammar: `timeout`'s duration, `flock`'s lockfile operand, `command -v` (which executes nothing) peeling to nothing. Also returns the names `env` assigns and the directory it changes into, which the loop tracks like its own. */
+function stripWrapper(exe: string, args: string[]): { args: string[]; assignment: boolean; names: string[]; chdir?: string } {
+  if (exe === "command" && args.some((a, i) => i === 0 && /^-[A-Za-z]*[vV]/.test(a))) return { args: [], assignment: false, names: [] };
   const out: string[] = [];
+  const names: string[] = [];
+  let chdir: string | undefined;
   let started = false;
   let assignment = false;
   let lockfileSkipped = false;
@@ -246,7 +250,13 @@ function stripWrapper(exe: string, args: string[]): { args: string[]; assignment
     const a = args[i];
     if (!started && /^[A-Za-z_][\w-]*=/.test(a)) {
       assignment = true;
+      names.push(a.slice(0, a.indexOf("=")));
       continue;
+    }
+    if (!started && exe === "env") {
+      if (a === "--chdir" || a === "-C") chdir = args[i + 1];
+      else if (a.startsWith("--chdir=")) chdir = a.slice("--chdir=".length);
+      else if (/^-C./.test(a)) chdir = a.slice(2);
     }
     if (!started && exe === "flock" && !lockfileSkipped && !a.startsWith("-")) {
       lockfileSkipped = true;
@@ -261,16 +271,35 @@ function stripWrapper(exe: string, args: string[]): { args: string[]; assignment
     started = true;
     out.push(a);
   }
-  return { args: out, assignment };
+  return { args: out, assignment, names, ...(chdir !== undefined ? { chdir } : {}) };
+}
+
+/** What peeling a command leaves the loop knowing about it, beyond the plain commands themselves. */
+interface Peel {
+  leaves: string[][];
+  unknown: boolean;
+  assignment: boolean;
+  codeBearing: boolean;
+  /** the chain passed through an elevating wrapper (`sudo` peels away like any wrapper; this is the trace) */
+  elevated: boolean;
+  /** variable names the chain assigns (`env NAME=value …`), for the rules that read assigned state in order */
+  assignedNames: string[];
+  /** the directory an `env --chdir` in the chain changes into before the command runs */
+  chdir?: string;
+  /** the chain passed through `xargs`, whose operands come from its input, not its text */
+  viaXargs: boolean;
 }
 
 /** Peel a script string (a shell's `-c` argument, `flock -c`'s) into the commands it runs. */
-function peelScript(script: string, depth: number): { leaves: string[][]; unknown: boolean; assignment: boolean; codeBearing: boolean; elevated: boolean } {
+function peelScript(script: string, depth: number): Peel {
   const leaves: string[][] = [];
+  const assignedNames: string[] = [];
   let unknown = false;
   let assignment = false;
   let codeBearing = false;
   let elevated = false;
+  let viaXargs = false;
+  let chdir: string | undefined;
   for (const part of shellCommands(script)) {
     const inner = unwrap(part.words, depth + 1);
     leaves.push(...inner.leaves);
@@ -278,14 +307,17 @@ function peelScript(script: string, depth: number): { leaves: string[][]; unknow
     assignment ||= inner.assignment;
     codeBearing ||= inner.codeBearing;
     elevated ||= inner.elevated;
+    viaXargs ||= inner.viaXargs;
+    assignedNames.push(...inner.assignedNames);
+    if (inner.chdir !== undefined) chdir = inner.chdir;
   }
-  return { leaves, unknown, assignment, codeBearing, elevated };
+  return { leaves, unknown, assignment, codeBearing, elevated, assignedNames, viaXargs, ...(chdir !== undefined ? { chdir } : {}) };
 }
 
 /** Peel wrappers, shells and `eval` down to plain commands; unreadable lines are unknown, interpreter flags code-bearing. */
-function unwrap(words: string[], depth: number): { leaves: string[][]; unknown: boolean; assignment: boolean; codeBearing: boolean; elevated: boolean } {
-  if (depth > 8) return { leaves: [words], unknown: true, assignment: false, codeBearing: false, elevated: false };
-  if (!words.length) return { leaves: [], unknown: false, assignment: false, codeBearing: false, elevated: false };
+function unwrap(words: string[], depth: number): Peel {
+  if (depth > 8) return { leaves: [words], unknown: true, assignment: false, codeBearing: false, elevated: false, assignedNames: [], viaXargs: false };
+  if (!words.length) return { leaves: [], unknown: false, assignment: false, codeBearing: false, elevated: false, assignedNames: [], viaXargs: false };
   const exe = exeOf(words);
   if (SHELLS.has(exe) || exe === "eval") {
     // `-c` may sit in a flag cluster (`bash -lc '…'`): the script is still the next word.
@@ -310,20 +342,27 @@ function unwrap(words: string[], depth: number): { leaves: string[][]; unknown: 
       const inner = unwrap(stripped.args, depth + 1);
       // Elevation is recorded as wrappers peel: `sudo` is itself a wrapper, so by the leaf it is gone —
       // the fact that the chain passed through it is the only trace, and it must survive to the loop.
-      return { ...inner, assignment: inner.assignment || stripped.assignment, elevated: inner.elevated || ELEVATE.has(exe) };
+      return {
+        ...inner,
+        assignment: inner.assignment || stripped.assignment,
+        elevated: inner.elevated || ELEVATE.has(exe),
+        assignedNames: [...inner.assignedNames, ...stripped.names],
+        chdir: inner.chdir ?? stripped.chdir,
+        viaXargs: inner.viaXargs || exe === "xargs",
+      };
     }
   }
   // Shells are included: `bash -lc '…'` is not a plain `-c` word to peel, but its flag cluster still runs code.
-  if ((CODE_RUNNERS.has(exe) || SHELLS.has(exe)) && words.slice(1).some((a) => a.startsWith("-"))) return { leaves: [words], unknown: false, assignment: false, codeBearing: true, elevated: false };
+  if ((CODE_RUNNERS.has(exe) || SHELLS.has(exe)) && words.slice(1).some((a) => a.startsWith("-"))) return { leaves: [words], unknown: false, assignment: false, codeBearing: true, elevated: false, assignedNames: [], viaXargs: false };
   // An executor pb has no grammar for, wrapping a command pb does have rules for: fail closed. The peel is
   // speculative and used only to flag the leaf unknown (the main loop asks); write targets are never judged
   // through it, so a mis-peel cannot invent an outside path — at worst it asks about a benign oddity once.
   if (!KNOWN_HEADS.has(exe)) {
     const stripped = stripWrapper(exe, words.slice(1));
     const head = stripped.args[0] ? exeOf(stripped.args) : "";
-    if (head && RISKY_HEADS.has(head)) return { leaves: [words], unknown: true, assignment: stripped.assignment, codeBearing: false, elevated: false };
+    if (head && RISKY_HEADS.has(head)) return { leaves: [words], unknown: true, assignment: stripped.assignment, codeBearing: false, elevated: false, assignedNames: stripped.names, viaXargs: false };
   }
-  return { leaves: [words], unknown: false, assignment: false, codeBearing: false, elevated: false };
+  return { leaves: [words], unknown: false, assignment: false, codeBearing: false, elevated: false, assignedNames: [], viaXargs: false };
 }
 
 /** Split `-da=1` into `-d a=1` and `-XPOST` into `-X POST`, so flags match with their attached values. */
@@ -334,7 +373,7 @@ const expandShort = (word: string): string[] => {
   return m ? [`-${m[1]}`, m[2]] : [word];
 };
 
-function leafOf(words: string[], unknown: boolean, codeBearing: boolean): Leaf {
+function leafOf(words: string[], unknown: boolean, codeBearing: boolean, viaXargs = false): Leaf {
   const exe = exeOf(words);
   const args = words.slice(1).flatMap(expandShort);
   const tokens = args.flatMap((a) => a.toLowerCase().match(/[a-z0-9]+/g) ?? []);
@@ -347,7 +386,7 @@ function leafOf(words: string[], unknown: boolean, codeBearing: boolean): Leaf {
     }
     significant.push(a.toLowerCase());
   }
-  return { exe, rawExe: words[0] ?? "", args, tokens, significant, redirect: words.some((w) => w === "<" || w === ">"), unknown, codeBearing };
+  return { exe, rawExe: words[0] ?? "", args, tokens, significant, redirect: words.some((w) => w === "<" || w === ">"), unknown, codeBearing, viaXargs };
 }
 
 /** Shell keywords that can stand before a command (`…; do rm -rf x; done`): the command is what follows them. */
@@ -372,7 +411,7 @@ function analyze(command: string): { leaves: Leaf[]; unknown: boolean; assignmen
   for (const part of shellCommands(command)) {
     const { words, assigned } = withoutAssignments(part.words);
     const peeled = unwrap(words, 0);
-    for (const leafWords of peeled.leaves) leaves.push(leafOf(leafWords, peeled.unknown || part.substitution, peeled.codeBearing));
+    for (const leafWords of peeled.leaves) leaves.push(leafOf(leafWords, peeled.unknown || part.substitution, peeled.codeBearing, peeled.viaXargs));
     unknown ||= peeled.unknown || part.substitution;
     assignment ||= peeled.assignment || assigned.length > 0;
   }
@@ -689,30 +728,58 @@ export function commandRisk(command: string, o: RiskContext): Risk | undefined {
   if (remote) return { reason: remote, needsLogins: true };
   const parts = shellCommands(readable);
   const set = setInCommand(parts, readable);
-  // An unknown directory: set once a `cd` goes where pb can't follow, so every relative target after it is a question.
-  let cwd: string | undefined = o.cwd;
+  // The directory stack, followed in order: `cd` replaces the top, `pushd`/`popd` push and shift it, and an
+  // entry pb can't name stays unknown, so every relative target judged against it is a question instead of
+  // the in-repo path a stale base would make of it; an absolute target is still judged where it lands.
+  let dirs: (string | undefined)[] = [o.cwd];
+  // Every name assigned so far in this invocation, in order — leading assignments, `env` prefixes and
+  // export-family commands alike: the git-environment and credential-restore rules read it as of each leaf.
+  const assignedNames = new Set<string>();
   // An empty HOME names no home: bash opens the password database's entry, or the filesystem root for `~/x`. One
   // the command gives HOME itself is a home pb can't know.
   const home = set === "all" || set.has("HOME") ? undefined : o.env.HOME || undefined;
   for (const part of parts) {
     const { words, assigned } = withoutAssignments(part.words);
-    // Git reads its config, credentials and target repository from these: what it then does can't be read here.
-    if (assigned.some((n) => /^(?:GIT_(?:CONFIG|DIR|WORK_TREE|SSH|ASKPASS|EXEC_PATH|PROXY)|SSH_ASKPASS)/.test(n))) return { reason: "git configured from the environment", needsLogins: true };
+    for (const n of assigned) assignedNames.add(n);
     const peeled = unwrap(words, 0);
+    for (const n of peeled.assignedNames) assignedNames.add(n);
+    // Git reads its config, credentials and target repository from these, however they were assigned earlier
+    // in the invocation: what it then does can't be read here.
+    if ([...assignedNames].some((n) => /^(?:GIT_(?:CONFIG|DIR|WORK_TREE|SSH|ASKPASS|EXEC_PATH|PROXY)|SSH_ASKPASS)/.test(n))) return { reason: "git configured from the environment", needsLogins: true };
     if (peeled.elevated || ELEVATE.has(exeOf(words))) return { reason: "a command run with elevated privileges", needsLogins: false };
+    // An `env --chdir` in the chain moves the directory this command stands in, before its targets are judged.
+    if (peeled.chdir !== undefined) dirs[0] = directoryMovedTo([peeled.chdir], { cwd: dirs[0], home, env: { ...o.env, PWD: dirs[0] }, set, options: MOVE_OPTIONS.cd });
     for (const leafWords of peeled.leaves) {
-      const leaf = leafOf(leafWords, peeled.unknown, peeled.codeBearing);
+      const leaf = leafOf(leafWords, peeled.unknown, peeled.codeBearing, peeled.viaXargs);
       const { exe, args } = leaf;
       // A plain `$NAME` is read from this: the directory reached so far is where `$PWD` stands, and unknown where
       // a `cd` took the command somewhere pb can't name.
-      const env: RiskContext["env"] = { ...o.env, PWD: cwd };
+      const env: RiskContext["env"] = { ...o.env, PWD: dirs[0] };
       if (/[$`]/.test(leaf.rawExe)) return { reason: "a command whose name pb can't read from its text", needsLogins: false };
-      if (exe === "cd" || exe === "pushd") {
-        // Where the command stands afterwards. A directory pb can't know leaves `cwd` unknown, and then every
-        // relative write target later in this command is a question instead of the in-repo path a stale base
-        // would make of it; an absolute target is still judged where it lands.
-        cwd = directoryMovedTo(args, { cwd, home, env, set, options: exe === "cd" ? MOVE_OPTIONS.cd : MOVE_OPTIONS.pushd });
+      if (exe === "cd") {
+        dirs[0] = directoryMovedTo(args, { cwd: dirs[0], home, env, set, options: MOVE_OPTIONS.cd });
         continue;
+      }
+      if (exe === "pushd") {
+        if (!args.length && dirs.length > 1) [dirs[0], dirs[1]] = [dirs[1], dirs[0]];
+        else dirs.unshift(directoryMovedTo(args, { cwd: dirs[0], home, env, set, options: MOVE_OPTIONS.pushd }));
+        continue;
+      }
+      if (exe === "popd") {
+        // An offset (`popd +1`) turns to a directory pb can't name: the whole stack goes unknown, as an
+        // unmatched popd does — every relative target after it is a question.
+        if (args.some((a) => /^[+-]\d+$/.test(a))) dirs = [undefined];
+        else {
+          dirs.shift();
+          if (!dirs.length) dirs = [undefined];
+        }
+        continue;
+      }
+      if (["export", "declare", "local", "readonly", "typeset"].includes(exe)) {
+        for (const a of args) {
+          const m = /^([A-Za-z_][A-Za-z0-9_]*)(?:=|$)/.exec(a);
+          if (m) assignedNames.add(m[1]);
+        }
       }
       // A shell reading its script from stdin (`curl … | sh`, `bash <<'EOF'`, `sh < x`) runs code no line shows. A
       // redirection and its target are not a script file, so they are set aside before looking for one.
@@ -727,6 +794,9 @@ export function commandRisk(command: string, o: RiskContext): Risk | undefined {
       if (o.credentials) {
         const secret = args.find((a) => CREDENTIAL_PATH.test(a));
         if (secret) return { reason: `a read of ${secret}, which holds credentials`, needsLogins: false };
+        // Re-exporting over pb_try's scrub prefix restores exactly what it removed, logins included: that
+        // choice is the human's ("with my logins"), never the command's to make silently.
+        if ([...assignedNames].some((n) => n === "HOME" || isScrubbedName(n))) return { reason: "a command that restores its own credentials or home, which pb_try scrubbed", needsLogins: true };
       }
       // A wrapper chain pb could not finish reading (too deep, or an unknown executor around a known risky
       // command): asked about by name, after every rule that could name it precisely has had its say, and
@@ -736,7 +806,7 @@ export function commandRisk(command: string, o: RiskContext): Risk | undefined {
       const writable = o.writable;
       if (writable === "sandboxed") continue;
       const writes = PATH_WRITERS[exe];
-      if (writes && exeOf(words) === "xargs") return { reason: `${exe} on paths read from its input`, needsLogins: false };
+      if (writes && leaf.viaXargs) return { reason: `${exe} on paths read from its input`, needsLogins: false };
       const operands = args.filter((a) => !a.startsWith("-"));
       const targets = writes === "all" ? operands : writes === "last" ? operands.slice(-1) : [];
       if (exe === "dd") targets.push(...args.filter((a) => a.startsWith("of=")).map((a) => a.slice(3)));
@@ -752,6 +822,27 @@ export function commandRisk(command: string, o: RiskContext): Risk | undefined {
         const verb = leaf.significant[verbAt];
         if (verb && GIT_TREE_VERBS.has(verb) && !GIT_READS[verb]?.(args.slice(args.findIndex((a) => a.toLowerCase() === verb) + 1)) && at < 0) targets.push(".");
       }
+      // Extraction writes into its destination — the directory it names, else where the command stands — and
+      // `cp`/`mv` & kin write into their target directory, not onto their last operand.
+      const valueAfter = (flag: string): string | undefined => {
+        const at = args.indexOf(flag);
+        return at >= 0 ? args[at + 1] : undefined;
+      };
+      if (["cp", "mv", "ln", "install"].includes(exe)) {
+        const dir = valueAfter("-t") ?? args.find((a) => a.startsWith("--target-directory="))?.slice("--target-directory=".length) ?? valueAfter("--target-directory");
+        if (dir) targets.push(dir);
+      }
+      if (exe === "tar" && (args.includes("-x") || args.includes("--extract") || /^[a-z]*x[a-z]*$/.test(args[0] ?? ""))) targets.push(valueAfter("-C") ?? ".");
+      if (exe === "unzip") targets.push(valueAfter("-d") ?? ".");
+      if (exe === "7z" && ["x", "e"].includes(leaf.significant[0] ?? "")) targets.push(valueAfter("-o") ?? ".");
+      if (exe === "cpio" && (args.includes("-i") || args.includes("--extract")))
+        targets.push(args.find((a) => a.startsWith("--directory="))?.slice("--directory=".length) ?? valueAfter("-D") ?? ".");
+      if (exe === "patch" && !args.includes("--dry-run")) {
+        const files = args.filter((a, i) => !a.startsWith("-") && args[i - 1] !== "-p" && args[i - 1] !== "--strip");
+        targets.push(...(files.length ? files : ["."]));
+      }
+      if (exe === "git" && leaf.significant[0] === "apply" && !args.some((a) => ["--check", "--stat", "--numstat", "--summary"].includes(a)))
+        targets.push(args.find((a) => a.startsWith("--directory="))?.slice("--directory=".length) ?? ".");
       targets.push(...(inPlaceFiles(exe, leafWords.slice(1)) ?? []));
       // Output redirection: the word after `>` is a file the command writes.
       leafWords.forEach((w, at) => {
@@ -764,7 +855,7 @@ export function commandRisk(command: string, o: RiskContext): Risk | undefined {
       // Where each target really lands, and undefined where the target names a place pb can't read: a home the
       // environment doesn't give, or a relative path after a `cd` pb couldn't follow.
       // Brace expansion makes one word several paths (`{/tmp/a,/home/u}`), none of them the word as written.
-      const landings = expanded.map((t) => (t === undefined || BRACE_EXPANSION.test(t) ? undefined : rawAbsoluteFrom(cwd, t, home)));
+      const landings = expanded.map((t) => (t === undefined || BRACE_EXPANSION.test(t) ? undefined : rawAbsoluteFrom(dirs[0], t, home)));
       const unreadable = landings.includes(undefined) || (part.substitution && (writes !== undefined || targets.length > 0 || leafWords.at(-1) === ">"));
       if (unreadable) return { reason: "a change to a path pb can't read from the command's text", needsLogins: false };
       const outside = targets[landings.findIndex((l) => !writable(l!))];
@@ -834,7 +925,7 @@ export function commandCap(o: { command: string; asked?: number; shellSec: numbe
 
 /** Credentials pb_try's shell never sees: databases, clouds, clusters, registries, agents. Not configurable, on purpose. */
 const DROPPED_ENV = [
-  "DATABASE_URL", "*_DATABASE_URL", "DB_URL", "PGHOST", "PGHOSTADDR", "PGUSER", "PGPASSWORD", "PGDATABASE", "PGSERVICE", "PGSSLKEY",
+  "DATABASE_URL", "*_DATABASE_URL", "*CONNECTION_STRING*", "GNUPGHOME", "DB_URL", "PGHOST", "PGHOSTADDR", "PGUSER", "PGPASSWORD", "PGDATABASE", "PGSERVICE", "PGSSLKEY",
   "MYSQL_HOST", "MYSQL_PWD", "MYSQL_ROOT_PASSWORD", "MONGO_URL", "MONGODB_URI", "MONGODB_PASSWORD", "REDIS_URL", "REDIS_PASSWORD",
   "DATABASE_PASSWORD", "DB_PASSWORD", "GH_ENTERPRISE_TOKEN", "NPM_CONFIG_TOKEN", "SLACK_SIGNING_SECRET",
   "AWS_*", "AZURE_*", "GOOGLE_APPLICATION_CREDENTIALS", "CLOUDSDK_*", "KUBECONFIG", "SSH_AUTH_SOCK", "VAULT_TOKEN", "GH_TOKEN", "GITHUB_TOKEN", "NPM_TOKEN",
@@ -842,6 +933,8 @@ const DROPPED_ENV = [
   "GIT_*", "SSH_*", "GIT_DIR", "GIT_WORK_TREE", "GIT_NAMESPACE", "GIT_CONFIG_*", "GIT_SSH*", "GIT_ASKPASS", "SSH_ASKPASS", "GIT_PROXY_COMMAND", "GIT_CREDENTIAL_HELPER", "GIT_TERMINAL_PROMPT",
   // registries / package managers / CI: alternate index, auth, userconfig.
   "NPM_CONFIG_*", "NPM_*", "PIP_*", "PIPX_*", "UV_*", "POETRY_*", "CAAS_*", "CARGO_*", "GOPROXY", "GONOPROXY", "GONOSUMDB", "GONOSUMCHECK", "GOPRIVATE", "GOFLAGS", "GO111MODULE",
+  // Dynamic-linker injection into every process the shell starts.
+  "LD_PRELOAD", "DYLD_*",
   // session / harness: the trier must not re-enter pb or re-target the model.
   "PI_PB_*",
   // Model-provider keys: a trier could print its own environment into the answer and the saved transcript.
@@ -849,7 +942,7 @@ const DROPPED_ENV = [
 ];
 
 /** Credential files the common tools fall back to, pointed at nothing so an unset variable doesn't lead to them. */
-const NEUTRALIZED_FILES = ["KUBECONFIG", "AWS_CONFIG_FILE", "AWS_SHARED_CREDENTIALS_FILE", "PGPASSFILE", "PGSERVICEFILE", "CLOUDSDK_CONFIG"];
+const NEUTRALIZED_FILES = ["KUBECONFIG", "AWS_CONFIG_FILE", "AWS_SHARED_CREDENTIALS_FILE", "PGPASSFILE", "PGSERVICEFILE", "CLOUDSDK_CONFIG", "DOCKER_CONFIG"];
 
 /** Where those tools look inside a fresh, empty private home, so a file-backed login cannot reach the real one. */
 const PRIVATE_CONFIG_FILES: Record<string, string> = {
@@ -859,10 +952,21 @@ const PRIVATE_CONFIG_FILES: Record<string, string> = {
   PGPASSFILE: ".pgpass",
   PGSERVICEFILE: ".pg_service.conf",
   CLOUDSDK_CONFIG: ".config/gcloud",
+  DOCKER_CONFIG: ".docker",
 };
 
-const envMatches = (name: string, pattern: string) =>
-  pattern.endsWith("*") ? name.startsWith(pattern.slice(0, -1)) : pattern.startsWith("*") ? name.endsWith(pattern.slice(1)) : name === pattern;
+/** Case-insensitive: a credential under a lowercase name (`database_url`) is the same credential. */
+const envMatches = (name: string, pattern: string): boolean => {
+  const n = name.toLowerCase();
+  const p = pattern.toLowerCase();
+  return p.endsWith("*") && p.startsWith("*") ? n.includes(p.slice(1, -1)) : p.endsWith("*") ? n.startsWith(p.slice(0, -1)) : p.startsWith("*") ? n.endsWith(p.slice(1)) : n === p;
+};
+
+const SECRET_NAME = /(?:PASS|PWD|SECRET|TOKEN|KEY|CREDENTIAL|PRIVATE|AUTH|GIT_SSH|GIT_ASKPASS|GIT_CONFIG|SSH_ASKPASS)/i;
+
+/** Whether the scrub would remove or redirect this name: the one predicate both the scrub and the restore rule read, so they cannot drift. */
+const isScrubbedName = (name: string, also: readonly string[] = []): boolean =>
+  SECRET_NAME.test(name) || NEUTRALIZED_FILES.includes(name) || [...DROPPED_ENV, ...also].some((p) => envMatches(name, p));
 
 /**
  * The shell prefix that runs a command without the credentials above (`also` adds names). With `privateHome`,
@@ -884,10 +988,8 @@ export function scrubbedEnv(env: Record<string, string | undefined>, also: strin
 }
 
 function scrub(env: Record<string, string | undefined>, also: string[], privateHome: string | undefined): { unset: string[]; set: Record<string, string> } {
-  const patterns = [...DROPPED_ENV, ...also];
   // A fixed list always lags real environments; any name that says it holds a secret goes too.
-  const secretName = /(?:PASS|PWD|SECRET|TOKEN|KEY|CREDENTIAL|PRIVATE|AUTH|GIT_SSH|GIT_ASKPASS|GIT_CONFIG|SSH_ASKPASS)/i;
-  const unset = Object.keys(env).filter((n) => /^[A-Za-z_][A-Za-z0-9_]*$/.test(n) && (secretName.test(n) || patterns.some((p) => envMatches(n, p)))).sort();
+  const unset = Object.keys(env).filter((n) => /^[A-Za-z_][A-Za-z0-9_]*$/.test(n) && isScrubbedName(n, also)).sort();
   const set: Record<string, string> = privateHome
     ? {
         HOME: privateHome,

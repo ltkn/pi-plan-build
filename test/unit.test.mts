@@ -620,6 +620,56 @@ test("shell rules: wrappers peel by their own grammar, elevation is read through
   }
 });
 
+test("shell rules: the directory is a stack — pushd/popd, builtin cd and env --chdir move it like the shell does", () => {
+  const build = (command: string) => commandRisk(command, { cwd: "/home/u/project", writable: writableIn(["/home/u/project"]), installs: true, credentials: false, env: { HOME: "/home/u" } });
+  const planning = (command: string) => commandRisk(command, { cwd: "/home/u/project", writable: writableIn(["/tmp", "/private/tmp"], ["/home/u/project"]), installs: true, credentials: false, env: { HOME: "/home/u" } });
+  assert.ok(build("env --chdir=/outside rm secret.txt"), "env --chdir moves the directory its command runs in");
+  assert.ok(build("builtin cd /outside; rm x.txt"), "builtin cd is cd");
+  assert.ok(planning("pushd /tmp; popd; rm f.txt"), "popd returns to the project, outside planning's temp roots");
+  assert.equal(build("pushd /tmp; popd; rm f.txt"), undefined, "and inside the build's");
+  assert.ok(build("popd; rm x.txt"), "an unmatched popd leaves the directory unknown: a question");
+  assert.equal(planning("env --chdir=/tmp rm x.txt"), undefined, "into writable temp is writable temp");
+  assert.ok(build("env --chdir=/tmp rm x.txt"), "but /tmp is outside the build's roots");
+});
+
+test("shell rules: git-environment assignments are read in order, wherever in the invocation they were assigned", () => {
+  const build = (command: string) => commandRisk(command, { cwd: "/home/u/project", writable: writableIn(["/home/u/project"]), installs: true, credentials: false, env: { HOME: "/home/u" } });
+  for (const command of ["GIT_DIR=/outside git reset --hard", "export GIT_DIR=/outside; git reset --hard", "env GIT_DIR=/outside git reset --hard", "declare -x GIT_SSH_COMMAND=evil; git status"]) {
+    assert.match(build(command)?.reason ?? "", /git configured from the environment/, command);
+  }
+  assert.doesNotMatch(build("git reset --hard; export GIT_DIR=/outside")?.reason ?? "", /git configured/, "an export after git ran configures nothing");
+  assert.doesNotMatch(build("export EDITOR=vi; git status")?.reason ?? "", /git configured/, "an unrelated export is not git configuration");
+});
+
+test("shell rules: the credential scrub drops lowercase and linker names, redirects docker config, and a re-export asks", () => {
+  const env = { HOME: "/real/home", database_url: "postgres://x", DATABASE_URL: "postgres://x", CONNECTION_STRING: "s", GNUPGHOME: "/h/.gnupg", DOCKER_CONFIG: "/h/.docker", LD_PRELOAD: "/evil.so", DYLD_INSERT_LIBRARIES: "/evil.dylib", AWS_SECRET_ACCESS_KEY: "k", PATH: "/usr/bin" };
+  const out = scrubbedEnv(env, [], "/tmp/priv");
+  for (const k of ["database_url", "DATABASE_URL", "CONNECTION_STRING", "GNUPGHOME", "LD_PRELOAD", "DYLD_INSERT_LIBRARIES", "AWS_SECRET_ACCESS_KEY"]) assert.equal(out[k], undefined, k);
+  assert.notEqual(out.DOCKER_CONFIG, "/h/.docker", "docker config no longer points at the real login");
+  assert.ok(scrubPrefix(env, [], "/tmp/priv").includes("DOCKER_CONFIG='/tmp/priv/.docker'"), "it is redirected into the private home instead");
+  const trier = (command: string) => commandRisk(command, { cwd: "/tmp/pb-try/project", writable: "sandboxed", installs: true, credentials: true, env: scrubbedEnv({ HOME: "/tmp/priv", PATH: "/usr/bin" }, [], "/tmp/priv") });
+  for (const command of ["export HOME=/real/home; cargo test", "HOME=/real/home cargo test", "env HOME=/real/home cargo test", "export AWS_SECRET_ACCESS_KEY=x; cargo test"]) {
+    assert.match(trier(command)?.reason ?? "", /restores its own credentials or home/, command);
+    assert.equal(trier(command)?.needsLogins, true, `${command}: asked with the logins option, like any other credential reach`);
+  }
+  assert.equal(trier("FOO=bar cargo test"), undefined, "an innocent assignment restores nothing");
+});
+
+test("shell rules: extraction and target-directory writes are judged where they land, and xargs is read through its chain", () => {
+  const build = (command: string) => commandRisk(command, { cwd: "/home/u/project", writable: writableIn(["/home/u/project"]), installs: true, credentials: false, env: { HOME: "/home/u" } });
+  const buildSandboxed = (command: string) => commandRisk(command, { cwd: "/home/u/project", writable: "sandboxed", installs: true, credentials: false, env: { HOME: "/home/u" } });
+  const planning = (command: string) => commandRisk(command, { cwd: "/home/u/project", writable: writableIn(["/tmp", "/private/tmp"], ["/home/u/project"]), installs: true, credentials: false, env: { HOME: "/home/u" } });
+  for (const command of ["cp -t /outside a", "cp --target-directory=/outside a", "tar -xf evil.tar -C /outside", "unzip -o evil.zip -d /outside", "7z x -o/outside evil.7z", "cpio -i -D /outside < evil.cpio", "git apply --directory=/outside evil.patch", "cd /outside; patch -p1 < evil.diff"]) {
+    assert.ok(build(command), `${command} (build)`);
+  }
+  for (const command of ["tar -xf evil.tar", "unzip -o evil.zip", "patch -p1 < evil.diff", "git apply evil.patch"]) {
+    assert.equal(build(command), undefined, `${command}: extraction into the build's own tree is the gate's to judge`);
+    assert.ok(planning(command), `${command}: extraction into the project is planning's to ask about`);
+  }
+  assert.match(build("echo x | env xargs rm")?.reason ?? "", /on paths read from its input/, "xargs behind env is still xargs");
+  assert.equal(buildSandboxed("echo x | env xargs rm"), undefined, "sandboxed, the kernel bounds where those paths can land");
+});
+
 test("shell rules: a quoted heredoc's body is data, so its lines are never read as commands; anything uncertain is read as written", () => {
   const contained = (command: string) => commandRisk(command, { cwd: "/home/u/project", writable: "sandboxed", installs: false, credentials: false, env: { HOME: "/home/u" } });
   for (const command of [
@@ -643,7 +693,7 @@ test("shell rules: a quoted heredoc's body is data, so its lines are never read 
 test("shell rules: IFS, HOME and CDPATH, set or inherited, leave the paths they shape unknown; a value that splits is never read", () => {
   const unknown = "a change to a path pb can't read from the command's text";
   assert.equal(risk("IFS=m; rm -rf $TMPDIR/x")?.reason, unknown, "IFS re-splits every expansion");
-  assert.equal(risk("HOME=/home/u && rm -rf ~/x", { env: { HOME: "/scratch/home" } })?.reason, unknown, "a HOME the command sets is not pb_try's private one");
+  assert.match(risk("HOME=/home/u && rm -rf ~/x", { env: { HOME: "/scratch/home" } })?.reason ?? "", /restores its own credentials or home/, "a HOME the command sets over pb_try's scrub is asked about with the logins option, before any path it shapes is read");
   assert.equal(risk("cd project && rm -rf x", { env: { CDPATH: "/home/u" } })?.reason, unknown, "an inherited CDPATH can send a relative cd anywhere");
   assert.equal(risk("CDPATH=/home/u; cd project && rm -rf x")?.reason, unknown);
   assert.equal(risk("cd ./out && rm -rf x", { env: { CDPATH: "/home/u" } }), undefined, "a ./ name skips CDPATH");

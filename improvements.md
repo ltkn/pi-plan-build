@@ -801,7 +801,15 @@ Suggested picking order is at the end. Nothing here is implemented yet.
   with tests; over-asking risk on exotic-but-benign prefixes (accept: ask ≫ silent).
   **Proof:** the verified string set above becomes unit tests expecting risk.
 
-- [ ] **SEC-5 · P1 — Directory tracking misses `popd`, `builtin cd`, `env --chdir`** ✓
+- [x] **SEC-5 · P1 — Directory tracking misses `popd`, `builtin cd`, `env --chdir`** ✓
+  **Done (one ordered state machine, with SEC-6/7):** the risk loop now
+  tracks a directory *stack* — `cd` replaces the top, `pushd` unshifts
+  (bare `pushd` swaps), `popd` shifts, unmatched/offset pops go unknown —
+  peels `builtin`, and feeds `env --chdir`/`-C` (recorded during the
+  peel, innermost wins) through `directoryMovedTo` before that leaf's
+  targets are judged. Verified per context: build `env --chdir=/outside`
+  and `builtin cd /outside` were true holes (planning flagged two of
+  three only by accident, for the wrong reason).
   Verified: `env --chdir=/outside rm secret.txt` NO RISK; `builtin cd
   /outside; rm x.txt` NO RISK; `pushd /tmp; popd; rm f` judged in `/tmp`
   (in planning's temp-writable config: false negative). `shell-rules.ts:201,231–250,663–669`.
@@ -813,7 +821,13 @@ Suggested picking order is at the end. Nothing here is implemented yet.
   already go unknown (keep).
   **Proof:** verified strings become tests in both writable modes.
 
-- [ ] **SEC-6 · P1 — `GIT_*` env injection caught only as leading assignment** ✓
+- [x] **SEC-6 · P1 — `GIT_*` env injection caught only as leading assignment** ✓
+  **Done:** assignments accumulate in order across the whole invocation
+  (leading, `env` prefixes via the peel's recorded names, and
+  export/declare/local/readonly leaves), and the git-environment rule
+  reads the accumulator as of each part — `export GIT_DIR=…; git …` and
+  `env GIT_DIR=… git …` ask; an export after git ran does not. The same
+  accumulator is SEC-7's re-export tripwire.
   Verified flagged: `GIT_DIR=… git reset --hard`. Verified NO RISK:
   `export GIT_DIR=…; git reset --hard`, `env GIT_DIR=… git reset --hard`.
   `shell-rules.ts:500–516,653`. Impact: redirect git at another repo, or
@@ -827,7 +841,15 @@ Suggested picking order is at the end. Nothing here is implemented yet.
   cross-call state doesn't persist, so in-command collection suffices).
   **Proof:** verified strings as tests.
 
-- [ ] **SEC-7 · P1 — pb_try scrub is prefix-only and incomplete** ✓
+- [x] **SEC-7 · P1 — pb_try scrub is prefix-only and incomplete** ✓
+  **Done:** env-name matching is case-insensitive (lowercase
+  `database_url` dropped); `*CONNECTION_STRING*`, `GNUPGHOME`,
+  `LD_PRELOAD`, `DYLD_*` dropped; `DOCKER_CONFIG` neutralised into the
+  private home (`AZURE_CONFIG_DIR` was already covered by `AZURE_*`).
+  `isScrubbedName` is now the one predicate both `scrub()` and the risk
+  loop read. Re-exporting over the prefix (`export HOME=…`, `HOME=… cmd`,
+  `env HOME=… cmd`, or any scrubbed name) is a needs-logins ask in
+  credentials contexts, via SEC-6's accumulator.
   Verified: `scrubbedEnv` keeps lowercase `database_url`, `CONNECTION_STRING`,
   `GNUPGHOME`, `DOCKER_CONFIG`, `LD_PRELOAD`, `DYLD_INSERT_LIBRARIES`;
   `export HOME=/real-home; …` in the model command silently re-exports over
@@ -844,7 +866,15 @@ Suggested picking order is at the end. Nothing here is implemented yet.
   assignment-detection reuses SEC-6 machinery.
   **Proof:** verified env set becomes unit tests; `export HOME=…` asks.
 
-- [ ] **SEC-8 · P1 — Path-writer coverage gaps: `-t`, extraction, `patch`, nested `xargs`** ✓
+- [x] **SEC-8 · P1 — Path-writer coverage gaps: `-t`, extraction, `patch`, nested `xargs`** ✓
+  **Done:** `cp`/`mv`/`ln`/`install` target-directory operands judge as
+  the write target; extraction (`tar` extract modes incl. old-style,
+  `unzip`, `7z x/e`, `cpio -i`, `patch` operands-or-cwd, `git apply`)
+  judges as a write to its destination through the same landing logic —
+  allowed extracting into the build's own tree (the gate judges),
+  asked in planning. `viaXargs` is recorded during the peel (mirroring
+  `elevated`), so `env xargs rm` asks like direct `xargs rm`, kernel-
+  bounded when sandboxed.
   Verified NO RISK (non-sandbox): `cp -t /outside a`, `cp
   --target-directory=/outside a`, `tar -xf evil.tar`, `unzip -o evil.zip`,
   `patch -p1 < evil.diff`, `echo x | env xargs rm` (direct `xargs rm` *is*
