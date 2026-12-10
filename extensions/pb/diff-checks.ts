@@ -7,9 +7,15 @@ import { safeLine } from "./markdown.ts";
 import { type Repo, changedLines, diffText, fileAt, shownPath } from "./workspace.ts";
 
 export const TEST_FILE =
-  /(^|\/)(tests?|__tests__|specs?)\/|(^|\/)test_[^/]*\.py$|[^/]*_test\.py$|[._-](test|spec)\.[cm]?[jt]sx?$|_test\.(go|py|rb|exs?)$|[^/]*(Test|TestCase|Tests|IT|Spec)\.(java|kt|kts|scala|cs|groovy|swift)$/i;
+  /(^|\/)(tests?|__tests__|specs?)\/|(^|\/)test_[^/]*\.py$|[^/]*_test\.py$|[._-](test|spec)\.[cm]?[jt]sx?$|_test\.(go|py|rb|exs?)$/i;
 
-export const isTestPath = (rel: string): boolean => TEST_FILE.test(rel);
+/**
+ * A JVM-style test class by its capital: `Audit`/`Commit` merely end in the letters "it", and a secret there is
+ * production code, not a fixture — the case-insensitive rule above would have downgraded it to a note.
+ */
+const JVM_TEST_FILE = /[^/]*(?:Test|Tests|TestCase|IT|ITCase|Spec)\.(?:java|kt|kts|scala|cs|groovy|swift)$/;
+
+export const isTestPath = (rel: string): boolean => TEST_FILE.test(rel) || JVM_TEST_FILE.test(rel);
 
 const TEST_CASE =
   /@Test\b|@ParameterizedTest\b|@RepeatedTest\b|@TestFactory\b|^\s*(?:async\s+)?def\s+test_|#\[test\]|#\[(?:tokio::)?test\]|^func\s+Test\w*\s*\(|^\s*(?:it|test)(?:\.(?:each\([^)]*\)|skip|only|todo))?\s*\(/gm;

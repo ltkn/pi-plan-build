@@ -61,6 +61,11 @@ test("reports: cargo's own lines attribute each case to the test target that ran
   assert.deepEqual(statuses(parseCargoTest(sample("cargo-workspace.txt")).cases).filter(([, , f]) => f === "tests/accept.rs").length, 2, "two members' tests/accept.rs read alike: the lock must keep Rust test names unique");
 });
 
+test("reports: coloured cargo output still attributes its cases", () => {
+  const coloured = sample("cargo-test.txt").replace(/^(\s*)(Running|running|test )/gm, "$1\u001b[1m$2\u001b[0m");
+  assert.deepEqual(statuses(parseCargoTest(coloured).cases), statuses(parseCargoTest(sample("cargo-test.txt")).cases), "ANSI colour must not make a passing suite unattributable");
+});
+
 test("reports: a cargo test cannot add a case by printing one, and a list that doesn't add up counts for nothing", () => {
   const forged = [
     "     Running tests/order_cancel.rs (target/debug/deps/order_cancel-1)",
@@ -88,7 +93,7 @@ test("reports: a cargo test cannot add a case by printing one, and a list that d
 test("reports: which test commands leave a report pb can read", () => {
   const root = tempDir("pb-report-kinds-");
   for (const [command, readable] of [
-    ["cargo test --no-fail-fast", true], ["cargo +nightly test", true], ["cargo test -q", false], ["cargo test --quiet", false],
+    ["cargo test --no-fail-fast", true], ["CARGO_TERM_COLOR=never cargo test --no-fail-fast", true], ["cargo +nightly test", true], ["cargo test -q", false], ["cargo test --quiet", false],
     ["node --test 'test/*.test.mts'", true], ["npx jest", true], ["npx vitest run", true], ["./mvnw -B -q test", true], ["pytest -q", true], ["go test ./...", false],
   ] as const) assert.equal(expectsReport(shellCommand(command), root), readable, command);
   fs.writeFileSync(path.join(root, "package.json"), JSON.stringify({ scripts: { test: "tsc -p . && node --test \"test/*.test.mts\"" } }));

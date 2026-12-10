@@ -100,7 +100,7 @@ function whereGateRed(name: string, last: GateResult, gate: { attempts: number; 
   if (humanOnly(last).length)
     return step(name, "paused: the gate needs you", `put back what changed outside the change, then /${cmd("build")}`, cmd("build"), BUILD_EXAMPLE, held, `attempts ${gate.attempts}/${maxAttempts}`);
   if (gatePaused(gate, maxAttempts))
-    return step(name, gate.attempts >= maxAttempts ? `paused: ${gate.attempts} red gates got no further` : `paused: the gate has been red ${gate.reds} times in a row`, `/${cmd("check")} to see it, /${cmd("build")} to go on`, cmd("build"), BUILD_EXAMPLE, held, `attempts ${gate.attempts}/${maxAttempts}`);
+    return step(name, gate.attempts >= maxAttempts ? `paused: ${gate.attempts} red gates got no further` : `paused: the gate has been red ${gate.reds} times in a row`, `/${cmd("status")} to see it, /${cmd("build")} to go on`, cmd("build"), BUILD_EXAMPLE, held, `attempts ${gate.attempts}/${maxAttempts}`);
   return step(name, "building", BUILDING, undefined, undefined, held);
 }
 

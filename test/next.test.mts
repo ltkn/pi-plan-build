@@ -81,7 +81,7 @@ test("next: locked, then building on a red gate, then paused when red gates stop
   assert.deepEqual(here(t), {
     change: "order-cancel",
     state: "paused: 3 red gates got no further",
-    next: "/pb:check to see it, /pb:build to go on",
+    next: "/pb:status to see it, /pb:build to go on",
     command: "/pb:build",
     example: "/pb:build fix 1 and 3, leave 2",
     detail: "attempts 3/3",
@@ -303,6 +303,13 @@ test("footer: alt+n puts the next command in the editor, and says the next step 
   await t.press("alt+n");
   assert.equal(t.editorSet.at(-1), "/pb:commit", "the command, ready for Enter");
   assert.match(t.notes.at(-1) ?? "", /order-cancel: PASS — press Enter to run \/pb:commit/);
+
+  // A half-typed draft is the human's: alt+n names the next step and leaves it standing.
+  const sets = t.editorSet.length;
+  t.setDraft("/pb:build fix the thing");
+  await t.press("alt+n");
+  assert.equal(t.editorSet.length, sets, "the draft was not overwritten");
+  assert.match(t.notes.at(-1) ?? "", /editor kept your draft; next: \/pb:commit ships it/);
 });
 
 test("footer: a live progress line borrows the footer and hands it back", async () => {

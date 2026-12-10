@@ -7,6 +7,7 @@ import { changeState, humanAuthority, readActive, readGate, readLock, readReview
 import { readConfig } from "./config.ts";
 import { progressOrWhere } from "./footer.ts";
 import { gateReport, runGate } from "./gate.ts";
+import { safeLine } from "./markdown.ts";
 import { nextStep, whereNow } from "./next.ts";
 import { currentVerdict } from "./report.ts";
 import { activeChange, changeRepos, cmd, post, sessionOf, workspaceSiblings } from "./session.ts";
@@ -67,13 +68,26 @@ export function registerStatus(pi: ExtensionAPI) {
       const lock = readLock(ctx.cwd, active.name);
       const verdict = review ? currentVerdict(review, !!gate.last?.ok, lock) : undefined;
       const tests = (lock?.tests ?? []).map((t) => describeLockedTest(t.path, lockedTitles(ctx.cwd, t.path)));
+      // Everything below is already recorded on disk: status reads it back instead of making the human pay a
+      // fresh gate (or read gate.json) to see what the last one said.
+      const openFindings = (review?.findings ?? []).filter((f) => f.status === "open").sort((a, b) => a.id - b.id);
+      const pending = (lock?.requests ?? []).filter((r) => r.status === "pending");
+      const { notes: configNotes } = readConfig(ctx.cwd);
       post(
         pi,
         [
           `**pb · ${active.name}** — ${state}${verdict ? ` · ${verdict}` : ""}`,
-          gate.last ? gateReport(gate.last).split("\n")[0] : "The gate hasn't run.",
+          gate.last ? gateReport(gate.last) : "The gate hasn't run.",
           ...(tests.length ? [`Acceptance: ${tests.join(", ")}.`] : []),
-          ...(review ? [`Findings: ${review.findings.length} (${review.findings.filter((f) => f.status === "open").length} open).`] : []),
+          ...(review
+            ? [
+                `Findings: ${review.findings.length} (${openFindings.length} open)${openFindings.length ? ":" : "."}`,
+                ...openFindings.slice(0, 10).map((f) => `- ${f.id}. [${f.priority} ${f.kind}]${f.file ? ` ${safeLine(f.file)}${f.line ? `:${f.line}` : ""}` : ""} — ${safeLine(f.title)}`),
+                ...(openFindings.length > 10 ? [`- …and ${openFindings.length - 10} more open (full text: .pi/pb/changes/${active.name}/findings.json)`] : []),
+              ]
+            : []),
+          ...(pending.length ? [`Lock-change requests nobody decided yet (${pending.length}):`, ...pending.map((r) => `- ${safeLine(r.path)} — ${safeLine(r.reason).slice(0, 160)}`)] : []),
+          ...(configNotes.length ? [`Config: ${configNotes.map(safeLine).join("; ")}`] : []),
           `Next: ${nextStep(where)}.`,
         ].join("\n"),
       );

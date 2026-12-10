@@ -11,12 +11,12 @@ import { type GateResult, RED_GATES_CAP, gateDigest, gatePaused, gateProgress, g
 import { argvCommand, runCommand, shellCommand } from "../extensions/pb/command.ts";
 import { commitMessageFor, readCommitEditor, commitEditorText, FILES_MARKER } from "../extensions/pb/commit.ts";
 import { readConfig } from "../extensions/pb/config.ts";
-import { askConfirm, askEditor, askInput, askSelect } from "../extensions/pb/ask.ts";
+import { askConfirm, askEditor, askInput, askSelect, notifyHuman } from "../extensions/pb/ask.ts";
 import { safeBlock, safeLine, scrubSecrets } from "../extensions/pb/markdown.ts";
 import { channelFor, clean, setNotifySink } from "../extensions/pb/notify.ts";
 import { describeLockedTest, lockedTestCommand, testTitles, testTitlesOf } from "../extensions/pb/test-spec.ts";
 import { costLine, currentVerdict, findingsForBuilder, verdictOf } from "../extensions/pb/report.ts";
-import { assembleDiff, parseFindings } from "../extensions/pb/review.ts";
+import { assembleDiff, parseFindings, reviewStepBudget } from "../extensions/pb/review.ts";
 import reviewTools, { findingsSchema, followUpSchema, writtenTestsSchema } from "../extensions/pb/review-tools.ts";
 import { builderPrompt, revisePrompt } from "../extensions/pb/prompts.ts";
 import { cacheDirs } from "../extensions/pb/sandbox.ts";
@@ -28,7 +28,7 @@ import { Decisions, commandCap, commandRisk, sandboxCommand, scrubPrefix, scrubb
 import { cannotLoad, expectsReport, failureLines, parseJUnitXml, parseVitestJson } from "../extensions/pb/test-reports.ts";
 import { findingIdCompletions } from "../extensions/pb/build.ts";
 import { hasRole, requireRole, toolSummary } from "../extensions/pb/session.ts";
-import { changedLines, diffText, head, locate, modelPath, parseShownPath, projectContextIndex, projectRepo, realLanding, resolveToolPath, siblingRepo, tempRoots } from "../extensions/pb/workspace.ts";
+import { changedLines, diffText, head, locate, modelPath, parseShownPath, projectContextIndex, projectRepo, projectStandardsExcerpt, realLanding, resolveToolPath, siblingRepo, tempRoots } from "../extensions/pb/workspace.ts";
 import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
 import type { Finding, Lock, ReviewState, Verdict } from "../extensions/pb/change.ts";
 import { setup, sh } from "./harness.mts";
@@ -143,6 +143,68 @@ test("context index: a fresh run's system prompt gets the context file's heading
   fs.writeFileSync(path.join(other, "CLAUDE.md"), "## Only here\ntext\n");
   assert.match(projectContextIndex(other), /Project context: CLAUDE\.md/);
   assert.match(projectContextIndex(other), /- ## Only here/);
+});
+
+test("context index: the standards excerpt is every standards section, whole, and nothing past it", () => {
+  const dir = fs.realpathSync(tempDir("pb-std-"));
+  assert.equal(projectStandardsExcerpt(dir), "", "no context file, no excerpt");
+  fs.writeFileSync(
+    path.join(dir, "AGENTS.md"),
+    [
+      "# Title",
+      "intro-marker",
+      "## Engineering standards",
+      "rule one, complete.",
+      "### Deep rule",
+      "deep detail.",
+      "```",
+      "# not a heading",
+      "```",
+      "after the fence.",
+      "## Project map",
+      "map-marker-sentence",
+      "## Security standards",
+      "second section rule.",
+      "## Tests + build",
+      "tail-marker",
+      "",
+    ].join("\n"),
+  );
+  const excerpt = projectStandardsExcerpt(dir);
+  assert.match(excerpt, /^Project standards \(complete, from AGENTS\.md\):/, "labelled by the file it came from");
+  assert.match(excerpt, /## Engineering standards\nrule one, complete\./);
+  assert.match(excerpt, /### Deep rule\ndeep detail\./, "a deeper subsection travels with its parent");
+  assert.match(excerpt, /after the fence\./, "a heading-looking line in a fence does not end the section");
+  assert.match(excerpt, /## Security standards\nsecond section rule\./, "a second standards section is included whole too");
+  assert.doesNotMatch(excerpt, /intro-marker|map-marker-sentence|tail-marker/, "nothing outside the standards sections travels");
+  assert.equal(excerpt.split("## Engineering standards").length - 1, 1, "and no section is repeated");
+
+  // A section past the sanity bound is not injected at all: the role reads it itself through the index,
+  // so completeness survives either way.
+  const huge = fs.realpathSync(tempDir("pb-std-huge-"));
+  fs.writeFileSync(path.join(huge, "AGENTS.md"), `## Standards\n${"x".repeat(65_000)}\n`);
+  assert.equal(projectStandardsExcerpt(huge), "");
+
+  // CLAUDE.md stands in, as it does for the index.
+  const other = fs.realpathSync(tempDir("pb-std-claude-"));
+  fs.writeFileSync(path.join(other, "CLAUDE.md"), "## Conventions\nclaude rule.\n## Other\nnope-marker\n");
+  assert.match(projectStandardsExcerpt(other), /complete, from CLAUDE\.md/);
+  assert.doesNotMatch(projectStandardsExcerpt(other), /nope-marker/);
+});
+
+test("review steps: the budget scales with the subject and never past the configured bound", () => {
+  const full = (files: number, truncated: number, maxSteps = 60) => reviewStepBudget({ followUp: false, findings: 0, files, truncated, maxSteps });
+  assert.equal(full(1, 0), 30, "a small change gets the floor, not the whole bound to wander in");
+  assert.equal(full(10, 0), 40);
+  assert.equal(full(10, 2), 52, "a file whose diff was cut must be read whole, and that costs steps");
+  assert.equal(full(100, 5), 60, "capped at the configured bound");
+  assert.equal(full(100, 5, 200), 200, "…which a larger bound raises: 20 + 2·100 + 6·5 = 250, capped at the bound");
+  assert.equal(full(10, 0, 10), 10, "a smaller configured bound still wins");
+  const follow = (findings: number, maxSteps = 60) => reviewStepBudget({ followUp: true, findings, files: 3, truncated: 0, maxSteps });
+  assert.equal(follow(2), 20, "two findings keep the old follow-up floor");
+  assert.equal(follow(10), 36, "ten findings to verdict cannot fit in twenty steps");
+  assert.equal(follow(40), 60, "still capped at the configured bound");
+  assert.equal(follow(40, 200), 126);
 });
 
 /** Every source file pb ships, keyed by its name: a rule about the extension's own text reads all of it. */
@@ -855,11 +917,26 @@ test("ask: the helper pings before the dialog, and opens nothing where nobody ca
     assert.equal(await askEditor(ctx, { title: "Commit", prefill: "", body: "b", silent: true }), "edited");
     assert.deepEqual([seen, sent], [["editor Commit"], []]);
 
+    // A question the human asked for by typing the command is the same: they are already looking at it.
     seen.length = 0;
+    sent.length = 0;
+    assert.equal(await askConfirm(ctx, { title: "Restore?", message: "m", body: "b", requested: true }), true);
+    assert.deepEqual([seen, sent], [["confirm Restore?"], []], "the human's own dialog does not ping them");
+
+    // A run that ends waiting on the human pings once, through the same place, with no dialog attached.
+    seen.length = 0;
+    sent.length = 0;
+    notifyHuman(ctx, "order-cancel", "the gate needs you: the build pauses");
+    assert.deepEqual(sent, [["pb · order-cancel", "the gate needs you: the build pauses"]]);
+
+    seen.length = 0;
+    sent.length = 0;
     fs.mkdirSync(path.join(app, ".pi/pb"), { recursive: true });
     fs.writeFileSync(path.join(app, ".pi/pb/config.json"), JSON.stringify({ notify: false }));
     assert.equal(await askConfirm(ctx, { title: "Restore?", message: "m", body: "b" }), true, "notify:false still asks");
     assert.deepEqual([seen, sent], [["confirm Restore?"], []], "notify:false sends no ping");
+    notifyHuman(ctx, "order-cancel", "the gate needs you: the build pauses");
+    assert.deepEqual(sent, [], "notify:false stays quiet at a pause too");
 
     // With no UI nobody is asked, so there is nothing to announce and no yes to hand back.
     fs.rmSync(path.join(app, ".pi/pb/config.json"));
@@ -870,6 +947,8 @@ test("ask: the helper pings before the dialog, and opens nothing where nobody ca
     assert.equal(await askInput(headless, { title: "Name?", body: "b" }), undefined);
     assert.equal(await askEditor(headless, { title: "Commit", body: "b" }), undefined);
     assert.deepEqual([seen, sent], [[], []], "no UI: no dialog and no ping");
+    notifyHuman(headless, "order-cancel", "the gate needs you: the build pauses");
+    assert.deepEqual(sent, [], "and no ping where nobody can see a dialog either");
   } finally {
     setNotifySink(undefined);
   }

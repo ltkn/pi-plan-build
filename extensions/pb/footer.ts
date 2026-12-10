@@ -80,6 +80,9 @@ export function registerNextShortcut(pi: ExtensionAPI): void {
       const where = whereNow(ctx.cwd, sessionOf(ctx));
       const label = `${where.change ? `${where.change}: ` : ""}${where.state}`;
       if (!where.command) return ctx.ui.notify(`${label} — ${nextStep(where)}.`, "info");
+      // A draft already in the editor is the human's half-typed command: alt+n names the next step instead of
+      // replacing it. (Over RPC there is no draft to read, and this reads as empty.)
+      if ((ctx.ui.getEditorText?.() ?? "").trim()) return ctx.ui.notify(`${label} — editor kept your draft; next: ${nextStep(where)}.`, "info");
       ctx.ui.setEditorText(where.command);
       ctx.ui.notify(`${label} — press Enter to run ${where.command}.`, "info");
     },

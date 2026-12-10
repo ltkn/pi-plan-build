@@ -24,7 +24,8 @@ import { finalReport, findingsReport, openBlocking, silenceOf, verdictOf } from 
 import { FOLLOW_UP_TOOL, MAX_FINDINGS, REPORT_TOOL } from "./review-tools.ts";
 import { recordFreshRun, runFresh } from "./runner.ts";
 import { activeChange, changeRepos, cmd, post, sessionOf, workspaceSiblings } from "./session.ts";
-import { commitTree, diffText, head, projectRepo, snapshot, treeId } from "./workspace.ts";
+import { isLockfile } from "./manifest.ts";
+import { changedFiles, commitTree, diffText, head, projectRepo, projectStandardsExcerpt, shownPath, snapshot, treeId } from "./workspace.ts";
 
 const REVIEW_TOOLS = fileURLToPath(new URL("./review-tools.ts", import.meta.url));
 /** The diff budget one review brief may spend, shared out per file when the change is larger (see `assembleDiff`). */
@@ -32,8 +33,9 @@ const REVIEW_DIFF_CHARS = 150_000;
 const REVIEW_IDLE_MS = 15 * 60 * 1000;
 /** Tool calls allowed after the steering turn, enough to report and nothing else. */
 const REVIEW_FINAL_GRACE = 3;
-/** A follow-up review reads a diff it is told the shape of, so it needs a fraction of the full pass's budget. */
-const FOLLOW_UP_REVIEW_STEPS = 20;
+/** The smallest budget either review is given, however small its subject: below this a pass cannot look anywhere. */
+const FOLLOW_UP_MIN_STEPS = 20;
+const FULL_MIN_STEPS = 30;
 const RANK = { P0: 0, P1: 1, P2: 2 } as const;
 
 const isRecord = (v: unknown): v is Record<string, unknown> => !!v && typeof v === "object" && !Array.isArray(v);
@@ -179,18 +181,32 @@ function sectionFile(header: string, repoName: string): string {
   return repoName === "." ? rest : `${repoName}/${rest}`;
 }
 
-/** Each changed file's diff to the tree under review, from its base or from where `since` says to start. */
+/**
+ * A lockfile's diff as the reviewer reads it: its shape, not its thousands of version lines. What changed
+ * about the dependencies is the gate's hygiene notes, which the brief carries; the file itself is one read
+ * away when a specific dependency matters, and its lines would otherwise spend the diff budget real code needs.
+ */
+function lockfileSection(file: string, text: string): DiffSection {
+  const additions = text.split("\n").filter((l) => l.startsWith("+") && !l.startsWith("+++")).length;
+  const deletions = text.split("\n").filter((l) => l.startsWith("-") && !l.startsWith("---")).length;
+  return { file, text: `# ${file}: lockfile — ${additions} additions, ${deletions} deletions (dependency changes are in the gate report; read the file for a specific dependency)\n` };
+}
+
+/** Each changed file's diff to the tree under review, from its base or from where `since` says to start. One context line a side: the reviewer reads wider around a hunk it needs, instead of every hunk carrying three lines it doesn't. */
 function diffSections(repos: GateRepo[], snapshots: Record<string, string>, since?: Record<string, string>): DiffSection[] {
   return repos.flatMap(({ repo, base }) => {
     const current = snapshots[repo.name] ?? snapshot(repo, "pb: review");
     if (!current) return [];
     const from = since?.[repo.name] ?? base;
-    const diff = diffText(repo, from, current);
+    const diff = diffText(repo, from, current, { unified: 1 });
     if (!diff.trim()) return [];
     const sections = diff
       .split(/(?=^diff --git )/m)
       .filter((s) => s.trim())
-      .map((text) => ({ file: sectionFile(text.slice(0, text.indexOf("\n")), repo.name), text: text.endsWith("\n") ? text : `${text}\n` }));
+      .map((text) => {
+        const section = { file: sectionFile(text.slice(0, text.indexOf("\n")), repo.name), text: text.endsWith("\n") ? text : `${text}\n` };
+        return isLockfile(section.file) ? lockfileSection(section.file, section.text) : section;
+      });
     // A sibling repository's files are named by repo in their shown path; the header says which tree they are in.
     if (repo.name !== "." && sections.length) sections[0] = { ...sections[0], text: `# repository ${repo.name}\n${sections[0].text}` };
     return sections;
@@ -235,8 +251,22 @@ export function assembleDiff(sections: readonly DiffSection[], budget: number): 
   return { text, truncated };
 }
 
+/** What a review that ran while the tree drifted away from the gate's snapshots leaves: no verdict for bytes it never judged. */
+export const REVIEW_DRIFT_MISSING = "the tree changed while the reviewer was working, so pb recorded no verdict for the tree the gate judged";
+
 const missingReport = (run: { error?: string; stoppedBy?: string }): string =>
   `The reviewer never reported${run.error ? ` (${safeLine(run.error).slice(0, 300)})` : run.stoppedBy ? ` (it was stopped: ${run.stoppedBy === "idle" ? "no sign of life" : run.stoppedBy === "steps" ? "out of steps" : "out of time"})` : ""}, so there is no verdict.`;
+
+/**
+ * One review's step budget, scaled to its subject and capped at the configured bound: a follow-up earns its
+ * steps per finding it must verdict (inspect the fix, then a caller), a full review per file it must read,
+ * with more for each file whose diff was cut and must be read whole. A flat budget either starves a large
+ * subject into a silence or pays a small one to wander.
+ */
+export function reviewStepBudget(o: { followUp: boolean; findings: number; files: number; truncated: number; maxSteps: number }): number {
+  const scaled = o.followUp ? Math.max(FOLLOW_UP_MIN_STEPS, 3 * o.findings + 6) : Math.max(FULL_MIN_STEPS, 20 + 2 * o.files + 6 * o.truncated);
+  return Math.min(o.maxSteps, scaled);
+}
 
 /**
  * One reviewer run, in the mode the change is owed. It cannot write anything: read tools only, its budget in
@@ -246,9 +276,23 @@ const missingReport = (run: { error?: string; stoppedBy?: string }): string =>
 export async function runReviewer(o: ReviewInput): Promise<ReviewerRun> {
   const followUp = !!o.check;
   const tool = followUp ? FOLLOW_UP_TOOL : REPORT_TOOL;
-  const steps = followUp ? FOLLOW_UP_REVIEW_STEPS : o.config.maxReviewSteps;
-  const whole = diffSections(o.repos, o.snapshots);
-  const subject = o.check ? assembleDiff(diffSections(o.repos, o.snapshots, o.check.from), REVIEW_DIFF_CHARS) : assembleDiff(whole, REVIEW_DIFF_CHARS);
+  const subjectSections = diffSections(o.repos, o.snapshots, o.check?.from);
+  const subject = assembleDiff(subjectSections, REVIEW_DIFF_CHARS);
+  const steps = reviewStepBudget({
+    followUp,
+    findings: o.check?.findings.length ?? 0,
+    files: subjectSections.filter((s) => !isLockfile(s.file)).length,
+    truncated: subject.truncated.length,
+    maxSteps: o.config.maxReviewSteps,
+  });
+  // The whole change as a file list, not a second diff: the fixes are the subject, and the reviewer reads any
+  // other file it needs rather than re-reading hunks the fix diff already shows. Name-only, never built whole.
+  const wholeChangeFiles = followUp
+    ? o.repos.flatMap(({ repo, base }) => {
+        const current = o.snapshots[repo.name] ?? snapshot(repo, "pb: review");
+        return current ? changedFiles(repo, base, current).map((f) => shownPath(repo.name, f)) : [];
+      })
+    : [];
   const brief = followUp
     ? followUpBrief({
         title: o.title,
@@ -256,9 +300,7 @@ export async function runReviewer(o: ReviewInput): Promise<ReviewerRun> {
         findings: o.check!.findings,
         gate: o.gate,
         fixDiff: subject.text,
-        // The whole change as a file list, not a second diff: the fixes are the subject, and the reviewer
-        // reads any other file it needs rather than re-reading hunks the fix diff already shows.
-        changedFiles: whole.map((s) => s.file),
+        changedFiles: wholeChangeFiles,
         ...(subject.truncated.length ? { truncated: subject.truncated } : {}),
         steps,
       })
@@ -273,11 +315,15 @@ export async function runReviewer(o: ReviewInput): Promise<ReviewerRun> {
         steps,
       });
   const extra = o.config.extra.review ? `\n\nAlso, from your pb config:\n${o.config.extra.review}` : "";
+  // The full review judges against the project's standards, so it is handed the whole section rather than
+  // spending its first step reading the file that holds it among everything else. A follow-up checks named
+  // findings against the brief, and needs no excerpt.
+  const standards = followUp ? "" : projectStandardsExcerpt(o.cwd);
   fs.mkdirSync(o.sessionDir, { recursive: true });
   const run = await runFresh({
     cwd: o.cwd,
     role: "reviewer",
-    systemPrompt: `${followUp ? FOLLOW_UP_SYSTEM : REVIEWER_SYSTEM}${extra}`,
+    systemPrompt: `${followUp ? FOLLOW_UP_SYSTEM : REVIEWER_SYSTEM}${standards ? `\n\n${standards}` : ""}${extra}`,
     brief,
     prompt: REVIEW_PROMPT,
     tools: ["read", "grep", "find", "ls", tool],
@@ -344,7 +390,7 @@ export function registerReview(pi: ExtensionAPI) {
       }
 
       status("review running");
-      const run = await runReviewer({
+      const rawRun = await runReviewer({
         pi,
         cwd: ctx.cwd,
         config,
@@ -362,8 +408,12 @@ export function registerReview(pi: ExtensionAPI) {
         onActivity: (line, step) => status(`review · ${line}${step ? ` · step ${step.step}${step.max ? `/${step.max}` : ""}` : ""}`),
       });
       status();
+      // A green gate's verdict is recorded against the tree it judged: if the tree drifted while the reviewer
+      // worked (its diff was that tree; its reads were whatever the tree became), the pass is a silence, not a
+      // judgement of either.
+      const run = gate.ok && !gateJudgesTree(repos, gate) ? { ...rawRun, reported: false, findings: [], results: [], missing: REVIEW_DRIFT_MISSING } : rawRun;
       appendLog(ctx.cwd, { type: "review", change: change?.name, mode: "full", reported: run.reported, findings: run.findings.length, ms: run.ms, outputTokens: run.outputTokens });
-      if (run.aborted) return ctx.ui.notify("The review was stopped before it reported: pb recorded nothing.", "warning");
+      if (rawRun.aborted) return ctx.ui.notify("The review was stopped before it reported: pb recorded nothing.", "warning");
 
       if (!change) {
         const verdict = verdictOf({ reported: run.reported, gateOk: gate.ok, findings: run.findings, lock: undefined });

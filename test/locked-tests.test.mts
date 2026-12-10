@@ -153,6 +153,11 @@ test("locked tests: the proof needs every declared case passed in the suite's ow
   assert.match(proveLocked(allPassed, "x", { ...lock, cases: 9 }, "t").problem ?? "", /reported 4 passed cases of the 9 it declares/, "a deselected case is a missing one");
   assert.match(proveLocked({ passed: [], failures: [], cases: [] }, "x", lock, "t").problem ?? "", /reported 0 passed cases of the 2 it declares: it did not run it at all/, "excluded from the suite");
   assert.match(proveLocked(undefined, "x", lock, "t").problem ?? "", /left no report pb can read/);
+  assert.equal(failed.kind, "failed", "failed cases are the builder's to fix");
+  assert.equal(proveLocked({ ...allPassed, cases: surefire.cases.filter((c) => c.status !== "failed") }, "x", lock, "t").kind, "skipped", "skipped cases are routed to the human, not the builder's attempts");
+  assert.equal(proveLocked(allPassed, "x", { ...lock, cases: 9 }, "t").kind, "not-run", "and so is a case the suite never ran");
+  assert.equal(proveLocked(undefined, "x", lock, "t").kind, "not-run", "as is a report pb cannot read at all");
+  assert.equal(proveLocked(allPassed, "x", lock, "t").kind, undefined, "a pass carries no kind");
   const lookAlike = (name: string) => ({ name, status: "passed" as const, classname: "ark.orders.OrderCancelAcceptanceTestCopy", module: "" });
   const renamed: TestReport = { passed: [], failures: [], cases: [lookAlike("pendingIsCancelled"), lookAlike("shippedRefuses"), { name: "each", status: "passed", classname: "ark.orders.Other", module: "" }] };
   assert.equal(proveLocked(renamed, "x", lock, "t").passed, false, "a class with the same method names, or a prefix of the name, is not the locked one");

@@ -100,7 +100,9 @@ export function setup(o: { config?: Record<string, unknown>; sibling?: boolean; 
   const editorSet: string[] = [];
   const blocked: string[] = [];
   const sections: Record<string, string>[] = [];
-  const answers = { confirm: [] as boolean[], select: [] as string[], editor: [] as ((prefill: string) => string | undefined)[] };
+  const answers = { confirm: [] as boolean[], select: [] as (string | undefined)[], editor: [] as ((prefill: string) => string | undefined)[] };
+  /** What the human has typed in the editor but not sent: alt+n must not clobber it. */
+  let editorDraft = "";
   const agent: { script?: Agent } = {};
   let withUI = o.ui ?? true;
   let sessions = 0;
@@ -272,7 +274,11 @@ export function setup(o: { config?: Record<string, unknown>; sibling?: boolean; 
         setWidget: (key: string, content: string[] | undefined) => void (widgets[key] = content),
         setWorkingMessage: (m?: string) => void workingMessages.push(m),
         setTitle: (t: string) => void titles.push(t),
-        setEditorText: (t: string) => void editorSet.push(t),
+        setEditorText: (t: string) => {
+          editorSet.push(t);
+          editorDraft = t;
+        },
+        getEditorText: () => editorDraft,
         confirm: async (title: string, body: string) => {
           confirmTitles.push(title);
           confirmBodies.push(body);
@@ -280,9 +286,11 @@ export function setup(o: { config?: Record<string, unknown>; sibling?: boolean; 
         },
         select: async (title: string, options: string[]) => {
           selectTitles.push(title);
+          // An empty queue takes the first option (Enter); a queued undefined is the human pressing Esc.
+          if (!answers.select.length) return options[0];
           const pick = answers.select.shift();
           if (pick !== undefined && !options.includes(pick)) throw new Error(`"${pick}" is not one of ${JSON.stringify(options)}`);
-          return pick ?? options[0];
+          return pick;
         },
         editor: async (_title: string, prefill: string) => {
           editorTexts.push(prefill);
@@ -365,6 +373,8 @@ export function setup(o: { config?: Record<string, unknown>; sibling?: boolean; 
     say: (text: string) => void rt.pi.sendUserMessage(text),
     ctx: () => rt.ctx,
     press: (key: string) => rt.shortcuts[key]?.(rt.ctx),
+    /** Types into the prompt editor without sending: what alt+n must not overwrite. */
+    setDraft: (text: string) => void (editorDraft = text),
     setUI: (v: boolean) => (withUI = v),
     escNextSettle: () => void (escNextSettle = true),
     lastPost: () => posts[posts.length - 1] ?? "",

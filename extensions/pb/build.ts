@@ -9,15 +9,15 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { type AgentToolResult, type ExtensionAPI, type ExtensionContext, getMarkdownTheme } from "@earendil-works/pi-coding-agent";
 import { type AutocompleteItem, Markdown } from "@earendil-works/pi-tui";
-import { askEditor, askSelect } from "./ask.ts";
+import { askEditor, askSelect, notifyHuman } from "./ask.ts";
 import { type Active, type Finding, type Lock, type LockChangeRequest, type ReviewState, TEXT_LIMITS, appendLog, buildAuthority, changeDir, humanAuthority, liveElsewhere, lockedFileOf, markLiveSession, now, readActive, readGate, readLock, readReview, sha256, writeActive, writeGate, writeLock, writeReview } from "./change.ts";
 import { type Config, readConfig } from "./config.ts";
-import { type GateResult, changedCommandInputs, gateDigest, gatePaused, gateProgress, gateReport, gateReuseKey, gotFurther, humanOnly, runGate } from "./gate.ts";
+import { type GateResult, changedCommandInputs, gateDigest, gateJudgesTree, gatePaused, gateProgress, gateReport, gateReuseKey, gotFurther, humanOnly, runGate } from "./gate.ts";
 import { progressOrWhere, refreshWhere } from "./footer.ts";
 import { safeBlock, safeLine } from "./markdown.ts";
 import { type BuildStage, builderPrompt, compactionSummary, lockNowPrompt, reviseNowPrompt } from "./prompts.ts";
 import { finalReport, findingsForBuilder, hasJudgedBaseline, notBlockingOpen, openBlocking, reviewJudged, sentOpen, sentToCheck, silenceOf, verdictOf } from "./report.ts";
-import { mergeFollowUp, runReviewer } from "./review.ts";
+import { REVIEW_DRIFT_MISSING, mergeFollowUp, runReviewer } from "./review.ts";
 import { Type } from "./schema.ts";
 import { type FixPass, activeChange, changeRepos, cmd, dispatchAfterRun, hasRole, pbToolRenderers, post, requestLock, requireRole, sessionOf, takeFixPass, workspaceSiblings } from "./session.ts";
 import { nativeRunLine } from "./locked-tests.ts";
@@ -250,13 +250,22 @@ export function registerBuild(pi: ExtensionAPI) {
       // The human acted, so pb's own passes count afresh from here; pb's own pass keeps the count it was sent with.
       if (!handed && hasJudgedBaseline(review) && sending.length && ((review.sent ?? []).join() !== sending.join() || review.autoPasses))
         writeReview(ctx.cwd, active.name, { ...review, sent: sending, autoPasses: 0 }, humanAuthority(session));
+      // What already stands in the tree, as compaction seeds it: a fresh pass should not rediscover the built
+      // work (or re-verify a green gate) from scratch, and a pending lock-change request is not yet an answer.
+      const changed = changeRepos(ctx.cwd, lock).flatMap(({ repo, base }) => {
+        const current = snapshot(repo, "pb: build prompt");
+        return current ? changedFiles(repo, base, current).filter((f) => !f.startsWith(".pi/")).map((f) => shownPath(repo.name, f)) : [];
+      });
       const prompt = builderPrompt({
         lock,
         brief,
         runs: nativeRuns(ctx.cwd, lock),
         temp: scratchDir(ctx.cwd),
         sandboxed: buildSandbox(ctx.cwd, lock) !== undefined,
-        lastGate: gate.last && !gate.last.ok ? gateDigest(gate.last, active.name, { attempt: gate.attempts, maxAttempts: config.maxAttempts }) : undefined,
+        changed: changed.slice(0, 200),
+        pendingRequests: lock.requests.filter((r) => r.status === "pending").map((r) => ({ path: r.path, reason: r.reason })),
+        assumed: gate.assumed?.slice(-5),
+        lastGate: gate.last ? gateDigest(gate.last, active.name, { attempt: gate.attempts, maxAttempts: config.maxAttempts }) : undefined,
         findings: open.items,
         rest: open.rest,
         ...(others.length ? { others } : {}),
@@ -478,12 +487,14 @@ export function registerBuild(pi: ExtensionAPI) {
       if (!reused) appendLog(ctx.cwd, { type: "gate", change: change.name, ok: result.ok, attempt: attempts, failed: result.checks.filter((c) => c.status === "failed").length + result.weakening.length + result.blocking.length, ms: gateMs });
       const report = gateReport(result, { attempt: attempts, maxAttempts: config.maxAttempts });
       if (needsHuman.length) {
+        notifyHuman(ctx, change.name, "the gate needs you: the build pauses");
         post(pi, `**pb · ${change.name}: the gate needs you.** The build pauses: the builder can't settle this.\n\n${needsHuman.map((n) => `- ${safeLine(n)}`).join("\n")}\n\n${report}\n\nNext: put back what shouldn't have changed (\`/${cmd("undo")}\` or git), then \`/${cmd("build")}\`; with a UI, pb_done asks you what to do with a repository or test script that changed.`);
         return text(`${gateDigest(result, change.name, { attempt: attempts, maxAttempts: config.maxAttempts })}\n\nThe gate needs the human for something the build can't change: the build pauses. Stop here.`, true);
       }
       if (!result.ok) {
         if (gatePaused({ attempts, reds }, config.maxAttempts)) {
           const why = attempts >= config.maxAttempts ? `${attempts} gates in a row got no further` : `the gate has been red ${reds} times in a row`;
+          notifyHuman(ctx, change.name, `${why}: the build pauses for you`);
           post(pi, `**pb · ${change.name}: ${why}.** The build pauses for you.\n\n${report}\n\nNext: look at it, then \`/${cmd("build")}\` to go on, or \`/${cmd("undo")}\`.`);
           return text(`${why[0].toUpperCase()}${why.slice(1)}: the build pauses for the human. Stop here.`, true);
         }
@@ -515,10 +526,13 @@ export function registerBuild(pi: ExtensionAPI) {
       runs: nativeRuns(ctx.cwd, change.lock),
       changed: changed.slice(0, 200),
       lastGate: gate.last ? gateDigest(gate.last, change.name, { attempt: gate.attempts, maxAttempts: readConfig(ctx.cwd).config.maxAttempts }) : undefined,
-      pendingRequests: change.lock.requests.filter((r) => r.status === "pending").map((r) => r.path),
+      pendingRequests: change.lock.requests.filter((r) => r.status === "pending").map((r) => ({ path: r.path, reason: r.reason })),
       stage,
       findings: owed,
       rest: Math.max(0, open.items.length + open.rest - owed.length),
+      assumed: gate.assumed?.slice(-5),
+      temp: scratchDir(ctx.cwd),
+      sandboxed: buildSandbox(ctx.cwd, change.lock) !== undefined,
       ...(gate.direction ? { direction: gate.direction } : {}),
     });
     return { compaction: { summary, firstKeptEntryId: e.preparation.firstKeptEntryId, tokensBefore: e.preparation.tokensBefore } };
@@ -559,7 +573,7 @@ async function afterGreenGate(
   const handed = judged ? sentOpen(judged, o.lock) : [];
   // The follow-up checks those, and the P2s a human's direction gave the builder: neither is ever counted as owed.
   const checked = judged ? sentToCheck(judged, o.lock) : [];
-  const run = await runReviewer({
+  const rawRun = await runReviewer({
     pi,
     cwd: ctx.cwd,
     config: o.config,
@@ -577,10 +591,13 @@ async function afterGreenGate(
     onActivity: (line, step) => status(`review · ${line}${step ? ` · step ${step.step}${step.max ? `/${step.max}` : ""}` : ""}`),
   });
   status();
-  if (run.aborted) {
+  if (rawRun.aborted) {
     ctx.ui.notify("The review was stopped before it reported: pb kept the green gate and recorded no review.", "warning");
     return text("The human stopped the review. pb kept the green gate and recorded nothing — call pb_done again only when asked to. Stop here.", true);
   }
+  // The verdict below is recorded against the gate's snapshots: if the tree drifted while the reviewer worked,
+  // its reads judged bytes the gate never ran, so the pass counts as a silence and the change still owes one.
+  const run = gateJudgesTree(repos, o.gate) ? rawRun : { ...rawRun, reported: false, findings: [], results: [], missing: REVIEW_DRIFT_MISSING };
   const merged = judged ? mergeFollowUp(judged.findings, checked, run) : { findings: run.findings, results: run.results };
   // The full review's findings go back to the builder now. After a follow-up review, another pass goes back on
   // pb's own only while the passes make progress (`anotherPass`); otherwise the human decides whether to go again.
@@ -652,6 +669,8 @@ async function afterGreenGate(
         ? `The follow-up review left ${left} P0/P1 finding${left === 1 ? "" : "s"} open, so the verdict is CHANGES NEEDED and the build pauses for the human: ${pause}`
         : `The gate is green, the follow-up review found nothing still open, and pb posted the report for the human. ${QUIET_END}`
       : `The gate is green and the review left nothing for you to fix: pb posted the report for the human. ${QUIET_END}`;
+  // No dialog follows this report, so nothing else pings: a long gate and review ending here must say so.
+  notifyHuman(ctx, o.name, !run.reported ? "the reviewer never reported: no verdict yet" : followUp && left ? `${left} finding${left === 1 ? "" : "s"} still open: CHANGES NEEDED` : "the gate is green and the review is done");
   return text(ending, true);
 }
 
@@ -706,6 +725,9 @@ async function settleWithHuman(ctx: ExtensionContext, lock: Lock, result: GateRe
     const tree = repo ? treeId(repo) : undefined;
     if (!repo || !tree) continue;
     const choice = await askSelect(ctx, { title: `${safeLine(name)} changed during the build of ${lock.name}, but it is not part of the change. What should pb do?`, options: [LEAVE_OUT, ADD_TO_CHANGE, PAUSE], body: `asks about ${safeLine(name)}: it changed outside the change`, change: lock.name });
+    // Pause — or a dialog dismissed without an answer — ends the questioning: the human said stop, and being
+    // asked again per remaining item is not an answer pb may treat as one. What was already accepted stands.
+    if (choice === PAUSE || choice === undefined) return next;
     const recorded = next.others.find((o) => o.name === name)?.tree;
     if (choice === LEAVE_OUT) next = { ...next, others: [...next.others.filter((o) => o.name !== name), { name, tree }] };
     else if (choice === ADD_TO_CHANGE) {
@@ -720,6 +742,7 @@ async function settleWithHuman(ctx: ExtensionContext, lock: Lock, result: GateRe
     const what = inputWhat(input);
     const accept = `Accept the new ${what}`;
     const choice = await askSelect(ctx, { title: `${safeLine(input.path)}'s ${what} changed during the build of ${lock.name}. It decides what the gate's suite runs, so it was locked.`, options: [accept, PAUSE], body: `asks about a changed ${what} in ${lock.name}`, change: lock.name });
+    if (choice === PAUSE || choice === undefined) return next;
     if (choice === accept)
       next = { ...next, commandInputs: next.commandInputs.map((f) => (f.path === input.path && f.part === input.part && f.script === input.script ? { ...f, sha256: input.sha256! } : f)) };
   }
@@ -877,9 +900,12 @@ async function decideLockChanges(pi: ExtensionAPI, ctx: ExtensionContext, lock: 
       if (!granted.has(r.id) && !placed.has(r.id))
         asked.push({ requests: [r], question: `Change what the locked test ${safeLine(r.path)} checks? ${weakens.has(r.id) ? notes.get(r.id) : rulings.has(r.id) ? "pb's referee judged it a change to the contract." : "pb's referee gave no ruling, so this is yours."}`, grant: "the locked test becomes the builder's version", refuse: "the locked test stays as agreed, and the builder must meet it" });
     for (const q of asked) {
-      for (const r of q.requests) r.decidedBy = "human";
       const choice = await askLockChange(pi, ctx, lock, q, lockedOf, notes);
+      // A dialog dismissed without an answer (Esc) is not a refusal: the request stays pending and is asked
+      // again at the next pb_done, as a headless one is. Only an explicit Refuse settles it against the builder.
+      if (choice === undefined) continue;
       for (const r of q.requests) {
+        r.decidedBy = "human";
         if (choice === GRANT) granted.add(r.id);
         else r.status = "refused";
       }

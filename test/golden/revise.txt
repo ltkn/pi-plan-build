@@ -1,4 +1,4 @@
-words: 634
+words: 646
 
 [pb:revise] the audit row should name who cancelled
 
@@ -31,6 +31,11 @@ A pending order can be cancelled by an admin; any other order refuses with 409.
 
 2. [P2 gap] src/order/cancel.ts:20 — the audit row is never checked
    The reviewer: assert the audit row the handler writes, through the real endpoint
+
+## The gate (its last run)
+
+Gate: GREEN
+Passed: lock, locked tests.
 
 How to investigate:
 1. Check the project map in AGENTS.md first, if it has one: its whole-project headings, then the area notes for the folders you touch; explore only what they don't answer.

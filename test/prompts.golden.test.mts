@@ -86,11 +86,12 @@ const RENDERED: Record<string, string> = {
   // Reopening a built change's plan: the reviser's role, its first message, and the human's /pb:build there.
   "reviser-section": reviserSection(undefined, TEMP, false),
   "reviser-section-sandboxed": reviserSection(undefined, TEMP, true),
-  revise: revisePrompt({ what: "the audit row should name who cancelled", lock: LOCK, brief: BRIEF, state: "PASS (1 P2 open)", changed: ["src/order/cancel.ts", "acceptance/order-cancel.test.ts"], findings: FINDINGS.slice(1) }),
+  revise: revisePrompt({ what: "the audit row should name who cancelled", lock: LOCK, brief: BRIEF, state: "PASS (1 P2 open)", changed: ["src/order/cancel.ts", "acceptance/order-cancel.test.ts"], findings: FINDINGS.slice(1), gate: "Gate: GREEN\nPassed: lock, locked tests." }),
   "revise-now": reviseNowPrompt(DIRECTION),
   "builder-direction": builderPrompt({ lock: LOCK, brief: BRIEF, temp: TEMP, direction: DIRECTION }),
   "builder-direction-others": builderPrompt({ lock: LOCK, brief: BRIEF, temp: TEMP, others: FINDINGS.slice(1), built: true, direction: "fix 2" }),
   builder: builderPrompt({ lock: LOCK, brief: BRIEF, temp: TEMP }),
+  "builder-seeded": builderPrompt({ lock: LOCK, brief: BRIEF, temp: TEMP, changed: ["src/order.mjs"], pendingRequests: [{ path: "acceptance/cancel-order.mjs", reason: "the message is wrong" }], assumed: ["retries keep the original timestamp"], lastGate: "Gate: GREEN" }),
   "builder-sandboxed": builderPrompt({ lock: LOCK, brief: BRIEF, temp: TEMP, sandboxed: true }),
   // A locked test in the project's own framework: the builder is told how to run it alone, and that the suite proves it.
   "builder-native-sandboxed": builderPrompt({
@@ -104,7 +105,7 @@ const RENDERED: Record<string, string> = {
   // pb's own fix passes, each in a fresh session: after the full review, and after a follow-up that made progress.
   "builder-auto-fix-pass": builderPrompt({ lock: LOCK, brief: BRIEF, temp: TEMP, findings: OPEN, rest: 3, fixPass: {} }),
   "builder-auto-fix-pass-progress": builderPrompt({ lock: LOCK, brief: BRIEF, temp: TEMP, findings: OPEN, rest: 0, fixPass: { progress: { before: 5, after: 2 } } }),
-  compaction: compactionSummary({ lock: LOCK, changed: ["src/order/cancel.ts"], lastGate: "Gate: RED — 1 problem", pendingRequests: [], stage: "fixing", findings: FINDINGS, rest: 3, direction: DIRECTION }),
+  compaction: compactionSummary({ lock: LOCK, changed: ["src/order/cancel.ts"], lastGate: "Gate: RED — 1 problem", pendingRequests: [{ path: "acceptance/cancel-order.mjs", reason: "the message is wrong" }], stage: "fixing", findings: FINDINGS, rest: 3, direction: DIRECTION, assumed: ["retries keep the original timestamp"], temp: TEMP, sandboxed: true }),
   reviewer: REVIEWER_SYSTEM,
   "follow-up-reviewer": FOLLOW_UP_SYSTEM,
   explorer: EXPLORER_SYSTEM,
@@ -122,8 +123,8 @@ const RENDERED: Record<string, string> = {
   "referee-brief": refereeBrief({
     brief: BRIEF,
     requests: [
-      { id: 1, path: "acceptance/cancel-order.mjs", locked: 'import { cancel } from "../src/order.mjs";\n', diff: '@@ -1 +1 @@\n-import { cancel } from "../src/order.mjs";\n+import { cancel } from "../src/order/index.mjs";', reason: "the module moved when the order code was split" },
-      { id: 2, path: "acceptance/refund-order.mjs", locked: 'assert.equal(refund(order).status, "REFUNDED");\n', diff: '@@ -1 +1 @@\n-assert.equal(refund(order).status, "REFUNDED");\n+assert.equal(refund(order).status, "PENDING_REFUND");', reason: "refunds are asynchronous" },
+      { id: 1, path: "acceptance/cancel-order.mjs", counts: "0 → 0 cases, 2 → 2 assertions", diff: '@@ -1 +1 @@\n-import { cancel } from "../src/order.mjs";\n+import { cancel } from "../src/order/index.mjs";', reason: "the module moved when the order code was split" },
+      { id: 2, path: "acceptance/refund-order.mjs", counts: "0 → 0 cases, 1 → 1 assertions", diff: '@@ -1 +1 @@\n-assert.equal(refund(order).status, "REFUNDED");\n+assert.equal(refund(order).status, "PENDING_REFUND");', reason: "refunds are asynchronous" },
     ],
   }),
   "referee-prompt": REFEREE_PROMPT,
@@ -145,7 +146,7 @@ for (const [name, text] of Object.entries(RENDERED)) {
   if (!text.includes("Write scratch files")) continue;
   test(`scratch hint: ${name} says who is asked`, () => {
     // Inside the sandbox no path is read from text, so the hint promises the boundary instead of a question.
-    if (name.endsWith("-sandboxed")) {
+    if (name.endsWith("-sandboxed") || text.includes("Your shell runs in a sandbox")) {
       assert.match(text, /Write scratch files under \S+\./);
       assert.match(text, /Your shell runs in a sandbox: [^\n]*"Operation not permitted"/);
       assert.doesNotMatch(text, /asks (me|the human) about\./, "inside the sandbox no path is a question");

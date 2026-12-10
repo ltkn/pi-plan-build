@@ -18,6 +18,7 @@ afterEach(() => {
   delete process.env.MOCK_STEER_OUT;
   delete process.env.MOCK_BRIEF_OUT;
   delete process.env.MOCK_ARGS_OUT;
+  delete process.env.MOCK_SYSTEM_OUT;
 });
 
 const SOURCE = `export function cancel(order) {
@@ -108,7 +109,34 @@ test("review: the reviewer gets read tools and report_findings, never a shell, a
   assert.match(brief, /## Locked acceptance tests \(proven by pb\)\n- acceptance\/order.mjs/);
   assert.match(brief, /\+  return \{ \.\.\.order, status: "CANCELLED"/);
   assert.match(brief, /Gate: GREEN/);
-  assert.match(brief, /Budget: about 60 tool calls\./, "the budget the run is held to is the one its brief states");
+  assert.match(brief, /Budget: about 30 tool calls\./, "the budget scaled to this change's two files, stated in its brief");
+});
+
+test("review: the diff carries one context line a side and a lockfile as its shape; the system prompt carries the whole standards section", async () => {
+  process.env.MOCK_REVIEW = "[]";
+  const t = setup({
+    files: {
+      "AGENTS.md": "# Title\n## Engineering standards\nthe-standards-rule-sentence\n## Project map\nthe-map-marker-sentence\n",
+      "package-lock.json": '{\n  "marker": "lockfile-marker-old"\n}\n',
+      "src/order.mjs": 'export function cancel(order) {\n  const alpha = "context-one";\n  const beta = "context-two";\n  return order;\n}\n',
+    },
+  });
+  process.env.MOCK_BRIEF_OUT = path.join(t.workspace, "brief.txt");
+  process.env.MOCK_SYSTEM_OUT = path.join(t.workspace, "system.txt");
+  await planAndLock(t, async (text, tool) => {
+    if (!text.startsWith("[pb:build")) return;
+    await tool("write", { path: "src/order.mjs", content: 'export function cancel(order) {\n  const alpha = "context-one";\n  const beta = "context-two";\n  return { ...order, status: "CANCELLED" };\n}\n' });
+    await tool("write", { path: "package-lock.json", content: '{\n  "marker": "lockfile-marker-new"\n}\n' });
+    await tool("pb_done", {});
+  });
+  const brief = fs.readFileSync(process.env.MOCK_BRIEF_OUT, "utf8");
+  assert.match(brief, /const beta = "context-two"/, "the one context line above the change is present");
+  assert.equal(brief.includes("context-one"), false, "two lines above the change is not carried: one context line a side");
+  assert.match(brief, /# package-lock\.json: lockfile — 1 additions, 1 deletions/, "a lockfile as its shape");
+  assert.doesNotMatch(brief, /lockfile-marker-(old|new)/, "its version lines are not the reviewer's to read");
+  const system = fs.readFileSync(process.env.MOCK_SYSTEM_OUT, "utf8");
+  assert.match(system, /Project standards \(complete, from AGENTS\.md\):[\s\S]*the-standards-rule-sentence/, "the whole standards section travels with the reviewer");
+  assert.doesNotMatch(system, /the-map-marker-sentence/, "and nothing past the section does");
 });
 
 test("review: without a change it reviews the uncommitted work against the intent given", async () => {

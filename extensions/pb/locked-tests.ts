@@ -277,11 +277,20 @@ export function casesOfLocked(report: TestReport | undefined, rel: string, lock:
   );
 }
 
+/**
+ * Why a locked test did not prove, as a routing decision: its cases failed (the builder's to fix), its cases
+ * were skipped, or it did not run at all under a report pb can read (config, environment or report — the
+ * human's, since the builder may not edit the locked test or the runner config that deselected it).
+ */
+export type ProofKind = "failed" | "skipped" | "not-run";
+
 export interface LockedProof {
   /** every declared case passed, none failed or skipped */
   passed: boolean;
   /** why not, in the words the builder and the human read; absent when passed */
   problem?: string;
+  /** the routing kind of the failure; absent when passed */
+  kind?: ProofKind;
   failures: TestFailure[];
 }
 
@@ -295,11 +304,11 @@ export function proveLocked(report: TestReport | undefined, rel: string, lock: N
   const failed = cases.filter((c) => c.status === "failed");
   const skipped = cases.filter((c) => c.status === "skipped");
   const failures = (report?.failures ?? []).filter((f) => failed.some((c) => f.name === c.name || f.name.endsWith(`.${c.name}`)));
-  if (!report) return { passed: false, problem: `the project's test command left no report pb can read, so nothing proves ${label} ran`, failures };
-  if (failed.length) return { passed: false, problem: `${failed.length} of its cases failed:\n${failureLines(failures.length ? failures : failed.map((c) => ({ name: c.name, message: "failed" }))).join("\n")}`, failures };
-  if (skipped.length) return { passed: false, problem: `${skipped.length} of its cases were skipped (${skipped.map((c) => c.name).slice(0, 5).join(", ")}): a locked case must run`, failures };
+  if (!report) return { passed: false, kind: "not-run", problem: `the project's test command left no report pb can read, so nothing proves ${label} ran`, failures };
+  if (failed.length) return { passed: false, kind: "failed", problem: `${failed.length} of its cases failed:\n${failureLines(failures.length ? failures : failed.map((c) => ({ name: c.name, message: "failed" }))).join("\n")}`, failures };
+  if (skipped.length) return { passed: false, kind: "skipped", problem: `${skipped.length} of its cases were skipped (${skipped.map((c) => c.name).slice(0, 5).join(", ")}): a locked case must run`, failures };
   if (lock.runner === "cargo" ? passed !== lock.cases : passed < lock.cases)
-    return { passed: false, problem: `the project's test command reported ${passed} passed case${passed === 1 ? "" : "s"} of the ${lock.cases} it declares${passed ? "" : ": it did not run it at all"} — a locked test must run whole in the project's own suite`, failures };
+    return { passed: false, kind: "not-run", problem: `the project's test command reported ${passed} passed case${passed === 1 ? "" : "s"} of the ${lock.cases} it declares${passed ? "" : ": it did not run it at all"} — a locked test must run whole in the project's own suite`, failures };
   return { passed: true, failures };
 }
 

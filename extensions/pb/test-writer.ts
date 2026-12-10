@@ -26,7 +26,7 @@ import { workingSandbox } from "./sandbox.ts";
 import { workspaceSiblings } from "./session.ts";
 import { stackCommands } from "./stack.ts";
 import { TRY_GUARD_ENV, TRY_GUARD_EXTENSION, type TryGuardSettings, trySandboxRoots } from "./try-guard.ts";
-import { parseShownPath, projectRepo } from "./workspace.ts";
+import { type Repo, parseShownPath, projectRepo } from "./workspace.ts";
 
 const REVIEW_TOOLS = fileURLToPath(new URL("./review-tools.ts", import.meta.url));
 /** Steps for writing `behaviours` tests, compiling and running each until it fails for the right reason: one behaviour needs a fraction of the room eight do, so the budget scales instead of always granting the most. */
@@ -97,14 +97,17 @@ export async function writeTests(o: {
   fixtures: { path: string; content: string }[];
   /** The previous attempt's tests, seeded into the copy so a retry revises the broken ones instead of rewriting every test from zero. */
   seed?: { path: string; content: string }[];
+  /** Repositories the lock names that `workspace` config doesn't: copied and listed like the configured siblings, so a test written in one runs against its real source. */
+  repos?: Repo[];
   signal?: AbortSignal;
   sessionDir: string;
   onUpdate?: (r: AgentToolResult<undefined>) => void;
 }): Promise<WriterResult> {
   const { ctx, config } = o;
-  const repos = [projectRepo(ctx.cwd), ...workspaceSiblings(ctx.cwd)];
+  const known = new Set([projectRepo(ctx.cwd), ...workspaceSiblings(ctx.cwd)].map((r) => r.name));
+  const repos = [projectRepo(ctx.cwd), ...workspaceSiblings(ctx.cwd), ...(o.repos ?? []).filter((r) => !known.has(r.name))];
   const settings: TryGuardSettings = { commandSec: config.commandTimeoutSec, runSec: config.tryTimeoutSec, protect: repos.map((r) => r.root) };
-  const copy = await privateWorkspace(ctx.cwd, o.signal);
+  const copy = await privateWorkspace(ctx.cwd, o.signal, repos);
   try {
     for (const f of [...o.fixtures, ...(o.seed ?? [])]) {
       const at = parseShownPath(ctx.cwd, f.path);

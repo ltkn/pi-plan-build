@@ -1,7 +1,7 @@
 /**
  * The referee: a fresh, read-only run that rules on the pending lock-change requests, so a repair to how a locked
- * test runs doesn't stop the human. It sees the brief, each locked test and its diff — never the builder's
- * conversation — and rules each "repair" (only how the test runs changes; every check stays, with the same expected
+ * test runs doesn't stop the human. It sees the brief, each request's diff and pb's case/assertion counts — never
+ * the builder's conversation, and the locked test whole only if it goes to read it — and rules each "repair" (only how the test runs changes; every check stays, with the same expected
  * outcome) or "contract". Only a repair is granted without the human; a contract change, a silence, or a change that
  * mechanically removes a case or an assertion goes to the human. For a contract change it also writes the human's
  * question — the decision in one sentence and what each answer does — so the human decides rather than reads.
@@ -85,7 +85,16 @@ export async function runReferee(o: {
     cwd: o.cwd,
     role: "referee",
     systemPrompt: REFEREE_SYSTEM,
-    brief: refereeBrief({ brief: o.brief, requests: o.cases.map((c) => ({ id: c.id, path: c.path, locked: c.locked, diff: textDiff(c.locked, c.proposed), reason: c.reason })) }),
+    brief: refereeBrief({
+      brief: o.brief,
+      requests: o.cases.map((c) => ({
+        id: c.id,
+        path: c.path,
+        counts: `${countTestCases(c.locked)} → ${countTestCases(c.proposed)} cases, ${countAssertions(c.locked)} → ${countAssertions(c.proposed)} assertions`,
+        diff: textDiff(c.locked, c.proposed),
+        reason: c.reason,
+      })),
+    }),
     prompt: REFEREE_PROMPT,
     tools: ["read", "grep", "find", "ls", REFEREE_TOOL],
     extensions: [REVIEW_TOOLS],

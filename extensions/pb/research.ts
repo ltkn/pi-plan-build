@@ -10,7 +10,7 @@ import { type Dialog, type RunResult, recordFreshRun, runFresh } from "./runner.
 import { Type } from "./schema.ts";
 import { workingSandbox } from "./sandbox.ts";
 import { TRY_GUARD_ENV, TRY_GUARD_EXTENSION, type TryGuardSettings, trySandboxRoots } from "./try-guard.ts";
-import { git, linkInstalls, projectRepo, split0, tryGit } from "./workspace.ts";
+import { type Repo, git, linkInstalls, projectRepo, split0, tryGit } from "./workspace.ts";
 import { pbToolRenderers, workspaceSiblings } from "./session.ts";
 
 /** No streamed token, no event and no command running for this long: the model server is hung, not slow. */
@@ -179,11 +179,13 @@ export async function copyRepositoryFiles(root: string, copy: string, name: stri
  * copy keeps an experiment's writes out of the workspace, but it is not a sandbox: the guard asks before a change
  * outside the copy (the linked install included), and absolute paths still reach the real files.
  */
-export async function privateWorkspace(cwd: string, signal?: AbortSignal): Promise<{ root: string; project: string }> {
+export async function privateWorkspace(cwd: string, signal?: AbortSignal, repos?: Repo[]): Promise<{ root: string; project: string }> {
   const root = await fs.promises.mkdtemp(path.join(os.tmpdir(), "pb-try-"));
-  const repos = [projectRepo(cwd), ...workspaceSiblings(cwd)];
+  // The repositories to copy, project first; the configured siblings by default. A caller that knows more
+  // (a lock naming a sibling `workspace` doesn't) passes its own list rather than copying a tree it won't judge.
+  const all = repos ?? [projectRepo(cwd), ...workspaceSiblings(cwd)];
   try {
-    for (const repo of repos) {
+    for (const repo of all) {
       if (signal?.aborted) throw new Error(ABORTED);
       const real = fs.realpathSync(repo.root);
       // Distinct destinations: a sibling may legitimately be named `app`, like the project's own folder.

@@ -11,7 +11,7 @@ import { setNotifySink } from "../extensions/pb/notify.ts";
 import { sandboxCommand } from "../extensions/pb/shell-rules.ts";
 import tryGuard, { REFUSE, RUN, RUN_WITH_LOGINS, TRY_GUARD_ENV, TRY_GUARD_EXTENSION, trySandboxRoots, tryWritableRoots } from "../extensions/pb/try-guard.ts";
 import { workingSandbox } from "../extensions/pb/sandbox.ts";
-import { realLanding, tempRoots, writableIn } from "../extensions/pb/workspace.ts";
+import { projectRepo, realLanding, siblingRepo, tempRoots, writableIn } from "../extensions/pb/workspace.ts";
 import { setup, sh, withoutSandbox } from "./harness.mts";
 import { tempDir } from "./temp.mts";
 
@@ -81,6 +81,18 @@ test("try: a sibling named app does not collide with the project's scratch folde
   try {
     assert.ok(fs.existsSync(path.join(copy.root, "project", "f")));
     assert.ok(fs.existsSync(path.join(copy.root, "sibling-app", "f")));
+  } finally {
+    await fs.promises.rm(copy.root, { recursive: true, force: true });
+  }
+});
+
+test("try: a caller's named repositories are copied like configured siblings", async () => {
+  const t = setup({ sibling: true });
+  // No workspace config names ../web: only the caller's list puts it in the copy.
+  const copy = await privateWorkspace(t.repo, undefined, [projectRepo(t.repo), siblingRepo(t.repo, "../web")!]);
+  try {
+    assert.ok(fs.existsSync(path.join(copy.root, "project", "src/order.mjs")));
+    assert.ok(fs.existsSync(path.join(copy.root, "sibling-web", "src/view.mjs")), "the named sibling's files are in the copy, under its sibling-<name> folder");
   } finally {
     await fs.promises.rm(copy.root, { recursive: true, force: true });
   }

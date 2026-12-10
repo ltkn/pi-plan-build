@@ -160,7 +160,7 @@ const REVISE_RULES = `pb_revise takes:
 export const reviserSection = (extra: string | undefined, temp: string, sandboxed: boolean): string => `${reviserRole(temp, sandboxed)}\n\n${REVISE_RULES}${extraBlock(extra)}`;
 
 /** The revision's first message: what bothers the human, and the change as it stands. */
-export function revisePrompt(o: { what: string; lock: Lock; brief: string; state: string; changed: string[]; findings: Finding[] }): string {
+export function revisePrompt(o: { what: string; lock: Lock; brief: string; state: string; changed: string[]; findings: Finding[]; gate?: string }): string {
   // The severest ten findings in full (what the revision discussion turns on); the rest as an index into findings.json.
   const bySeverity = [...o.findings].sort((a, b) => PRIORITY_RANK[a.priority] - PRIORITY_RANK[b.priority] || a.id - b.id);
   const findingsShown = bySeverity.slice(0, 10);
@@ -193,6 +193,7 @@ export function revisePrompt(o: { what: string; lock: Lock; brief: string; state
           ...(findingsRest.length ? ["", ...findingsRest.map(findingLine), "", `Full text of the rest: .pi/pb/changes/${o.lock.name}/findings.json.`] : []),
         ]
       : ["(none)"]),
+    ...(o.gate ? ["", "## The gate (its last run)", "", o.gate] : []),
     "",
     "How to investigate:",
     INVESTIGATION,
@@ -291,6 +292,9 @@ const findingBlock = (f: Finding): string =>
 /** One finding as a single line: the index a long list is read by; the full text is in the change's findings.json. */
 const findingLine = (f: Finding): string => `${f.id}. [${f.priority} ${f.kind}]${f.file ? ` ${safeLine(f.file)}${f.line ? `:${f.line}` : ""}` : ""} — ${safeLine(f.title).slice(0, 120)}`;
 
+/** Findings shown whole to a reviewer checking them, the same ten a builder is sent in one pass (report.ts); the rest by id and title. */
+const FINDINGS_IN_FULL = 10;
+
 const PRIORITY_RANK = { P0: 0, P1: 1, P2: 2 } as const;
 
 const findingsList = (findings: Finding[], rest: number, forWhat: string): string =>
@@ -320,7 +324,20 @@ const lockedList = (lock: Lock, runs: Record<string, string> = {}) => {
   return lines.join("\n");
 };
 
-export function builderPrompt(o: { lock: Lock; brief: string; runs?: Record<string, string>; temp?: string; sandboxed?: boolean; lastGate?: string; findings?: Finding[]; rest?: number; others?: Finding[]; built?: boolean; direction?: string; fixPass?: { progress?: { before: number; after: number } }; extra?: string }): string {
+/** How the builder works, in its first prompt and again after a compaction loses the first: one wording, so the two never drift. */
+const builderWorkRules = (o: { temp?: string; sandboxed?: boolean }): string[] => [
+  "- Read the Pointers, then the tests; reuse what the codebase already has, and follow the engineering standards in AGENTS.md. A broad question about the codebase goes to pb_explore, an experiment whose output this session doesn't need (library behaviour, a benchmark) to pb_try; each starts from nothing, so give it what you know. This session stays lean.",
+  o.sandboxed
+    ? `- ${o.temp !== undefined && safeLine(o.temp) === o.temp ? `Write scratch files under ${o.temp}. ` : ""}Your shell runs in a sandbox: it can write the change's repositories${o.temp !== undefined ? ", the temp directory" : ""} and build tools' caches, never a locked file, an installed package (\`node_modules\`), a repository's \`.git\`, pb's state (\`.pi/\`) or another repository (a write there fails with "Operation not permitted"). pb asks the human before a command that reaches beyond this machine, uses their logins or installs a package; when refused, don't look for another way: name it at pb_done.`
+    : `- Your shell runs freely inside the change's repositories. pb asks the human before a command that writes to a locked file, an installed package (\`node_modules\`), a repository's \`.git\`, pb's state (\`.pi/\`), another repository or a system beyond this machine, or that installs a package; when refused, don't look for another way: name it at pb_done. ${scratchHint(o.temp, "the human")}`,
+  "- Make the locked tests pass, and keep the project's own build, tests and lint green. Add your own tests where the change needs more than the acceptance tests prove.",
+  "- Edit an existing file with `edit`: pb refuses a `write` that rewrites an existing file of more than 200 lines.",
+  "- A locked test you believe is wrong: call pb_lock_change with the test, the edits it needs (as with `edit`) and why, then carry on with the rest. pb decides it when you call pb_done: a fresh referee grants a repair to how the test runs (a path, an import, a setup step) as long as every check stays, and a change to what it checks goes to the human. Never work around a locked test.",
+  "- Don't ask questions: take the sensible reading, and name what you assumed when you call pb_done.",
+  "- pb_done is how the whole suite runs: pb formats, builds, runs the locked tests, the project's tests, lint, analyzers and its own checks, and sends every failure back at once. A red gate is an ordinary step, not a mistake to avoid; its attempt limit is only there to stop a build that loops. So call pb_done as soon as you believe the change works, and don't run the full suite yourself first: that only runs it twice. Run a single test yourself when you need its output while you work on it.",
+];
+
+export function builderPrompt(o: { lock: Lock; brief: string; runs?: Record<string, string>; temp?: string; sandboxed?: boolean; lastGate?: string; findings?: Finding[]; rest?: number; others?: Finding[]; built?: boolean; direction?: string; fixPass?: { progress?: { before: number; after: number } }; extra?: string; changed?: string[]; pendingRequests?: { path: string; reason: string }[]; assumed?: string[] }): string {
   // The change is named on its own line, not in the tag: the instruction that starts a build reads the same
   // whether it is the first pass or one the human sent back.
   const pass = (o.findings ?? []).length
@@ -368,19 +385,19 @@ export function builderPrompt(o: { lock: Lock; brief: string; runs?: Record<stri
     safeBlock(o.brief).trim(),
     "",
     lockedList(o.lock, o.runs),
+    ...(o.changed?.length ? ["", `Changed so far in this change:\n${o.changed.map((f) => `- ${safeLine(f)}`).join("\n")}`] : []),
+    ...(o.pendingRequests?.length
+      ? [
+          "",
+          `Lock-change requests waiting to be decided at your next pb_done — until then the locked tests stand exactly as locked, so don't work around them or assume an answer:\n${o.pendingRequests.map((r) => `- ${safeLine(r.path)} — ${safeLine(r.reason).slice(0, 200)}`).join("\n")}`,
+        ]
+      : []),
     ...(pass ? ["", pass] : []),
     ...(others ? ["", others] : []),
     "",
     "How to work:",
-    "- Read the Pointers, then the tests; reuse what the codebase already has, and follow the engineering standards in AGENTS.md. A broad question about the codebase goes to pb_explore, an experiment whose output this session doesn't need (library behaviour, a benchmark) to pb_try; each starts from nothing, so give it what you know. This session stays lean.",
-    o.sandboxed
-      ? `- ${o.temp !== undefined && safeLine(o.temp) === o.temp ? `Write scratch files under ${o.temp}. ` : ""}Your shell runs in a sandbox: it can write the change's repositories${o.temp !== undefined ? ", the temp directory" : ""} and build tools' caches, never a locked file, an installed package (\`node_modules\`), a repository's \`.git\`, pb's state (\`.pi/\`) or another repository (a write there fails with "Operation not permitted"). pb asks the human before a command that reaches beyond this machine, uses their logins or installs a package; when refused, don't look for another way: name it at pb_done.`
-      : `- Your shell runs freely inside the change's repositories. pb asks the human before a command that writes to a locked file, an installed package (\`node_modules\`), a repository's \`.git\`, pb's state (\`.pi/\`), another repository or a system beyond this machine, or that installs a package; when refused, don't look for another way: name it at pb_done. ${scratchHint(o.temp, "the human")}`,
-    "- Make the locked tests pass, and keep the project's own build, tests and lint green. Add your own tests where the change needs more than the acceptance tests prove.",
-    "- Edit an existing file with `edit`: pb refuses a `write` that rewrites an existing file of more than 200 lines.",
-    "- A locked test you believe is wrong: call pb_lock_change with the test, the edits it needs (as with `edit`) and why, then carry on with the rest. pb decides it when you call pb_done: a fresh referee grants a repair to how the test runs (a path, an import, a setup step) as long as every check stays, and a change to what it checks goes to the human. Never work around a locked test.",
-    "- Don't ask questions: take the sensible reading, and name what you assumed when you call pb_done.",
-    "- pb_done is how the whole suite runs: pb formats, builds, runs the locked tests, the project's tests, lint, analyzers and its own checks, and sends every failure back at once. A red gate is an ordinary step, not a mistake to avoid; its attempt limit is only there to stop a build that loops. So call pb_done as soon as you believe the change works, and don't run the full suite yourself first: that only runs it twice. Run a single test yourself when you need its output while you work on it.",
+    ...builderWorkRules(o),
+    ...(o.assumed?.length ? ["", `Assumed in earlier passes — stay consistent with these unless the brief or a finding says otherwise:\n${o.assumed.map((a) => `- ${safeLine(a)}`).join("\n")}`] : []),
     ...(o.lastGate ? ["", `The last gate, from before this session:\n${o.lastGate}`] : []),
     ...(o.extra?.trim() ? [extraBlock(o.extra)] : []),
   ].join("\n");
@@ -403,11 +420,14 @@ export function compactionSummary(o: {
   runs?: Record<string, string>;
   changed: string[];
   lastGate?: string;
-  pendingRequests: string[];
+  pendingRequests: { path: string; reason: string }[];
   stage: BuildStage;
   findings?: Finding[];
   rest?: number;
   direction?: string;
+  assumed?: string[];
+  temp?: string;
+  sandboxed?: boolean;
 }): string {
   const findings = o.findings ?? [];
   return [
@@ -421,13 +441,23 @@ export function compactionSummary(o: {
     "",
     o.stage === "fixing" && findings.length ? `${stageLine(o.stage, findings, o.rest ?? 0)}\n\n${FIX_INSTRUCTION}` : stageLine(o.stage, findings, o.rest ?? 0),
     ...(o.direction ? ["", `The human's direction for this pass: ${safeLine(o.direction)}`] : []),
-    ...(o.pendingRequests.length ? ["", `Lock-change requests waiting for the human: ${o.pendingRequests.join(", ")}.`] : []),
+    ...(o.assumed?.length ? ["", `Assumed in earlier passes — stay consistent with these unless the brief or a finding says otherwise:\n${o.assumed.map((a) => `- ${safeLine(a)}`).join("\n")}`] : []),
+    ...(o.pendingRequests.length
+      ? ["", `Lock-change requests waiting to be decided at your next pb_done — until then the locked tests stand exactly as locked:\n${o.pendingRequests.map((r) => `- ${safeLine(r.path)} — ${safeLine(r.reason).slice(0, 200)}`).join("\n")}`]
+      : []),
+    "",
+    "How to work:",
+    ...builderWorkRules(o),
     "",
     "Carry on, and call pb_done when it's done.",
   ].join("\n");
 }
 
 /* ==================================== review ==================================== */
+
+/** How a reviewer spends its steps: per call, not per turn — the same rule the trier is taught. */
+const REVIEW_READING =
+  "Batch independent reads and greps into one turn, and read around a hunk by its line numbers (offset/limit) instead of whole files.";
 
 export const REVIEWER_SYSTEM = `You are an ADVERSARIAL REVIEWER in a fresh context: you never saw this change being built. Your job is to find what is wrong that the tests don't show. The acceptance tests are proven by pb (the brief lists them, with the gate's result): don't re-judge whether they pass.
 
@@ -440,7 +470,7 @@ Look for:
 - what the brief lists under "Not covered by tests";
 - design that doesn't fit the codebase, and the engineering standards in AGENTS.md.
 
-Read the code yourself with read, grep, find and ls; you have no shell. Cite file:line. First read the project's AGENTS.md standards (a headings index is appended to your instructions): findings are judged against them.
+Read the code yourself with read, grep, find and ls; you have no shell. Cite file:line. ${REVIEW_READING} Findings are judged against the project standards excerpted in your instructions; when none is excerpted, read the standards section in full (the headings index appended tells you where it is). Read further sections only when a finding turns on them.
 
 Priorities: P0 is data loss, a security hole, or a change that cannot work; P1 a real bug or a broken contract users will hit; P2 a weakness worth fixing. Nothing below P2: no style, no nits.
 
@@ -485,7 +515,7 @@ Judge the fix diff, not the whole change: read the lines it touched, then whatev
 
 Report as new problems only what the fixes themselves introduced, at P0 or P1: a caller left behind when a rule moved, a guard that was moved rather than fixed, a path the fix newly opens, a copy of a rule the fix changed in one place only. Nothing else: no P2, no style, no nit, no finding from before, and nothing you were not given.
 
-Read the code yourself with read, grep, find and ls; you have no shell. Cite file:line.
+Read the code yourself with read, grep, find and ls; you have no shell. Cite file:line. ${REVIEW_READING}
 
 Report once with report_follow_up: one result per finding you were given — its id, whether it is fixed, and one line why — and \`findings\` holding only new P0/P1 problems the fixes introduced, empty when there are none. Then stop.`;
 
@@ -511,7 +541,13 @@ export function followUpBrief(o: {
     "",
     "## The findings you are checking (report one result for each id)",
     "",
-    o.findings.length ? o.findings.map(findingBlock).join("\n") : "(none: report only what the fixes broke)",
+    o.findings.length
+      ? [
+          ...o.findings.slice(0, FINDINGS_IN_FULL).map(findingBlock),
+          ...o.findings.slice(FINDINGS_IN_FULL).map(findingLine),
+          ...(o.findings.length > FINDINGS_IN_FULL ? [`(${o.findings.length - FINDINGS_IN_FULL} more checked findings by id and title only — every id still gets a result)`] : []),
+        ].join("\n")
+      : "(none: report only what the fixes broke)",
     "",
     "## The gate, after the fixes",
     o.gate,
@@ -534,13 +570,13 @@ A change is a REPAIR when it changes only how the test runs — a path, an impor
 
 It is a CONTRACT change in every other case: an expected value or message changed, an assertion removed, loosened or made conditional, a case dropped or no longer reached, an input changed so a check passes trivially, a behaviour the brief asks for no longer checked, or a new behaviour required. When in doubt, it is a contract change: the human decides those.
 
-The builder's reason is a claim, not evidence: rule on the diff and the brief. Read the code with read, grep, find and ls only when the diff can't be judged without it.
+The builder's reason is a claim, not evidence: rule on the diff and the brief. The locked test itself is not attached — pb's counts are — so read it at its path, with read, grep, find and ls, only when the diff can't be judged without it.
 
 Every contract change becomes a question to the human, and you write it. The human was not in the build and decides in seconds, so the question is the decision, not the evidence: one plain sentence naming the conflict ("The brief says a retry keeps the original timestamp; the locked test expects a new one. Which is right?"), then what granting does and what refusing does, each in one line about the behaviour, never about files. Requests that share one cause are one question. The evidence is shown to the human separately.
 
 Report once with report_ruling: a ruling for every request, and a question for every contract change. Then stop.`;
 
-export function refereeBrief(o: { brief: string; requests: { id: number; path: string; locked: string; diff: string; reason: string }[] }): string {
+export function refereeBrief(o: { brief: string; requests: { id: number; path: string; counts: string; diff: string; reason: string }[] }): string {
   return [
     "## Brief",
     safeBlock(o.brief).trim(),
@@ -548,10 +584,7 @@ export function refereeBrief(o: { brief: string; requests: { id: number; path: s
       "",
       `## Request ${r.id}: ${safeLine(r.path)}`,
       "",
-      "### The locked test",
-      "```",
-      r.locked,
-      "```",
+      `pb's counts for the locked test and the proposal: ${safeLine(r.counts)}`,
       "",
       "### The change the builder asks for",
       "```diff",

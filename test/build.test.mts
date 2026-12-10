@@ -9,6 +9,7 @@ import { afterEach, test } from "node:test";
 import { type Finding, type Lock, TEXT_LIMITS, markLiveSession, forgetLiveSession, sha256 } from "../extensions/pb/change.ts";
 import { CANCEL_IMPLEMENTATION, LOCK, ORDER_TEST, planAndLock, setup, sh, type ToolResult, withoutSandbox } from "./harness.mts";
 import { anotherPass } from "../extensions/pb/build.ts";
+import { followUpBrief } from "../extensions/pb/prompts.ts";
 import { gateWorkspaceRoot } from "../extensions/pb/gate-workspace.ts";
 import { mechanicallyWeakens, readRulings } from "../extensions/pb/referee.ts";
 
@@ -233,7 +234,7 @@ const REPAIRED_TEST = ASSERTING_TEST.replace('import { cancel } from "../src/ord
 const WEAKENED_TEST = ASSERTING_TEST.replace('assert.throws(() => cancel({ status: "SHIPPED" }));\n', "");
 
 /** A build whose builder asks to change the locked test, then makes the change pass. */
-async function requestChange(o: { content: string; ui?: boolean; select?: string[]; referee?: string }) {
+async function requestChange(o: { content: string; ui?: boolean; select?: (string | undefined)[]; referee?: string }) {
   process.env.MOCK_REVIEW = "[]";
   if (o.referee === undefined) delete process.env.MOCK_REFEREE;
   else process.env.MOCK_REFEREE = o.referee;
@@ -262,8 +263,30 @@ test("referee: a repair to how a locked test runs is granted without stopping th
   assert.equal(t.state("order-cancel", "gate.json").last.ok, true, "the new hash holds at the gate");
   assert.match(t.lastPost(), /Changed without you — pb's referee judged this a repair to how a locked test runs, not to what it checks: acceptance\/order\.mjs \(only how the module is imported/);
   assert.match(t.lastPost(), /1 request to change a locked test \(1 granted, 1 by the referee\)/);
-  assert.match(refereeBrief ?? "", /## Request 1: acceptance\/order\.mjs\n\n### The locked test[\s\S]*assert\.throws[\s\S]*### The change the builder asks for\n```diff\n@@[\s\S]*### The builder's reason \(a claim to check, not evidence\)\ntrust me/, "the brief, the locked test, the diff — and the reason as a claim");
+  assert.match(refereeBrief ?? "", /## Request 1: acceptance\/order\.mjs\n\npb's counts for the locked test and the proposal: 0 → 0 cases, 3 → 3 assertions\n\n### The change the builder asks for\n```diff\n@@[\s\S]*### The builder's reason \(a claim to check, not evidence\)\ntrust me/, "the brief, the diff and pb's counts — and the reason as a claim");
+  assert.doesNotMatch(refereeBrief ?? "", /### The locked test/, "the locked file whole is not embedded: the referee reads it on demand");
   assert.doesNotMatch(refereeBrief ?? "", /\[pb:build\]/, "never the builder's conversation");
+});
+
+test("follow-up brief: the first ten findings in full, the rest by id and title", () => {
+  const findings = Array.from({ length: 12 }, (_, i) => ({
+    id: i + 1, priority: "P1" as const, kind: "bug" as const, file: "src/order.mjs", line: i + 1,
+    title: `finding ${i + 1} title`, detail: `finding ${i + 1} detail`, status: "open" as const,
+  }));
+  const brief = followUpBrief({ title: "t", brief: "b", findings, gate: "Gate: GREEN", fixDiff: "+ x", changedFiles: [], steps: 20 });
+  assert.match(brief, /finding 10 detail/, "the tenth finding is still shown whole");
+  assert.doesNotMatch(brief, /finding 11 detail/, "past the cap, only the one-line form");
+  assert.match(brief, /11\. \[P1 bug\] src\/order\.mjs:11 — finding 11 title/);
+  assert.match(brief, /\(2 more checked findings by id and title only — every id still gets a result\)/);
+});
+
+test("referee: dismissing the lock-change dialog (Esc) leaves the request pending, not refused", async () => {
+  const { t, request } = await requestChange({ content: REPAIRED_TEST, select: [undefined] });
+  assert.equal(t.selectTitles.length, 1, "the question was shown");
+  assert.equal(request.status, "pending", "Esc is no answer: only an explicit Refuse settles the request against the builder");
+  assert.equal(request.decidedBy, undefined, "and nobody decided it");
+  assert.equal(t.read("acceptance/order.mjs"), ASSERTING_TEST, "the locked test stands as agreed");
+  assert.match(t.lastPost(), /Lock-change requests nobody decided \(no UI\)/, "the pending request is named in the report, to be asked again");
 });
 
 test("referee: a change to the contract, a silence, or a test that loses a check goes to the human, who is told why", async () => {
@@ -1113,7 +1136,8 @@ test("status: a build paused by the follow-up review says so and names /pb:build
   await t.run("status");
   assert.match(t.lastPost(), /pb · order-cancel\*\* — reviewed · CHANGES NEEDED/);
   assert.match(t.lastPost(), /^Gate: GREEN/m);
-  assert.match(t.lastPost(), /Findings: 1 \(1 open\)/);
+  assert.match(t.lastPost(), /Findings: 1 \(1 open\):/);
+  assert.match(t.lastPost(), /- 1\. \[P1 bug\] src\/order\.mjs:2 — a cancelled order can be cancelled again/, "status names the open finding itself, not just its count");
   assert.match(t.lastPost(), /Next: \/pb:build \[direction\] for one more pass, \/pb:plan <what bothers you> to rethink it first, \/pb:undo puts it back, or \/pb:commit anyway — e\.g\. \/pb:build fix 1 and 3, leave 2\./, "with one generic example of what to type");
 });
 
@@ -1265,6 +1289,29 @@ test("build: the review found the tree green, but another session took the build
   assert.equal(fs.existsSync(path.join(t.repo, ".pi/pb/changes/order-cancel/findings.json")), false, "a verdict from a session that no longer owns the build is not a verdict");
 });
 
+test("build: editing the tree while the reviewer works records no verdict for the gate's tree", async () => {
+  process.env.MOCK_REVIEW = "[]";
+  process.env.MOCK_REVIEW_HOLD_MS = "1500";
+  const t = setup();
+  let doneText = "";
+  await planAndLock(t, async (text, tool) => {
+    if (!text.startsWith("[pb:build")) return;
+    await tool("write", { path: "src/order.mjs", content: CANCEL_IMPLEMENTATION });
+    const reviewing = tool("pb_done", {});
+    await until(() => reviews(t) > 0);
+    // The human, in another window: the tree moves under a reviewer whose diff was the gate's snapshot.
+    t.write("src/order.mjs", `${CANCEL_IMPLEMENTATION}// a human edit while the review ran\n`);
+    doneText = (await reviewing).text;
+  });
+  delete process.env.MOCK_REVIEW_HOLD_MS;
+  assert.match(doneText, /recorded no verdict and order-cancel still owes a full review/);
+  const review = t.state("order-cancel", "findings.json");
+  assert.equal(review.verdict, "NO VERDICT", "a verdict over drifted bytes would stand for a tree the gate never judged");
+  assert.deepEqual(review.reviewedSnapshots, {}, "and no baseline moved");
+  assert.match(t.lastPost(), /the tree changed while the reviewer was working/, "and the human is told why");
+  assert.equal(t.state("order-cancel", "gate.json").last.ok, true, "the green gate itself stands");
+});
+
 test("build: the compaction summary says which stage the fix pass is at and lists the open findings", async () => {
   process.env.MOCK_REVIEW = JSON.stringify([FINDING, NICE_TO_HAVE]);
   const t = setup();
@@ -1281,6 +1328,8 @@ test("build: the compaction summary says which stage the fix pass is at and list
   assert.match(compacted, /Fix each one the cleanest way, even when that means refactoring code the change touches[\s\S]*For a bug, add a regression test/, "the summary says what to do with them, not only that they exist");
   assert.doesNotMatch(compacted, /nothing checks who cancelled/, "the summary lists what this pass owes, not what the human reads");
   assert.match(compacted, /Gate: GREEN/);
+  assert.match(compacted, /How to work:\n- Read the Pointers[\s\S]*don't run the full suite yourself first/, "and the working rules survive the compaction, not only the findings");
+  assert.match(compacted, /Edit an existing file with `edit`: pb refuses a `write` that rewrites an existing file of more than 200 lines/);
 });
 
 test("build: the guard judges the path Pi will write: ~ opens a home, @ is stripped, and the rules already there do the rest", async () => {

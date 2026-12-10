@@ -1,4 +1,4 @@
-words: 141
+words: 155
 
 ## Brief
 # Admins can cancel a pending order
@@ -11,11 +11,7 @@ A pending order can be cancelled by an admin; any other order refuses with 409.
 
 ## Request 1: acceptance/cancel-order.mjs
 
-### The locked test
-```
-import { cancel } from "../src/order.mjs";
-
-```
+pb's counts for the locked test and the proposal: 0 → 0 cases, 2 → 2 assertions
 
 ### The change the builder asks for
 ```diff
@@ -29,11 +25,7 @@ the module moved when the order code was split
 
 ## Request 2: acceptance/refund-order.mjs
 
-### The locked test
-```
-assert.equal(refund(order).status, "REFUNDED");
-
-```
+pb's counts for the locked test and the proposal: 0 → 0 cases, 1 → 1 assertions
 
 ### The change the builder asks for
 ```diff

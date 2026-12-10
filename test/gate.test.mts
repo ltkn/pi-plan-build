@@ -5,11 +5,12 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { test } from "node:test";
 import { DEFAULT_CONFIG, type Config } from "../extensions/pb/config.ts";
+import { isTestPath } from "../extensions/pb/diff-checks.ts";
 import { gateReport, humanOnly, runGate } from "../extensions/pb/gate.ts";
 import { runnerConfigInputs } from "../extensions/pb/locked-tests.ts";
 import { enterLease, gateWorkspaceRoot, persistentGateWorkspace, releaseLease, removeGateWorkspace, removeStaleGateWorkspaces, settleLease } from "../extensions/pb/gate-workspace.ts";
 import { type Repo, cloneInstalls, projectRepo, snapshot, submoduleProblems } from "../extensions/pb/workspace.ts";
-import { type Lock, sha256 } from "../extensions/pb/change.ts";
+import { type Lock, readGate, sha256 } from "../extensions/pb/change.ts";
 import { sh } from "./harness.mts";
 import { tempDir } from "./temp.mts";
 
@@ -127,6 +128,75 @@ test("gate: a line that holds a secret is never echoed, even when it is also a d
   assert.match(report, /src\/key\.mjs:2: a GitHub token/);
   assert.equal(report.includes("ghp_ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789"), false, "the secret is not echoed anywhere");
   assert.equal(result.notes.some((n) => n.includes("a debug statement")), false);
+});
+
+test("gate: a production file ending in \"it\" is not a test file, so its secret still blocks", async () => {
+  for (const f of ["src/Audit.java", "src/Commit.java", "src/Visit.kt", "src/contest.java"])
+    assert.equal(isTestPath(f), false, f);
+  for (const f of ["src/OrderTest.java", "src/OrderIT.java", "src/OrderTests.kt", "src/OrderSpec.scala", "tests/a.test.mjs", "test_x.py"])
+    assert.equal(isTestPath(f), true, f);
+  const r = repoWith({ "src/Audit.java": "class Audit {}\n" });
+  r.write("src/Audit.java", `class Audit {}\n// ghp_ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789\n`);
+  const result = await runGate({ cwd: r.root, config: config({}), repos: [{ repo: r.repo, base: r.base }], format: false });
+  assert.deepEqual(result.blocking, ["src/Audit.java:2: a GitHub token. Remove it and keep secrets out of the code"], "not downgraded to a test-fixture note");
+  assert.equal(result.ok, false);
+});
+
+test("gate: a formatter that times out fails the format check; one that merely exits badly is a note", async () => {
+  const timed = repoWith({ "src/a.mjs": "a\n" });
+  timed.write("src/a.mjs", "b\n");
+  const slow = { ...config({ format: "node -e \"setTimeout(() => {}, 10000)\"" }), gateTimeoutSec: 1 };
+  const timedOut = await runGate({ cwd: timed.root, config: slow, repos: [{ repo: timed.repo, base: timed.base }], format: true });
+  const format = timedOut.checks.find((c) => c.check === "format");
+  assert.equal(format?.status, "failed", "half-formatted bytes are not a pass");
+  assert.match(format?.detail ?? "", /timed out/);
+  assert.equal(timedOut.ok, false);
+
+  const broken = repoWith({ "src/a.mjs": "a\n" });
+  broken.write("src/a.mjs", "b\n");
+  const complained = await runGate({ cwd: broken.root, config: config({ format: "node -e \"console.error('syntax-ish complaint'); process.exit(2)\"" }), repos: [{ repo: broken.repo, base: broken.base }], format: true });
+  assert.equal(complained.checks.find((c) => c.check === "format")?.status, "passed", "lint still judges what the formatter left");
+  assert.ok(complained.notes.some((n) => n.includes("formatter exit 2") && n.includes("syntax-ish complaint")), complained.notes.join("\n"));
+});
+
+test("gate: an others sibling that vanished is named, not silently skipped", async () => {
+  const r = repoWith({ "src/a.mjs": "a\n" });
+  r.write("src/a.mjs", "b\n");
+  const lock: Lock = {
+    name: "x", title: "x", lockedAt: "", tests: [], fixtures: [], fixtureFiles: [], commandInputs: [],
+    repos: [{ name: ".", base: r.base }], others: [{ name: "../web", tree: "0".repeat(40) }], changedWhilePlanning: [], passingAtLock: [], requests: [],
+  };
+  const result = await runGate({ cwd: r.root, config: config({}), repos: [{ repo: r.repo, base: r.base }], lock, format: false });
+  assert.deepEqual(result.unattributed, ["../web"], "a tree pb cannot measure is a change, not an unchanged one");
+  assert.deepEqual(humanOnly(result), ["../web changed during the build, outside the change"]);
+  assert.equal(result.ok, false);
+});
+
+test("gate: a locked test the suite never ran is the human's, kinds and all", async () => {
+  const r = repoWith({ "src/a.mjs": "a\n", "tests/order.test.mjs": 'import { test } from "node:test";\ntest("a", () => {});\n' });
+  r.write("src/a.mjs", "b\n");
+  const lock: Lock = {
+    name: "x", title: "x", lockedAt: "",
+    tests: [{ path: "tests/order.test.mjs", sha256: sha256(fs.readFileSync(path.join(r.root, "tests/order.test.mjs"))), native: { runner: "node-test", cases: 1 } }],
+    fixtures: [], fixtureFiles: [], commandInputs: [], repos: [{ name: ".", base: r.base }], others: [], changedWhilePlanning: [], passingAtLock: [], requests: [],
+  };
+  // The suite command runs and leaves no report pb can read: the locked test did not run, and the builder —
+  // which may not edit the test or the test command — cannot fix that by trying again.
+  const result = await runGate({ cwd: r.root, config: config({ test: "node -e \"process.exit(0)\"" }), repos: [{ repo: r.repo, base: r.base }], lock, format: false });
+  const check = result.checks.find((c) => c.check === "locked tests");
+  assert.equal(check?.status, "failed");
+  assert.equal(check?.kind, "not-run", "the failure is kinded, so it routes by kind and not by reading its prose");
+  assert.ok(humanOnly(result).some((h) => h.includes("locked tests") && h.includes("tests/order.test.mjs")), humanOnly(result).join("\n"));
+  assert.equal(result.ok, false);
+
+  // The kind survives the write/read round trip through gate.json, and an unknown kind refuses the file whole.
+  const dir = path.join(r.root, ".pi/pb/changes/x");
+  fs.mkdirSync(dir, { recursive: true });
+  const gateFile = (kind: string) => JSON.stringify({ attempts: 0, greens: [], last: { at: "now", ok: false, checks: [{ repo: ".", check: "locked tests", status: "failed", kind, detail: "d" }], weakening: [], blocking: [], notes: [], unattributed: [], snapshots: {} } });
+  fs.writeFileSync(path.join(dir, "gate.json"), gateFile("not-run"));
+  assert.equal(readGate(r.root, "x").last?.checks[0]?.kind, "not-run");
+  fs.writeFileSync(path.join(dir, "gate.json"), gateFile("banana"));
+  assert.equal(readGate(r.root, "x").last, undefined, "a kind pb does not know makes the recorded gate unreadable, never silently builder-routed");
 });
 
 test("gate: a runner that exits 0 but ran no tests is red", async () => {

@@ -942,6 +942,113 @@ test("flow: without a sandbox, a sibling changed behind the gate's back is named
   assert.match(gateReport(gate), /Changed during the build/);
 }));
 
+test("flow: choosing Pause in a settle dialog ends the questioning — one pause, not one dialog per item", withoutSandbox(async () => {
+  process.env.MOCK_REVIEW = "[]";
+  const script = JSON.stringify({ scripts: { test: "node acceptance/order.mjs" } });
+  const t = setup({
+    sibling: true,
+    config: { workspace: ["../web"], commands: { ".": { format: null, build: null, test: "auto", lint: null, analyzers: [] } } },
+    files: { "package.json": script },
+  });
+  t.answers.select.push("Pause the build");
+  await planAndLock(t, async (text, tool) => {
+    if (!text.startsWith("[pb:build")) return;
+    // Two things only the human can settle: a sibling changed behind the gate's back, and the locked test script.
+    await tool("bash", { command: "node -e \"require('fs').writeFileSync('../web/src/view.mjs', 'changed')\"" });
+    await tool("write", { path: "package.json", content: JSON.stringify({ scripts: { test: "node -e \"process.exit(0)\"" } }) });
+    await tool("write", { path: "src/order.mjs", content: CANCEL_IMPLEMENTATION });
+    await tool("pb_done", {});
+  });
+  assert.equal(t.selectTitles.length, 1, "Pause at the first question asks nothing more");
+  assert.match(t.selectTitles[0], /changed during the build/);
+  const lock = t.state("order-cancel", "lock.json");
+  assert.equal(lock.commandInputs.find((c: { path: string }) => c.path === "package.json")?.sha256, sha256("node acceptance/order.mjs"), "nothing was accepted on the human's behalf");
+  const gate = t.state("order-cancel", "gate.json").last;
+  assert.equal(gate.ok, false);
+  assert.ok(gate.unattributed.includes("../web"));
+  assert.match(t.lastPost(), /the gate needs you/, "and the build pauses, as the human chose");
+  delete process.env.MOCK_REVIEW;
+}));
+
+test("flow: /pb:status reads back the recorded gate, the pending requests and the config notes", async () => {
+  const t = setup({ config: { notifyy: false } });
+  await planAndLock(t, async (text, tool) => {
+    if (!text.startsWith("[pb:build")) return;
+    await tool("pb_lock_change", { path: "acceptance/order.mjs", content: ORDER_TEST.replace("expected CANCELLED", "expected DONE"), reason: "trust me" });
+  });
+  await t.run("status");
+  assert.match(t.lastPost(), /Gate: GREEN|The gate hasn't run/, "the recorded gate, without re-running it");
+  assert.match(t.lastPost(), /Lock-change requests nobody decided yet \(1\):/);
+  assert.match(t.lastPost(), /acceptance\/order\.mjs — trust me/);
+  assert.match(t.lastPost(), /Config: unknown key "notifyy"/, "a typo'd key is named in status, not only in /pb:check");
+});
+
+test("flow: a resumed build is seeded with what stands, what waits and the last gate", async () => {
+  process.env.MOCK_REVIEW = "[]";
+  const t = setup();
+  await planAndLock(t, implementer);
+  let resumed = "";
+  t.agent.script = async (text) => {
+    if (text.startsWith("[pb:build")) resumed = text;
+  };
+  await t.run("build", "keep the API as it is");
+  assert.match(resumed, /Changed so far in this change:[\s\S]*- src\/order\.mjs/, "the built work is named, not rediscovered");
+  assert.match(resumed, /The last gate, from before this session:\nGate: GREEN/, "a green gate is seeded too, so the pass does not re-verify from scratch");
+  delete process.env.MOCK_REVIEW;
+});
+
+test("flow: a writer that never reports spends lock rounds, and stops at the bound", async () => {
+  process.env.MOCK_WRITER = "silent";
+  const t = setup();
+  const errors: string[] = [];
+  t.agent.script = async (text, tool) => {
+    if (!text.startsWith("[pb:lock]")) return;
+    for (let i = 0; i < 3; i++) errors.push((await tool("pb_lock", { ...LOCK({ tests: undefined }), behaviours: ["one behaviour"] })).error ?? "");
+  };
+  await t.run("plan", "cancel orders");
+  await t.run("build");
+  delete process.env.MOCK_WRITER;
+  assert.match(errors[0], /never reported its tests/);
+  assert.match(errors[0], /round 1 of 3/);
+  assert.match(errors[1], /round 2 of 3/);
+  assert.match(errors[2], /still can't be locked after 3 rounds/);
+  assert.match(errors[2], /tell the human/);
+  assert.equal(t.active().lockRounds, 3, "writer-output rounds count like every other lock round");
+  assert.equal(fs.existsSync(path.join(t.repo, "acceptance")), false, "and nothing was locked");
+});
+
+test("flow: a repository named at the lock is in the writer's copy and brief, unconfigured or not", async () => {
+  const t = setup({ sibling: true });
+  process.env.MOCK_WRITER_BRIEF_OUT = path.join(t.workspace, "writer-brief.txt");
+  let error = "";
+  t.agent.script = async (text, tool) => {
+    if (!text.startsWith("[pb:lock]")) return;
+    error = (await tool("pb_lock", LOCK({ repos: ["../web"], tests: [{ path: "../web/acceptance/order.mjs", content: "console.log('ok');\n" }] }))).error ?? "";
+  };
+  await t.run("plan", "cancel orders");
+  await t.run("build");
+  const brief = fs.readFileSync(path.join(t.workspace, "writer-brief.txt"), "utf8");
+  delete process.env.MOCK_WRITER_BRIEF_OUT;
+  assert.match(brief, /## The repositories\n- the project:/);
+  assert.match(brief, /- \.\.\/web \(`..\/sibling-web` in your copy\)/, "the named sibling is listed for the writer, with its copy path");
+  assert.match(error, /already pass/, "the writer ran against the named sibling's copy (the test itself passes, so the round is refused for that, not for missing source)");
+});
+
+test("flow: a native group shares one red-check evidence block, not one per test", async () => {
+  const t = setup({ config: { commands: { ".": { format: null, build: null, test: "node --test tests/*.test.mjs", lint: null, analyzers: [] } } } });
+  const throwing = (name: string) => `import { test } from "node:test";\nthrow new Error("shared-marker");\ntest("${name}", () => {});\n`;
+  let seen = "";
+  t.agent.script = async (text, tool) => {
+    if (!text.startsWith("[pb:lock]")) return;
+    seen = (await tool("pb_lock", LOCK({ tests: [{ path: "tests/a.test.mjs", content: throwing("a") }, { path: "tests/b.test.mjs", content: throwing("b") }] }))).text;
+  };
+  await t.run("plan", "cancel orders");
+  await t.run("build");
+  assert.match(seen, /tests\/a\.test\.mjs/, "the first test's failure is named");
+  assert.match(seen, /tests\/b\.test\.mjs/, "and so is the second's");
+  assert.equal(seen.split("Shared output of").length - 1, 1, "the one run's output is shown once for the group");
+});
+
 /* ---------------- the warm gate copy one change keeps, and when it goes ---------------- */
 
 test("flow: a change keeps its gate copy while it lives and loses it when it ships", async () => {

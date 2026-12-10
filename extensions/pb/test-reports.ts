@@ -461,6 +461,9 @@ export function parseVitestJson(json: string, root: string): TestReport {
  * `test x ... ok` cannot add a case. `-q` prints no names, so it reports nothing.
  */
 export function parseCargoTest(output: string): TestReport {
+  // Colour (`CARGO_TERM_COLOR=always`, a `.cargo/config`) prefixes its lines with escapes the anchored
+  // patterns below would never match, leaving a passing suite with no attribution at all.
+  output = output.replace(/\u001b(?:\[[0-9;?]*[ -/]*[@-~]|\][^\u0007\u001b]*(?:\u0007|\u001b\\)|\([A-Za-z])/g, "");
   const report: TestReport = { passed: [], failures: [], cases: [] };
   let target: string | undefined;
   let expected: number | undefined;

@@ -47,7 +47,7 @@ function detectTest(root: string): string | null {
   if (packageScript(root, "test")) return "npm test --silent";
   // Not `-q`: the case names are the report pb proves locked tests from, and `--no-fail-fast` runs every test
   // binary even after one fails, so a locked test after a failing one still reports.
-  if (has("Cargo.toml")) return "cargo test --no-fail-fast";
+  if (has("Cargo.toml")) return "CARGO_TERM_COLOR=never cargo test --no-fail-fast";
   if (has("go.mod")) return "go test ./...";
   if (has("pyproject.toml") || has("pytest.ini") || has("setup.cfg")) return "pytest -q";
   return null;

@@ -373,13 +373,17 @@ const isCheckStatus = (v: unknown): v is CheckOutcome["status"] => v === "passed
 const decodeFailure = (x: unknown): TestFailure | undefined =>
   isRecord(x) && isString(x.name) && isString(x.message) && (x.at === undefined || isString(x.at)) ? { name: x.name, message: x.message, ...(isString(x.at) ? { at: x.at } : {}) } : undefined;
 
+const PROOF_KINDS: readonly NonNullable<CheckOutcome["kind"]>[] = ["failed", "skipped", "not-run"];
+const isProofKind = (v: unknown): v is NonNullable<CheckOutcome["kind"]> => isString(v) && (PROOF_KINDS as readonly string[]).includes(v);
+
 const decodeCheck = (x: unknown): CheckOutcome | undefined => {
   if (!isRecord(x) || !isRepoName(x.repo) || !isCheckName(x.check) || !isCheckStatus(x.status)) return undefined;
   if (x.command !== undefined && !isString(x.command)) return undefined;
   if (x.detail !== undefined && !isString(x.detail)) return undefined;
+  if (x.kind !== undefined && !isProofKind(x.kind)) return undefined;
   const failures = x.failures === undefined ? undefined : arrayOf(x.failures, decodeFailure);
   if (x.failures !== undefined && failures === undefined) return undefined;
-  return { repo: x.repo, check: x.check, status: x.status, ...(isString(x.command) ? { command: x.command } : {}), ...(isString(x.detail) ? { detail: x.detail } : {}), ...(failures ? { failures } : {}) };
+  return { repo: x.repo, check: x.check, status: x.status, ...(isString(x.command) ? { command: x.command } : {}), ...(isString(x.detail) ? { detail: x.detail } : {}), ...(isProofKind(x.kind) ? { kind: x.kind } : {}), ...(failures ? { failures } : {}) };
 };
 
 const decodeGateResult = (x: unknown): GateResult | undefined => {

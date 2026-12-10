@@ -12,7 +12,7 @@ import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import { fileURLToPath } from "node:url";
-import { safeLine } from "./markdown.ts";
+import { safeBlock, safeLine } from "./markdown.ts";
 
 export const PROJECT = ".";
 
@@ -295,8 +295,11 @@ const CONTEXT_INDEX_HEADING_CHARS = 120;
  * file whole; the index tells the role what sections exist and it reads the ones it needs (read's offset/limit)
  * instead of every fresh run re-paying the file on every turn. Empty when the repository has neither file.
  */
+/** The repository's context file (`AGENTS.md`, else `CLAUDE.md`), when it has one. */
+const contextFile = (cwd: string): string | undefined => ["AGENTS.md", "CLAUDE.md"].map((name) => path.join(cwd, name)).find((f) => fs.existsSync(f));
+
 export function projectContextIndex(cwd: string): string {
-  const file = ["AGENTS.md", "CLAUDE.md"].map((name) => path.join(cwd, name)).find((f) => fs.existsSync(f));
+  const file = contextFile(cwd);
   if (!file) return "";
   let lines: string[];
   try {
@@ -308,6 +311,65 @@ export function projectContextIndex(cwd: string): string {
   const shown = headings.slice(0, CONTEXT_INDEX_HEADINGS).map((h) => `- ${h.slice(0, CONTEXT_INDEX_HEADING_CHARS)}`);
   const more = headings.length > shown.length ? `\n- …and ${headings.length - shown.length} more headings` : "";
   return `Project context: ${path.basename(file)} (${lines.length} lines) is in this repository.${shown.length ? `\nIts headings:\n${shown.join("\n")}${more}` : ""}\nRead the sections you need with read (offset/limit) rather than the whole file.`;
+}
+
+/** Headings whose section states how code must be written, and so what a reviewer judges findings against. */
+const STANDARDS_HEADING = /standards|conventions|code style|how we work|development rules/i;
+/**
+ * Past this, an excerpt is the file wearing a heading: not injected, and the role reads the section itself
+ * through the index instead — completeness kept, only the free ride gone.
+ */
+const STANDARDS_EXCERPT_MAX_CHARS = 64_000;
+
+/**
+ * The context file's standards sections, whole: every section whose heading names the standards, from its
+ * heading to the next heading of the same or higher level, nested matches included in their parent's range
+ * rather than repeated. Complete by construction — the boundary is the author's heading, never a character
+ * cut that could drop the rule a finding turns on. Empty when there is no such section, or it is past the
+ * sanity bound above.
+ */
+export function projectStandardsExcerpt(cwd: string): string {
+  const file = contextFile(cwd);
+  if (!file) return "";
+  let lines: string[];
+  try {
+    lines = fs.readFileSync(file, "utf8").split("\n");
+  } catch {
+    return "";
+  }
+  const headingAt = (line: string): { level: number; text: string } | undefined => {
+    const m = /^(#{1,6})\s+(.*)$/.exec(line.trim());
+    return m ? { level: m[1].length, text: m[2] } : undefined;
+  };
+  const ranges: [number, number][] = [];
+  let coveredUntil = -1;
+  let inFence = false;
+  for (let i = 0; i < lines.length; i++) {
+    if (/^\s*(```|~~~)/.test(lines[i])) {
+      inFence = !inFence;
+      continue;
+    }
+    if (inFence || i < coveredUntil) continue;
+    const heading = headingAt(lines[i]);
+    if (!heading || !STANDARDS_HEADING.test(heading.text)) continue;
+    let end = lines.length;
+    let fence = false;
+    for (let j = i + 1; j < lines.length; j++) {
+      if (/^\s*(```|~~~)/.test(lines[j])) fence = !fence;
+      if (fence) continue;
+      const next = headingAt(lines[j]);
+      if (next && next.level <= heading.level) {
+        end = j;
+        break;
+      }
+    }
+    ranges.push([i, end]);
+    coveredUntil = end;
+  }
+  if (!ranges.length) return "";
+  const excerpt = safeBlock(ranges.map(([from, to]) => lines.slice(from, to).join("\n")).join("\n\n"));
+  if (excerpt.length > STANDARDS_EXCERPT_MAX_CHARS) return "";
+  return `Project standards (complete, from ${path.basename(file)}):\n\n${excerpt}`;
 }
 
 /** The spaces Pi's tools turn into an ASCII space before resolving a path. */

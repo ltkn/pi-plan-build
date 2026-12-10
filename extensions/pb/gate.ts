@@ -17,7 +17,7 @@ import { safeBlock, safeLine } from "./markdown.ts";
 import { lockedTestCommand } from "./test-spec.ts";
 import { type Sandbox, sandboxCommand, shellQuote } from "./shell-rules.ts";
 import { stackCommands } from "./stack.ts";
-import { commandInputText, proveLocked } from "./locked-tests.ts";
+import { type ProofKind, commandInputText, proveLocked } from "./locked-tests.ts";
 import { type ReportedCase, type TestFailure, type TestReport, type TestRunner, expectsReport, failureLines, testsFailed, withReport } from "./test-reports.ts";
 import { type Repo, absolutePath, changedFiles, parseShownPath, relOfShown, repoByName, repoOfShown, shownPath, snapshot, submoduleProblems, treesUnchanged, treeId } from "./workspace.ts";
 
@@ -30,6 +30,8 @@ export interface CheckOutcome {
   status: "passed" | "failed" | "not configured" | "skipped";
   detail?: string;
   failures?: TestFailure[];
+  /** a locked test's proof failure kind, when it is one: what routes it to the builder or to the human */
+  kind?: ProofKind;
 }
 
 export interface GateResult {
@@ -155,6 +157,11 @@ export function humanOnly(r: GateResult): string[] {
   return [
     ...r.unattributed.map((name) => `${name} changed during the build, outside the change`),
     ...r.checks.filter((c) => c.status === "failed" && (c.check === "lock" || c.check === "contract fixtures")).map((c) => `${repoLabel(c.repo)}${c.check}: ${c.detail ?? "failed"}`),
+    // A locked test that was skipped or never ran under a readable report is not the builder's to fix: it may
+    // not edit the test or the runner config that deselected it, so retrying would only spend its attempts.
+    ...r.checks
+      .filter((c) => c.status === "failed" && c.check === "locked tests" && (c.kind === "skipped" || c.kind === "not-run"))
+      .map((c) => `${repoLabel(c.repo)}${c.check}: ${c.detail ?? "failed"}`),
   ];
 }
 
@@ -206,9 +213,16 @@ export async function runGate(input: GateInput): Promise<GateResult> {
       if (!commands.length) checks.push({ repo: repo.name, check: "format", status: "not configured" });
       for (const command of commands) {
         progress("formatting");
-        // A formatter's own complaint isn't the change's failure: lint judges what's left.
-        await runCommand(shellCommand(command), repo.root, { timeoutSec, signal });
-        checks.push({ repo: repo.name, check: "format", command, status: "passed" });
+        const r = await runCommand(shellCommand(command), repo.root, { timeoutSec, signal });
+        // A formatter's own complaint isn't the change's failure: lint judges what's left. But a formatter
+        // that timed out or was stopped may have left the tree half-formatted with nothing downstream to
+        // catch it, so that — not an exit code — is a failed check.
+        if (r.timedOut || r.aborted) {
+          checks.push({ repo: repo.name, check: "format", command, status: "failed", detail: `${outcomeOf(r)}: the files may be only partly formatted\n${outputSummary(r.output, 1000)}` });
+        } else {
+          checks.push({ repo: repo.name, check: "format", command, status: "passed" });
+          if (!r.ok && r.output.trim()) result.notes.push(safeLine(`${repo.name === "." ? "" : `${repo.name}: `}formatter exit ${r.exitCode}: lint judges what it left. ${outputSummary(r.output, 400)}`));
+        }
       }
     }
 
@@ -251,8 +265,9 @@ export async function runGate(input: GateInput): Promise<GateResult> {
       if (inChange.has(other.name)) continue;
       const repo = repoByName(cwd, other.name);
       const tree = repo ? treeId(repo) : undefined;
-      if (tree === undefined) continue;
-      if (tree !== other.tree) result.unattributed.push(other.name);
+      // A sibling that vanished (or stopped being a repository) changed too: skipping it would let the
+      // gate go green over a tree it never measured.
+      if (tree === undefined || tree !== other.tree) result.unattributed.push(other.name);
     }
   }
 
@@ -317,8 +332,8 @@ export async function runGate(input: GateInput): Promise<GateResult> {
         // A locked test in the project's own framework is proven by the suite that just ran, never by a run of its
         // own: its cases must be in that report, all passed — so it also runs in the project's normal build.
         for (const file of lockedTestsIn(lock, p.repo.name).filter((t) => t.native)) {
-          const proof = stack.test ? proveLocked(suiteReport, relOfShown(file.path), file.native!, file.path) : { passed: false, problem: "this repository has no test command to run it", failures: [] };
-          checks.push({ repo: p.repo.name, check: "locked tests", ...(stack.test ? { command: stack.test } : {}), status: proof.passed ? "passed" : "failed", ...(proof.passed ? {} : { detail: `${safeLine(file.path)}: ${proof.problem}`, ...(proof.failures.length ? { failures: proof.failures } : {}) }) });
+          const proof = stack.test ? proveLocked(suiteReport, relOfShown(file.path), file.native!, file.path) : { passed: false, kind: "not-run" as const, problem: "this repository has no test command to run it", failures: [] };
+          checks.push({ repo: p.repo.name, check: "locked tests", ...(stack.test ? { command: stack.test } : {}), status: proof.passed ? "passed" : "failed", ...(proof.passed ? {} : { detail: `${safeLine(file.path)}: ${proof.problem}`, ...(proof.kind ? { kind: proof.kind } : {}), ...(proof.failures.length ? { failures: proof.failures } : {}) }) });
         }
         await run("lint", stack.lint ? shellCommand(stack.lint) : null);
       }

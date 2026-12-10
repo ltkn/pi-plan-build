@@ -130,7 +130,7 @@ though each side's own tests pass.
 | `maxAttempts` | 3 | red gates in a row that get no further before the build pauses (one that reaches later checks or has fewer problems is progress) |
 | `commandTimeoutSec` · `gateTimeoutSec` | 1800 · 1800 | one shell command, one gate command (0 = no limit) |
 | `maxResearchSteps` | 40 | the tool calls one `pb_explore` or `pb_try` run may make; at the limit it answers with what it has |
-| `maxReviewSteps` | 60 | the tool calls one review may make; when they run out pb tells the reviewer to report, then stops it. A follow-up review gets its own smaller budget for a smaller question |
+| `maxReviewSteps` | 60 | the most tool calls one review may make: a review's budget scales with its subject up to this (a full review per file read and per file whose diff was cut, a follow-up per finding checked); when they run out pb tells the reviewer to report, then stops it |
 | `exploreTimeoutSec` · `tryTimeoutSec` | 0 · 3600 | a wall clock on one `pb_explore` / `pb_try` run, covering the scratch copy (0 = none) |
 | `reviewer` · `planner` · `explorer` | `{}` | `{ "model": "provider/id", "thinking": "high" }` per role (`explorer`: `pb_explore` and `pb_try`) |
 | `extra` | `{}` | your own instructions per role: `plan`, `build`, `review` |
