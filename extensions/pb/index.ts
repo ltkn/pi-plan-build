@@ -27,7 +27,7 @@
  *   the terminal title and alt+n · workspace.ts every git operation · change.ts the change's state on disk
  */
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
-import { registerBuild } from "./build.ts";
+import { forgetBuilderUsage, registerBuild } from "./build.ts";
 import { registerCommit } from "./commit.ts";
 import { forgetLiveSession, markLiveSession, readActive } from "./change.ts";
 import { registerFooter } from "./footer.ts";
@@ -88,6 +88,7 @@ export default function pb(pi: ExtensionAPI) {
       forgetDispatch(session);
       forgetLockRequest(session);
       forgetSeededTests(session);
+      forgetBuilderUsage(session);
       forgetLiveSession(session);
     }
     dropPrivateIndexes();

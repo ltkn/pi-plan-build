@@ -4,7 +4,8 @@
  * it receives each instruction and calls tools, as a model would. Like Pi: tool_call hooks run before a tool
  * and may block it; built-in write/edit/bash really act; a command dispatched with expandPromptTemplates runs
  * once the run that sent it has settled; a replaced session's pi and ctx throw if used again.
- * The fresh reviewer is test/mock-pi.mjs (PI_PB_PI_COMMAND), told what to report through MOCK_REVIEW.
+ * The fresh runs are test/mock-pi.mjs (PI_PB_PI_COMMAND, the shell roles) and test/fake-sdk.mjs
+ * (PI_PB_SDK_MODULE, the read-only SDK roles), told what to report through MOCK_REVIEW and friends.
  */
 import { setSandboxSwitchedOff } from "../extensions/pb/sandbox.ts";
 import { execSync } from "node:child_process";
@@ -16,6 +17,7 @@ import { tempDir } from "./temp.mts";
 
 const here = path.dirname(new URL(import.meta.url).pathname);
 process.env.PI_PB_PI_COMMAND = path.join(here, "mock-pi.mjs");
+process.env.PI_PB_SDK_MODULE = path.join(here, "fake-sdk.mjs");
 process.env.PI_CODING_AGENT_DIR = tempDir("pb-agent-dir-");
 const { default: pb } = await import("../extensions/pb/index.ts");
 
@@ -109,6 +111,8 @@ export function setup(o: { config?: Record<string, unknown>; sibling?: boolean; 
   let turnActive = false;
   /** What `ctx.getContextUsage()` reports, as a test sets it; unset reads as unknown, as Pi's does post-compaction. */
   let contextUsage: { tokens: number | null; contextWindow: number } | undefined;
+  /** The session entries `ctx.sessionManager.getEntries()` reports, as a test seeds them (the builder's own spend, build.ts). */
+  const sessionEntries: unknown[] = [];
   /** Every `ctx.compact()` pb triggered, with the instructions it carried. */
   const compactions: { customInstructions?: string }[] = [];
 
@@ -257,7 +261,19 @@ export function setup(o: { config?: Record<string, unknown>; sibling?: boolean; 
         return withUI;
       },
       model: { provider: "p", id: "m" },
-      modelRegistry: { find: () => undefined },
+      modelRegistry: {
+        find: () => undefined,
+        // The referee's classifier fast path (referee.ts): a classifier exists only when a test sets
+        // MOCK_CLASSIFY_PROBABILITY, and answers that probability for the all-repairs question.
+        getAvailableOfType: async () => (process.env.MOCK_CLASSIFY_PROBABILITY ? [{ provider: "mock", id: "classifier" }] : []),
+        classify: async () => ({
+          stopReason: "stop",
+          provider: "mock",
+          model: "classifier",
+          answers: { allRepairs: { type: "bool", probability: Number(process.env.MOCK_CLASSIFY_PROBABILITY ?? 0) } },
+          timestamp: 0,
+        }),
+      },
       signal: undefined,
       isIdle: () => !turnActive,
       getContextUsage: () =>
@@ -267,7 +283,7 @@ export function setup(o: { config?: Record<string, unknown>; sibling?: boolean; 
       compact: (o: { customInstructions?: string }) => {
         compactions.push(o);
       },
-      sessionManager: { getSessionFile: () => file, getSessionName: () => undefined },
+      sessionManager: { getSessionFile: () => file, getSessionName: () => undefined, getEntries: () => [...sessionEntries] },
       ui: {
         notify: (m: string) => notes.push(m),
         setStatus: (key: string, text: string | undefined) => (statuses[key] = text),
@@ -353,6 +369,7 @@ export function setup(o: { config?: Record<string, unknown>; sibling?: boolean; 
     workingMessages,
     messageRenderers,
     answers,
+    sessionEntries,
     agent,
     run,
     settle,

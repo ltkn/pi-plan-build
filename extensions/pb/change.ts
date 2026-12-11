@@ -55,9 +55,9 @@ export interface LockChangeRequest {
   content: string;
   status: "pending" | "granted" | "refused";
   at: string;
-  /** who decided it: the human, or the referee for a repair that leaves what the test checks as it was */
-  decidedBy?: "human" | "referee";
-  /** the referee's reason, when it ruled */
+  /** who decided it: the human, or the referee (or pb's classifier, referee.ts) for a repair that leaves what the test checks as it was */
+  decidedBy?: "human" | "referee" | "classifier";
+  /** the ruling's reason, when one ruled */
   ruling?: string;
   /** sha256 of brief + locked hash + this proposal, when the referee last ruled on exactly that: an unchanged request is not re-ruled */
   ruledKey?: string;
@@ -308,7 +308,7 @@ const decodeRequest = (x: unknown): LockChangeRequest | undefined => {
   if (x.content.length > TEXT_LIMITS.lockedFile || hasHiddenControl(x.content)) return undefined;
   const status = x.status;
   if (status !== "pending" && status !== "granted" && status !== "refused") return undefined;
-  if (x.decidedBy !== undefined && x.decidedBy !== "human" && x.decidedBy !== "referee") return undefined;
+  if (x.decidedBy !== undefined && x.decidedBy !== "human" && x.decidedBy !== "referee" && x.decidedBy !== "classifier") return undefined;
   if (x.ruling !== undefined && !(isString(x.ruling) && x.ruling.length <= TEXT_LIMITS.refereeWhy && !hasHiddenControl(x.ruling))) return undefined;
   if (x.ruledKey !== undefined && !(isString(x.ruledKey) && /^[0-9a-f]{64}$/.test(x.ruledKey))) return undefined;
   return { id: x.id, path: x.path, reason: x.reason, content: x.content, status, at: x.at, ...(x.decidedBy ? { decidedBy: x.decidedBy } : {}), ...(isString(x.ruling) ? { ruling: x.ruling } : {}), ...(isString(x.ruledKey) ? { ruledKey: x.ruledKey } : {}) };

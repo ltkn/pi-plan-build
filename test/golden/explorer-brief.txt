@@ -1,4 +1,4 @@
-words: 87
+words: 108
 
 # Question
 
@@ -7,6 +7,12 @@ where are orders cancelled?
 # What is being worked on
 
 order-cancel
+
+## Start here
+
+pb already located these from what you were given; read them first instead of searching broadly:
+
+- src/order/cancel.ts:12
 
 Budget: read at most ~20 files. pb stops you after 40 tool calls, so answer before that: if the question needs more, answer what you have and say which sub-question to split off.
 

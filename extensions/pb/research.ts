@@ -6,6 +6,7 @@ import { askConfirm, askSelect } from "./ask.ts";
 import { STATE_DIR, readActive } from "./change.ts";
 import { readConfig } from "./config.ts";
 import { EXPLORER_SYSTEM, explorerBrief, trierFinalTurn, trierSystem, tryBrief } from "./prompts.ts";
+import { copyPointers, pointersIn } from "./pointers.ts";
 import { type Dialog, type RunResult, recordFreshRun, runFresh } from "./runner.ts";
 import { Type } from "./schema.ts";
 import { workingSandbox } from "./sandbox.ts";
@@ -284,7 +285,8 @@ export function registerResearch(pi: ExtensionAPI) {
         cwd: ctx.cwd,
         role: "explorer",
         systemPrompt: EXPLORER_SYSTEM,
-        brief: explorerBrief(params.question, config.maxResearchSteps, context(ctx.cwd)),
+        brief: explorerBrief(params.question, config.maxResearchSteps, context(ctx.cwd), pointersIn(ctx.cwd, [params.question])),
+        transport: "sdk",
         prompt: "Answer the question in the attached file.",
         tools: ["read", "grep", "find", "ls"],
         model: modelOf(ctx, config.explorer.model),
@@ -342,7 +344,7 @@ export function registerResearch(pi: ExtensionAPI) {
           role: "trier",
           // The same sandbox the guard will find in the trier's process: the prompt says what its shell can write.
           systemPrompt: trierSystem(os.tmpdir(), workingSandbox(trySandboxRoots(copy.project), settings.protect) !== undefined),
-          brief: tryBrief(params.goal, limits, config.maxResearchSteps, context(ctx.cwd)),
+          brief: tryBrief(params.goal, limits, config.maxResearchSteps, context(ctx.cwd), copyPointers(pointersIn(ctx.cwd, [params.goal]))),
           prompt: "Settle the goal below.",
           tools: ["read", "grep", "find", "ls", "write", "edit", "bash"],
           extensions: [TRY_GUARD_EXTENSION],

@@ -102,11 +102,13 @@ test("review: the reviewer gets read tools and report_findings, never a shell, a
   process.env.MOCK_ARGS_OUT = path.join(t.workspace, "args.txt");
   process.env.MOCK_BRIEF_OUT = path.join(t.workspace, "brief.txt");
   await planAndLock(t, build());
-  const args = fs.readFileSync(process.env.MOCK_ARGS_OUT, "utf8").split("\n");
-  assert.equal(args[args.indexOf("--tools") + 1], "read,grep,find,ls,report_findings");
-  assert.ok(args.includes("--no-extensions"));
+  const args = JSON.parse(fs.readFileSync(process.env.MOCK_ARGS_OUT, "utf8")) as { tools: string[]; customTools: string[]; loader: Record<string, unknown> };
+  assert.deepEqual(args.tools, ["read", "grep", "find", "ls", "report_findings"], "read tools and its report tool, never a shell");
+  assert.deepEqual(args.customTools, ["report_findings"], "the report tool reaches the SDK session as a custom tool");
+  assert.equal(args.loader.noExtensions, true, "no other extension rides along");
   const brief = fs.readFileSync(process.env.MOCK_BRIEF_OUT, "utf8");
   assert.match(brief, /## Locked acceptance tests \(proven by pb\)\n- acceptance\/order.mjs/);
+  assert.match(brief, /## Start here\n\npb already located these[\s\S]*- acceptance\/order\.mjs/, "the locked test is located for the reviewer before it searches");
   assert.match(brief, /\+  return \{ \.\.\.order, status: "CANCELLED"/);
   assert.match(brief, /Gate: GREEN/);
   assert.match(brief, /Budget: about 30 tool calls\./, "the budget scaled to this change's two files, stated in its brief");
@@ -157,18 +159,20 @@ test("review: nothing uncommitted, nothing to review", async () => {
   assert.match(t.notes.at(-1) ?? "", /Nothing to review/);
 });
 
-test("review: the reviewer is driven over RPC, so pb can speak to it; the explorer needs none of that", async () => {
+test("review: the reviewer runs as an SDK session pb can steer; the explorer needs no report tool", async () => {
   process.env.MOCK_REVIEW = "[]";
   const t = setup();
-  process.env.MOCK_ARGS_OUT = path.join(t.workspace, "reviewer-args.txt");
+  process.env.MOCK_ARGS_OUT = path.join(t.workspace, "reviewer-session.txt");
   await planAndLock(t, build());
-  const args = fs.readFileSync(process.env.MOCK_ARGS_OUT, "utf8").split("\n");
-  assert.equal(args[args.indexOf("--mode") + 1], "rpc", "a budget is worthless without a way to say it is spent");
+  const reviewer = JSON.parse(fs.readFileSync(process.env.MOCK_ARGS_OUT, "utf8")) as { tools: string[]; customTools: string[] };
+  assert.deepEqual(reviewer.customTools, ["report_findings"], "the reviewer is an SDK session carrying its report tool — the steered-budget tests below prove pb can still speak to it");
 
-  process.env.MOCK_ARGS_OUT = path.join(t.workspace, "explorer-args.txt");
+  process.env.MOCK_ARGS_OUT = path.join(t.workspace, "explorer-session.txt");
   const answer = await t.tool("pb_explore", { question: "where is cancel?" });
   assert.match(answer.text, /Answer/);
-  assert.deepEqual(fs.readFileSync(process.env.MOCK_ARGS_OUT, "utf8").split("\n").slice(0, 3), ["--mode", "json", "-p"]);
+  const explorer = JSON.parse(fs.readFileSync(process.env.MOCK_ARGS_OUT, "utf8")) as { tools: string[]; customTools: string[] };
+  assert.deepEqual(explorer.tools, ["read", "grep", "find", "ls"]);
+  assert.deepEqual(explorer.customTools, []);
 });
 
 /* ---------------- the reviewer's steps: a budget it is told about, and steered when it runs out ---------------- */

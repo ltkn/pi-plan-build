@@ -71,7 +71,7 @@ test("flow: the tests are written in a fresh context from the brief and the beha
   const seen: { red?: string } = {};
   t.agent.script = async (text, tool) => {
     if (text.startsWith("[pb:plan]")) t.say("a planning secret: the writer must not see this conversation");
-    if (text.startsWith("[pb:lock]")) seen.red = (await tool("pb_lock", { ...LOCK({ tests: undefined }), behaviours: ["cancelling a pending order through cancel() returns it CANCELLED"], notes: "use the real module" })).text;
+    if (text.startsWith("[pb:lock]")) seen.red = (await tool("pb_lock", { ...LOCK({ tests: undefined }), behaviours: ["cancelling a pending order through cancel() in src/order.mjs returns it CANCELLED"], notes: "use the real module" })).text;
   };
   process.env.MOCK_WRITER_TESTS = JSON.stringify([{ path: "acceptance/order.mjs", content: ORDER_TEST }]);
   const source = t.read("src/order.mjs");
@@ -80,7 +80,8 @@ test("flow: the tests are written in a fresh context from the brief and the beha
   for (const name of ["MOCK_WRITER_BRIEF_OUT", "MOCK_ARGS_OUT", "MOCK_WRITER_NOTE", "MOCK_WRITER_EXTRA", "MOCK_WRITER_TESTS"]) delete process.env[name];
   const brief = fs.readFileSync(path.join(t.workspace, "writer-brief.md"), "utf8");
   assert.match(brief, /## Brief\n# Admins can cancel|## Brief\n## Goal/, "the writer gets the brief");
-  assert.match(brief, /## The behaviours to prove, one test file each\n1\. cancelling a pending order through cancel\(\) returns it CANCELLED/);
+  assert.match(brief, /## The behaviours to prove, one test file each\n1\. cancelling a pending order through cancel\(\) in src\/order\.mjs returns it CANCELLED/);
+  assert.match(brief, /## Start here\n\npb already located these[\s\S]*- src\/order\.mjs\n/, "the file the behaviour names is located for the writer, so it doesn't re-explore to find it");
   assert.match(brief, /## The planner's notes on the last attempt\nuse the real module/);
   assert.match(brief, /- the project: test command/, "and how each repository's tests run");
   assert.doesNotMatch(brief, /planning secret|\[pb:plan\]/, "never the planning conversation");

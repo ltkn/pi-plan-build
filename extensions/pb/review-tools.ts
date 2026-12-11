@@ -1,6 +1,8 @@
 /**
- * Loaded only into pb's fresh reviewer process (`pi -e`): the tools it reports through, so pb reads findings
- * from a tool call instead of parsing prose. The call is what pb reads; the tool only acknowledges it.
+ * The tools pb's fresh runs report through, so pb reads findings from a tool call instead of parsing prose.
+ * The call is what pb reads; the tool only acknowledges it. One definition serves both transports: loaded
+ * as an extension into a spawned `pi` (the test writer), or handed to an SDK session as a custom tool
+ * (the reviewer, the referee — runner.ts).
  *
  * Two tools, because the two reviews answer two different questions, and one run may only answer its own: a
  * full review reports findings, a follow-up review reports one verdict per finding it was given plus anything
@@ -10,7 +12,8 @@
  * Every report terminates the run (`terminate: true`): reporting is a run's last action, so Pi stops after
  * the batch instead of spending another full-context turn on the model's no-op reply.
  */
-import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
+import type { ExtensionAPI, ToolDefinition } from "@earendil-works/pi-coding-agent";
+import type { Static } from "typebox";
 import { TEXT_LIMITS } from "./change.ts";
 import { StringEnum, Type } from "./schema.ts";
 
@@ -80,44 +83,49 @@ export const writtenTestsSchema = Type.Object({
   note: Type.Optional(Type.String({ maxLength: TEXT_LIMITS.requestReason, description: "what the planner must know: a behaviour you couldn't test as written, and why" })),
 });
 
-export default function reviewTools(pi: ExtensionAPI) {
-  pi.registerTool({
+/** Every report tool, as one definition usable as an extension tool or an SDK custom tool. */
+export const reportToolDefinitions: ToolDefinition[] = [
+  {
     name: WRITER_TOOL,
     label: "Report the tests",
     description: "Report once, when every test is written and fails for the behaviour that is missing: the files and the behaviour each proves.",
     parameters: writtenTestsSchema,
-    async execute(_id, params) {
+    async execute(_id, params: Static<typeof writtenTestsSchema>) {
       return { content: [{ type: "text", text: `Reported ${params.tests.length} test file(s).` }], details: undefined, terminate: true };
     },
-  });
-
-  pi.registerTool({
+  },
+  {
     name: REFEREE_TOOL,
     label: "Rule on locked-test changes",
     description: "Rule once on every requested change to a locked test (repair or contract), with the human's question for each contract change.",
     parameters: rulingSchema,
-    async execute(_id, params) {
+    async execute(_id, params: Static<typeof rulingSchema>) {
       return { content: [{ type: "text", text: `Ruled on ${params.rulings.length} request(s), ${params.questions.length} question(s) for the human.` }], details: undefined, terminate: true };
     },
-  });
-
-  pi.registerTool({
+  },
+  {
     name: REPORT_TOOL,
     label: "Report findings",
     description: "Report the review's findings: one call with all of them, an empty list when there are none.",
     parameters: findingsSchema,
-    async execute(_id, params) {
+    async execute(_id, params: Static<typeof findingsSchema>) {
       return { content: [{ type: "text", text: `Recorded ${params.findings.length} finding(s).` }], details: undefined, terminate: true };
     },
-  });
-
-  pi.registerTool({
+  },
+  {
     name: FOLLOW_UP_TOOL,
     label: "Check the fixes",
     description: "Report the follow-up review: one result per finding you were given, plus any new P0/P1 the fixes introduced.",
     parameters: followUpSchema,
-    async execute(_id, params) {
+    async execute(_id, params: Static<typeof followUpSchema>) {
       return { content: [{ type: "text", text: `Checked ${params.results.length} finding(s), ${params.findings.length} new.` }], details: undefined, terminate: true };
     },
-  });
+  },
+];
+
+/** The one report tool a run reports through, as an SDK session's custom tool. */
+export const reportTool = (name: string): ToolDefinition[] => reportToolDefinitions.filter((t) => t.name === name);
+
+export default function reviewTools(pi: ExtensionAPI) {
+  for (const tool of reportToolDefinitions) pi.registerTool(tool);
 }

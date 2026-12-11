@@ -268,6 +268,44 @@ test("referee: a repair to how a locked test runs is granted without stopping th
   assert.doesNotMatch(refereeBrief ?? "", /\[pb:build\]/, "never the builder's conversation");
 });
 
+test("referee: a confident classifier grants a repair without a referee run, and names it; a doubtful one still runs the referee", async () => {
+  process.env.MOCK_CLASSIFY_PROBABILITY = "0.95";
+  try {
+    const sure = await requestChange({ content: REPAIRED_TEST });
+    assert.equal(sure.refereeBrief, undefined, "no referee run was spent");
+    assert.equal(sure.t.selectTitles.length, 0, "nobody was asked");
+    assert.deepEqual([sure.request.status, sure.request.decidedBy], ["granted", "classifier"]);
+    assert.match(sure.request.ruling, /^pb's classifier \(mock\/classifier, 95%\): only how the locked test runs changes/);
+    assert.match(sure.t.lastPost(), /Changed without you — pb's classifier judged this a repair to how a locked test runs/);
+    assert.match(sure.t.lastPost(), /1 request to change a locked test \(1 granted, 1 by pb's classifier\)/);
+
+    process.env.MOCK_CLASSIFY_PROBABILITY = "0.5";
+    const unsure = await requestChange({ content: REPAIRED_TEST, referee: JSON.stringify({ ruling: "repair", why: "only how the module is imported changes; both checks stay" }) });
+    assert.equal(unsure.request.decidedBy, "referee", "below the bar, the referee runs and rules as before");
+    assert.equal(unsure.refereeBrief !== undefined, true, "the referee was briefed");
+  } finally {
+    delete process.env.MOCK_CLASSIFY_PROBABILITY;
+  }
+});
+
+test("pb_done: the builder session's own spend is recorded once, as the denominator of pb's overhead", async () => {
+  process.env.MOCK_REVIEW = "[]";
+  const t = setup();
+  await planAndLock(t, async (text, tool) => {
+    if (!text.startsWith("[pb:build")) return;
+    await tool("write", { path: "src/order.mjs", content: CANCEL_IMPLEMENTATION });
+    t.sessionEntries.push({ type: "message", message: { role: "assistant", usage: { input: 4000, output: 500, cacheRead: 0, cacheWrite: 0, cost: { total: 0.4 } } } });
+    await tool("pb_done", {});
+    await tool("pb_done", {});
+  });
+  delete process.env.MOCK_REVIEW;
+  const entries = fs.readFileSync(path.join(t.repo, ".pi/pb/log.jsonl"), "utf8").trim().split("\n").map((l) => JSON.parse(l)) as { type?: string; role?: string; input?: number }[];
+  const builder = entries.filter((e) => e.type === "run" && e.role === "builder");
+  assert.equal(builder.length, 1, "a replayed pb_done records no second delta");
+  assert.equal(builder[0].input, 4000);
+  assert.match(t.lastPost(), /fresh runs · [\d.]+[Mk]? tokens — more than the builder's own 5k tokens/, "pb's own spend priced against the builder's own — and named when it outweighs it");
+});
+
 test("follow-up brief: the first ten findings in full, the rest by id and title", () => {
   const findings = Array.from({ length: 12 }, (_, i) => ({
     id: i + 1, priority: "P1" as const, kind: "bug" as const, file: "src/order.mjs", line: i + 1,

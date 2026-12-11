@@ -133,8 +133,9 @@ const tokensText = (n: number): string => (n >= 1_000_000 ? `${(n / 1_000_000).t
 /**
  * What a change cost, from pb's own log: how often the human was interrupted and how long they took to answer
  * (a dialog they asked for is not an interruption), where the time went — planning, building, and of the
- * building the gate's runs and the reviews — and what the fresh runs spent in tokens and cost. Counted from
- * the planning that led to this lock; undefined without one.
+ * building the gate's runs and the reviews — what pb's fresh runs spent against the builder's own spend
+ * (the overhead, named when it outweighs the builder), and what the review earned (findings a follow-up
+ * confirmed fixed). Counted from the planning that led to this lock; undefined without one.
  */
 export function costLine(cwd: string, name: string, lock: Lock, nowMs = Date.now()): string | undefined {
   const log = readLog(cwd);
@@ -149,16 +150,27 @@ export function costLine(cwd: string, name: string, lock: Lock, nowMs = Date.now
   const reviews = since.filter((e) => e.type === "review" && e.change === name);
   const answering = asked.reduce((sum, e) => sum + msOf(e), 0);
   const runs = since.filter((e) => e.type === "run");
-  const runTokens = runs.reduce((sum, e) => sum + numOf(e.input) + numOf(e.output) + numOf(e.cacheRead) + numOf(e.cacheWrite), 0);
-  const runCost = runs.reduce((sum, e) => sum + numOf(e.cost), 0);
+  const fresh = runs.filter((e) => e.role !== "builder");
+  const tokensOf = (list: Record<string, unknown>[]): number => list.reduce((sum, e) => sum + numOf(e.input) + numOf(e.output) + numOf(e.cacheRead) + numOf(e.cacheWrite), 0);
+  const runTokens = tokensOf(fresh);
+  const runCost = fresh.reduce((sum, e) => sum + numOf(e.cost), 0);
+  const builderTokens = tokensOf(runs.filter((e) => e.role === "builder"));
+  const caught = (readReview(cwd, name)?.findings ?? []).filter((f) => f.status === "fixed").length;
   const granted = lock.requests.filter((r) => r.status === "granted").length;
   const byReferee = lock.requests.filter((r) => r.status === "granted" && r.decidedBy === "referee").length;
+  const byClassifier = lock.requests.filter((r) => r.status === "granted" && r.decidedBy === "classifier").length;
+  const overhead = builderTokens > 0 && runTokens > builderTokens
+    ? ` — more than the builder's own ${tokensText(builderTokens)} tokens`
+    : builderTokens > 0
+      ? ` (${Math.round((runTokens / builderTokens) * 100)}% on top of the builder)`
+      : "";
   const parts = [
     asked.length ? `you were asked ${asked.length} time${asked.length === 1 ? "" : "s"} (${minutes(answering)} answering)` : "you were asked nothing",
     ...(planned >= 0 ? [`planning ${minutes(logTime(log[locked]) - logTime(log[planned]))}`] : []),
     `building ${minutes(nowMs - logTime(log[locked]))}${gates.length || reviews.length ? `, of which ${[gates.length ? `${gates.length} gate run${gates.length === 1 ? "" : "s"} ${minutes(gates.reduce((sum, e) => sum + msOf(e), 0))}` : "", reviews.length ? `${reviews.length} review${reviews.length === 1 ? "" : "s"} ${minutes(reviews.reduce((sum, e) => sum + msOf(e), 0))}` : ""].filter(Boolean).join(" and ")}` : ""}`,
-    ...(runs.length ? [`${runs.length} fresh run${runs.length === 1 ? "" : "s"} · ${tokensText(runTokens)} tokens${runCost > 0 ? ` · $${runCost.toFixed(2)}` : ""}`] : []),
-    ...(lock.requests.length ? [`${lock.requests.length} request${lock.requests.length === 1 ? "" : "s"} to change a locked test (${granted} granted${byReferee ? `, ${byReferee} by the referee` : ""})`] : []),
+    ...(fresh.length ? [`${fresh.length} fresh run${fresh.length === 1 ? "" : "s"} · ${tokensText(runTokens)} tokens${runCost > 0 ? ` · $${runCost.toFixed(2)}` : ""}${overhead}`] : []),
+    ...(caught ? [`the review earned ${caught} confirmed-fixed finding${caught === 1 ? "" : "s"}`] : []),
+    ...(lock.requests.length ? [`${lock.requests.length} request${lock.requests.length === 1 ? "" : "s"} to change a locked test (${granted} granted${byReferee ? `, ${byReferee} by the referee` : ""}${byClassifier ? `, ${byClassifier} by pb's classifier` : ""})`] : []),
   ];
   return `Cost: ${parts.join(" · ")}.`;
 }
@@ -207,9 +219,13 @@ export function finalReport(cwd: string, name: string, session: string | undefin
   const revisions = [...(readBrief(cwd, name) ?? "").matchAll(/^## Revision (\d+)\b/gm)].length;
   if (revisions) lines.push("", `The plan was revised ${revisions === 1 ? "once" : `${revisions} times`} after the lock: the brief's Revision ${revisions === 1 ? "section says" : "sections say"} what was decided.`);
   if (lock.passingAtLock.length) lines.push("", `Locked while still passing: ${lock.passingAtLock.map(safeLine).join(", ")}.`);
-  const refereed = lock.requests.filter((r) => r.status === "granted" && r.decidedBy === "referee");
-  if (refereed.length)
-    lines.push("", `Changed without you — pb's referee judged ${refereed.length === 1 ? "this" : "each"} a repair to how a locked test runs, not to what it checks: ${refereed.map((r) => `${safeLine(r.path)} (${safeLine(r.ruling ?? "")})`).join("; ")}. The diff is in the change you commit.`);
+  const grantedAlone = (decidedBy: "referee" | "classifier", who: string): void => {
+    const list = lock.requests.filter((r) => r.status === "granted" && r.decidedBy === decidedBy);
+    if (list.length)
+      lines.push("", `Changed without you — ${who} judged ${list.length === 1 ? "this" : "each"} a repair to how a locked test runs, not to what it checks: ${list.map((r) => `${safeLine(r.path)} (${safeLine(r.ruling ?? "")})`).join("; ")}. The diff is in the change you commit.`);
+  };
+  grantedAlone("referee", "pb's referee");
+  grantedAlone("classifier", "pb's classifier");
   if (pending.length) lines.push("", `Lock-change requests nobody decided (no UI): ${pending.map((r) => `${safeLine(r.path)} — ${safeLine(r.reason)}`).join("; ")}. \`/${cmd("build")}\` asks again.`);
   if (gate.assumed?.length) lines.push("", `The builder assumed: ${gate.assumed.map(safeLine).join("; ")}.`);
   if (contract.length)

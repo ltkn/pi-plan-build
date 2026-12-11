@@ -95,86 +95,6 @@ function shellCommands(command: string): ShellCommand[] {
   return out;
 }
 
-/**
- * The command with the body of every quoted heredoc (`<<'EOF'`, `<<"EOF"`, `<<\EOF`) taken out: bash hands such a
- * body to the command as data, never expanding or running it, so its lines are not commands — a Python script fed
- * to `python3 -` is Python. The operator and the command that reads the body stay, so `bash <<'EOF'` is still a
- * script piped into a shell. Where any of it can't be read for certain, the command comes back as written and every
- * line is read as a command: an unquoted heredoc (its body expands, and `$(…)` in it runs), a `<<` inside quotes or
- * after a comment's `#`, `$'…'`, a body without its closing line.
- */
-export function withoutQuotedHeredocBodies(command: string): string {
-  if (!command.includes("<<") || command.includes("$'")) return command;
-  let out = "";
-  let quote: string | undefined;
-  let wordStart = true;
-  let pending: { delimiter: string; tabs: boolean }[] = [];
-  for (let i = 0; i < command.length; i++) {
-    const c = command[i];
-    const startsWord = wordStart;
-    wordStart = /\s/.test(c) || ";&|()".includes(c);
-    if (quote === "'") {
-      out += c;
-      if (c === "'") quote = undefined;
-      continue;
-    }
-    if (c === "\\") {
-      out += command.slice(i, i + 2);
-      i++;
-      continue;
-    }
-    if (c === "<" && command[i + 1] === "<" && command[i + 2] !== "<" && command[i - 1] !== "<") {
-      if (quote) return command;
-      let at = i + 2;
-      const tabs = command[at] === "-";
-      if (tabs) at++;
-      while (command[at] === " " || command[at] === "\t") at++;
-      let delimiter = "";
-      let quoted = false;
-      let inner: string | undefined;
-      for (; at < command.length; at++) {
-        const d = command[at];
-        if (inner) {
-          if (d === inner) inner = undefined;
-          else delimiter += d;
-        } else if (d === "'" || d === '"') {
-          inner = d;
-          quoted = true;
-        } else if (d === "\\") {
-          quoted = true;
-          delimiter += command[++at] ?? "";
-        } else if (/[\s;&|<>()]/.test(d)) break;
-        else delimiter += d;
-      }
-      if (inner || !quoted || !delimiter || /[$`]/.test(delimiter)) return command;
-      pending.push({ delimiter, tabs });
-      out += command.slice(i, at);
-      i = at - 1;
-      continue;
-    }
-    if (quote !== '"' && c === "#" && startsWord) return command;
-    out += c;
-    if (quote === '"') {
-      if (c === '"') quote = undefined;
-    } else if (c === "'" || c === '"') quote = c;
-    else if (c === "\n" && pending.length) {
-      // The bodies follow this line, one after another, each up to a line that is its delimiter alone.
-      let next = i + 1;
-      for (const heredoc of pending)
-        for (;;) {
-          if (next >= command.length) return command;
-          const end = command.indexOf("\n", next);
-          const line = command.slice(next, end < 0 ? command.length : end);
-          next = end < 0 ? command.length : end + 1;
-          if ((heredoc.tabs ? line.replace(/^\t+/, "") : line) === heredoc.delimiter) break;
-        }
-      pending = [];
-      i = next - 1;
-    }
-  }
-  return pending.length || quote ? command : out;
-}
-
 /** Deliberately cautious raw patterns for the planning shell, where a script can still do anything. */
 const HTTP_WRITE =
   /(?:^|[\s(`"'=])(?:[^\s(`"'=]*\/)?(?:curl|wget|xh|http|https)(?=\s|$)[\s\S]*?(?:\s-[A-Za-z]*X\s*(?:POST|PUT|PATCH|DELETE)\b|\s--request[=\s]+(?:POST|PUT|PATCH|DELETE)\b|\s(?:-[A-Za-z]*[dFT]|--data\S*|--json|--form\S*|--upload-file|--post-data|--post-file)(?=[\s=,'"@]|$)|\s--method[=\s]+(?:POST|PUT|PATCH|DELETE)\b|\s(?:POST|PUT|PATCH|DELETE)(?=\s|$))/i;
@@ -549,8 +469,11 @@ export interface RiskContext {
   installs: boolean;
   /** ask before naming a credential file (a session whose transcript is kept apart may say no) */
   credentials: boolean;
-  /** the environment the command runs with: a plain `$NAME` in a write target is read from it, `~` from its HOME */
-  env: Readonly<Record<string, string | undefined>>;
+  /**
+   * The environment the command runs with, for callers that have one. Write targets are no longer resolved
+   * through it: a `$NAME` or a leading `~` in a target is a place pb can't read, and is asked about.
+   */
+  env?: Readonly<Record<string, string | undefined>>;
 }
 
 export interface Risk {
@@ -567,137 +490,15 @@ export interface Risk {
  */
 export const outsideRisk = (target: string): Risk => ({ reason: `a change to ${safeLine(target)}, outside what this session may change`, needsLogins: false });
 
-const NAME = "[A-Za-z_][A-Za-z0-9_]*";
-const PLAIN_VARIABLE = new RegExp(`\\$(?:(${NAME})|\\{(${NAME})\\})`, "g");
-/**
- * Builtins that run text as shell code later or elsewhere (`trap 'D=/etc' DEBUG`, `eval`, a sourced file, an alias):
- * with one anywhere in the command, any variable may hold anything. Matched as any word, not only a command's
- * first: `command eval …` and `builtin eval …` reach it too.
- */
-const RUNS_TEXT = new Set(["eval", "trap", "source", "alias", "builtin", "enable"]);
-/** Builtins that give a variable a value the environment doesn't hold: its first operand(s) are names. */
-const SETS_NAMES = new Set(["read", "for", "select", "getopts", "mapfile", "readarray", "unset", "let", "export", "local", "readonly", "declare", "typeset"]);
-
-/**
- * The variables whose value pb can't take from the environment, because the command sets them itself, or every
- * one (`"all"`) when it sources a script or uses an expansion that can assign (`${X:=…}`, `(( … ))` is caught as
- * an assignment).
- */
-function setInCommand(parts: ShellCommand[], command: string): Set<string> | "all" {
-  if (/\$\{(?![A-Za-z_][A-Za-z0-9_]*\})/.test(command)) return "all";
-  // IFS decides where an unquoted expansion splits, so with it in play no value names the words a write lands on.
-  if (/(?<![A-Za-z0-9_])IFS(?![A-Za-z0-9_])/.test(command)) return "all";
-  const names = new Set<string>();
-  for (const part of parts) {
-    const { words, assigned } = withoutAssignments(part.words);
-    for (const n of assigned) names.add(n);
-    const exe = exeOf(words);
-    if (exe === "." || words.some((w) => RUNS_TEXT.has(w))) return "all";
-    if (SETS_NAMES.has(exe)) for (const w of words.slice(1)) {
-      const m = new RegExp(`^(${NAME})(?:\\+?=|$)`).exec(w);
-      if (m) names.add(m[1]);
-    }
-  }
-  return names;
-}
-
-const SPLITS_OR_GLOBS = /[\s*?[\]]/;
 const BRACE_EXPANSION = /\{[^{}]*(?:,|\.\.)[^{}]*\}/;
-
-/** A word with each plain `$NAME`/`${NAME}` replaced by its known value, or undefined when any can't be known. */
-function expandKnown(word: string, env: RiskContext["env"], set: Set<string> | "all"): string | undefined {
-  if (word.includes("`")) return undefined;
-  let unknown = false;
-  const out = word.replace(PLAIN_VARIABLE, (_, a: string | undefined, b: string | undefined) => {
-    const name = (a ?? b)!;
-    const value = set === "all" || set.has(name) ? undefined : env[name];
-    // Unquoted, a value with a blank or a glob character becomes other words or other paths than it reads as.
-    if (!value || SPLITS_OR_GLOBS.test(value)) unknown = true;
-    return value ?? "";
-  });
-  return unknown || out.includes("$") ? undefined : out;
-}
-
-/**
- * A word that begins with `~` as the shell's tilde expansion lands it: `~` and `~/…` open the home the environment
- * names. Every other leading `~` — another user's name (`~root/x`), the shell's own directory stack (`~+`, `~-`),
- * or a plain `~` when the environment holds no HOME (empty ones included) — the shell reads from the password
- * database or its own state, so pb never guesses a home: undefined says the word names a place pb can't know.
- */
-const expandTilde = (word: string, home: string | undefined): string | undefined => {
-  if (!word.startsWith("~")) return word;
-  if (!home) return undefined;
-  if (word === "~") return home;
-  return word.startsWith("~/") ? `${home}${word.slice(1)}` : undefined;
-};
-
-/** The option words that carry no value and leave the next plain word as the directory, measured against bash: `cd -L`, `cd -P`, `pushd -n`. */
-const MOVE_OPTIONS = { cd: new Set(["-L", "-P"]), pushd: new Set(["-n"]) };
-
-/** An operand that names a directory through the shell's state alone: `cd -`, `pushd -2`, `pushd +1`, a stack entry pb doesn't track. */
-const STACK_ENTRY = /^-\d*$|^\+\d+$/;
-
-/**
- * The directory a `cd` or `pushd` leaves the command standing in: the first word past the options, read against the
- * directory it stands in now. `--` ends the options, so the very next word is the name however it is spelled.
- * undefined is a directory pb can't know and invents no move for: an option pb doesn't read, since bash may reject
- * it and leave the command standing where it was and pb can't read every version's parser; a directory-stack entry;
- * a word the command's own text can't give; a home the environment doesn't name; or a second directory, after the
- * name, where bash stops.
- */
-function directoryMovedTo(args: string[], o: { cwd: string | undefined; home: string | undefined; env: RiskContext["env"]; set: Set<string> | "all"; options: ReadonlySet<string> }): string | undefined {
-  const dashDash = args.indexOf("--");
-  const options = dashDash >= 0 ? args.slice(0, dashDash) : [];
-  const words: string[] = [];
-  for (const word of dashDash >= 0 ? args.slice(dashDash + 1) : args) {
-    if (dashDash < 0 && words.length === 0 && word.startsWith("-")) options.push(word);
-    else words.push(word);
-  }
-  if (options.some((w) => !o.options.has(w)) || words.length > 1) return undefined;
-  const operand = words[0];
-  if (operand === undefined) return o.home ?? o.cwd; // `cd` alone goes home; with no HOME in the environment bash refuses and the command stays.
-  if (STACK_ENTRY.test(operand)) return undefined;
-  const known = expandKnown(operand, o.env, o.set);
-  if (known === undefined) return undefined;
-  // With CDPATH set, bash looks a relative name up in its directories first; only `/`, `.` and `..` skip that search.
-  const cdpath = o.set === "all" || o.set.has("CDPATH") || !!o.env.CDPATH;
-  if (cdpath && !/^(?:[/~]|\.\.?(?:\/|$))/.test(known)) return undefined;
-  return resolveFrom(o.cwd, known, o.home);
-}
-
-/**
- * A path with every `.` and `..` cancelled on paper — what bash's `cd` does by default. undefined when the path
- * opens a home pb can't know, or when it is relative and the directory the command stands in is unknown.
- */
-const resolveFrom = (cwd: string | undefined, p: string, home: string | undefined): string | undefined => {
-  const expanded = expandTilde(p, home);
-  if (expanded === undefined) return undefined;
-  if (expanded.startsWith("/")) return expanded;
-  if (cwd === undefined) return undefined;
-  const parts = `${cwd}/${expanded}`.split("/");
-  const out: string[] = [];
-  for (const part of parts) {
-    if (part === "" || part === ".") continue;
-    if (part === "..") out.pop();
-    else out.push(part);
-  }
-  return `/${out.join("/")}`;
-};
 
 /**
  * A write target as an absolute path with `..` and `.` kept raw, for the landing walk: the kernel applies `..`
- * after following each link, so cancelling it here would judge a file the write never reaches. A relative target
- * is read against the directory the command stands in, and nothing is resolved on paper. (`resolveFrom` stays
- * lexical for `cd`, which bash resolves on paper by default.) undefined is a target pb can't name — a home the
- * environment doesn't give, or a relative path with the command standing in an unknown directory — and it is put
- * to the human like a variable the command's own text can't expand.
+ * after following each link, so cancelling it here would judge a file the write never reaches. A relative
+ * target is read against the directory the command starts in — pb does not track `cd` — and nothing is
+ * resolved on paper.
  */
-const rawAbsoluteFrom = (cwd: string | undefined, p: string, home: string | undefined): string | undefined => {
-  const expanded = expandTilde(p, home);
-  if (expanded === undefined) return undefined;
-  if (expanded.startsWith("/")) return expanded;
-  return cwd === undefined ? undefined : `${cwd}/${expanded}`;
-};
+const rawAbsoluteFrom = (cwd: string, p: string): string => (p.startsWith("/") ? p : `${cwd}/${p}`);
 
 /** A command's words without its redirections: each `<`/`>` run, and the word it points at. */
 function withoutRedirects(words: string[]): string[] {
@@ -722,22 +523,17 @@ function withoutRedirects(words: string[]): string[] {
  */
 export function commandRisk(command: string, o: RiskContext): Risk | undefined {
   if (hasHiddenControl(command)) return { reason: "a command with hidden or control characters", needsLogins: false };
-  // A quoted heredoc's body is data: what the rules read is the command around it.
-  const readable = withoutQuotedHeredocBodies(command);
-  const remote = remoteWrite(readable);
+  const remote = remoteWrite(command);
   if (remote) return { reason: remote, needsLogins: true };
-  const parts = shellCommands(readable);
-  const set = setInCommand(parts, readable);
-  // The directory stack, followed in order: `cd` replaces the top, `pushd`/`popd` push and shift it, and an
-  // entry pb can't name stays unknown, so every relative target judged against it is a question instead of
-  // the in-repo path a stale base would make of it; an absolute target is still judged where it lands.
-  let dirs: (string | undefined)[] = [o.cwd];
+  const parts = shellCommands(command);
+  // Pb does not track where a `cd` leaves the command: after one, the directory is unknown, so every relative
+  // write target later in this command is a question instead of the in-repo path a stale base would make of
+  // it; an absolute target is still judged where it lands. (On a machine with a working OS sandbox none of
+  // this is read at all — the kernel decides writes, and only the non-write risks above and below ask.)
+  let dirKnown = true;
   // Every name assigned so far in this invocation, in order — leading assignments, `env` prefixes and
   // export-family commands alike: the git-environment and credential-restore rules read it as of each leaf.
   const assignedNames = new Set<string>();
-  // An empty HOME names no home: bash opens the password database's entry, or the filesystem root for `~/x`. One
-  // the command gives HOME itself is a home pb can't know.
-  const home = set === "all" || set.has("HOME") ? undefined : o.env.HOME || undefined;
   for (const part of parts) {
     const { words, assigned } = withoutAssignments(part.words);
     for (const n of assigned) assignedNames.add(n);
@@ -747,32 +543,14 @@ export function commandRisk(command: string, o: RiskContext): Risk | undefined {
     // in the invocation: what it then does can't be read here.
     if ([...assignedNames].some((n) => /^(?:GIT_(?:CONFIG|DIR|WORK_TREE|SSH|ASKPASS|EXEC_PATH|PROXY)|SSH_ASKPASS)/.test(n))) return { reason: "git configured from the environment", needsLogins: true };
     if (peeled.elevated || ELEVATE.has(exeOf(words))) return { reason: "a command run with elevated privileges", needsLogins: false };
-    // An `env --chdir` in the chain moves the directory this command stands in, before its targets are judged.
-    if (peeled.chdir !== undefined) dirs[0] = directoryMovedTo([peeled.chdir], { cwd: dirs[0], home, env: { ...o.env, PWD: dirs[0] }, set, options: MOVE_OPTIONS.cd });
+    // An `env --chdir` in the chain changes the directory before the command runs: unknown from here on.
+    if (peeled.chdir !== undefined) dirKnown = false;
     for (const leafWords of peeled.leaves) {
       const leaf = leafOf(leafWords, peeled.unknown, peeled.codeBearing, peeled.viaXargs);
       const { exe, args } = leaf;
-      // A plain `$NAME` is read from this: the directory reached so far is where `$PWD` stands, and unknown where
-      // a `cd` took the command somewhere pb can't name.
-      const env: RiskContext["env"] = { ...o.env, PWD: dirs[0] };
       if (/[$`]/.test(leaf.rawExe)) return { reason: "a command whose name pb can't read from its text", needsLogins: false };
-      if (exe === "cd") {
-        dirs[0] = directoryMovedTo(args, { cwd: dirs[0], home, env, set, options: MOVE_OPTIONS.cd });
-        continue;
-      }
-      if (exe === "pushd") {
-        if (!args.length && dirs.length > 1) [dirs[0], dirs[1]] = [dirs[1], dirs[0]];
-        else dirs.unshift(directoryMovedTo(args, { cwd: dirs[0], home, env, set, options: MOVE_OPTIONS.pushd }));
-        continue;
-      }
-      if (exe === "popd") {
-        // An offset (`popd +1`) turns to a directory pb can't name: the whole stack goes unknown, as an
-        // unmatched popd does — every relative target after it is a question.
-        if (args.some((a) => /^[+-]\d+$/.test(a))) dirs = [undefined];
-        else {
-          dirs.shift();
-          if (!dirs.length) dirs = [undefined];
-        }
+      if (exe === "cd" || exe === "pushd" || exe === "popd") {
+        dirKnown = false;
         continue;
       }
       if (["export", "declare", "local", "readonly", "typeset"].includes(exe)) {
@@ -848,14 +626,12 @@ export function commandRisk(command: string, o: RiskContext): Risk | undefined {
       leafWords.forEach((w, at) => {
         if (w === ">" && leafWords[at + 1] && leafWords[at + 1] !== ">" && !/^\d*-?$/.test(leafWords[at + 1])) targets.push(leafWords[at + 1]);
       });
-      // A target spelled with a variable or a substitution (`rm -rf "$HOME/x"`, `cp a $(pwd)/../b`) is not the
-      // relative path it looks like; an unquoted substitution even splits the operand away from its command.
-      // A plain variable the environment holds is read from it (`$PWD` is where the command stands by then).
-      const expanded = targets.map((t) => (/[$`]/.test(t) ? expandKnown(t, env, set) : t));
-      // Where each target really lands, and undefined where the target names a place pb can't read: a home the
-      // environment doesn't give, or a relative path after a `cd` pb couldn't follow.
-      // Brace expansion makes one word several paths (`{/tmp/a,/home/u}`), none of them the word as written.
-      const landings = expanded.map((t) => (t === undefined || BRACE_EXPANSION.test(t) ? undefined : rawAbsoluteFrom(dirs[0], t, home)));
+      // A target spelled with a variable, a substitution, a leading `~` or a brace expansion names a place pb
+      // can't read from the text (`rm -rf "$HOME/x"`, `cp a $(pwd)/../b`, `~/f`, `{/tmp/a,/home/u}`) — pb no
+      // longer resolves any of them, so each is a question. So is a relative target after a `cd` it doesn't
+      // track; an absolute target is still judged where it lands.
+      const unreadableTarget = (t: string): boolean => /[$`]/.test(t) || t.startsWith("~") || BRACE_EXPANSION.test(t) || (!dirKnown && !t.startsWith("/"));
+      const landings = targets.map((t) => (unreadableTarget(t) ? undefined : rawAbsoluteFrom(o.cwd, t)));
       const unreadable = landings.includes(undefined) || (part.substitution && (writes !== undefined || targets.length > 0 || leafWords.at(-1) === ">"));
       if (unreadable) return { reason: "a change to a path pb can't read from the command's text", needsLogins: false };
       const outside = targets[landings.findIndex((l) => !writable(l!))];

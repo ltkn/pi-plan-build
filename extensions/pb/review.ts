@@ -12,22 +12,21 @@
  */
 import * as fs from "node:fs";
 import * as path from "node:path";
-import { fileURLToPath } from "node:url";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { type Finding, type FollowUpResult, type ReviewState, STATE_DIR, TEXT_LIMITS, appendLog, buildAuthority, changeDir, humanAuthority, now, readActive, readGate, readReview, writeGate, writeReview } from "./change.ts";
 import { type Config, readConfig } from "./config.ts";
 import { progressOrWhere } from "./footer.ts";
 import { type GateRepo, type GateResult, gateJudgesTree, gateReport, runGate } from "./gate.ts";
 import { safeLine, scrubSecrets } from "./markdown.ts";
+import { pointersIn } from "./pointers.ts";
 import { FOLLOW_UP_SYSTEM, REVIEW_PROMPT, REVIEWER_SYSTEM, followUpBrief, reviewBrief, reviewFinalTurn } from "./prompts.ts";
 import { finalReport, findingsReport, openBlocking, silenceOf, verdictOf } from "./report.ts";
-import { FOLLOW_UP_TOOL, MAX_FINDINGS, REPORT_TOOL } from "./review-tools.ts";
+import { FOLLOW_UP_TOOL, MAX_FINDINGS, REPORT_TOOL, reportTool } from "./review-tools.ts";
 import { recordFreshRun, runFresh } from "./runner.ts";
 import { activeChange, changeRepos, cmd, post, sessionOf, workspaceSiblings } from "./session.ts";
 import { isLockfile } from "./manifest.ts";
 import { changedFiles, commitTree, diffText, head, projectRepo, projectStandardsExcerpt, shownPath, snapshot, treeId } from "./workspace.ts";
 
-const REVIEW_TOOLS = fileURLToPath(new URL("./review-tools.ts", import.meta.url));
 /** The diff budget one review brief may spend, shared out per file when the change is larger (see `assembleDiff`). */
 const REVIEW_DIFF_CHARS = 150_000;
 const REVIEW_IDLE_MS = 15 * 60 * 1000;
@@ -293,6 +292,7 @@ export async function runReviewer(o: ReviewInput): Promise<ReviewerRun> {
         return current ? changedFiles(repo, base, current).map((f) => shownPath(repo.name, f)) : [];
       })
     : [];
+  const pointers = pointersIn(o.cwd, [o.brief, ...o.lockedTests, ...(o.check?.findings ?? []).flatMap((f) => [f.file ?? "", f.title, f.detail])]);
   const brief = followUp
     ? followUpBrief({
         title: o.title,
@@ -303,6 +303,7 @@ export async function runReviewer(o: ReviewInput): Promise<ReviewerRun> {
         changedFiles: wholeChangeFiles,
         ...(subject.truncated.length ? { truncated: subject.truncated } : {}),
         steps,
+        pointers,
       })
     : reviewBrief({
         title: o.title,
@@ -313,6 +314,7 @@ export async function runReviewer(o: ReviewInput): Promise<ReviewerRun> {
         ...(subject.truncated.length ? { truncated: subject.truncated } : {}),
         ...(o.notCommitted ? { notCommitted: true } : {}),
         steps,
+        pointers,
       });
   const extra = o.config.extra.review ? `\n\nAlso, from your pb config:\n${o.config.extra.review}` : "";
   // The full review judges against the project's standards, so it is handed the whole section rather than
@@ -327,7 +329,8 @@ export async function runReviewer(o: ReviewInput): Promise<ReviewerRun> {
     brief,
     prompt: REVIEW_PROMPT,
     tools: ["read", "grep", "find", "ls", tool],
-    extensions: [REVIEW_TOOLS],
+    transport: "sdk",
+    customTools: reportTool(tool),
     model: o.model,
     thinking: o.thinking,
     signal: o.signal,

@@ -17,6 +17,7 @@ import type { AgentToolResult, ExtensionAPI, ExtensionContext } from "@earendil-
 import { TEXT_LIMITS } from "./change.ts";
 import type { Config } from "./config.ts";
 import { nativeRunnerOf } from "./locked-tests.ts";
+import { copyPointers, pointersIn } from "./pointers.ts";
 import { safeLine } from "./markdown.ts";
 import { WRITER_PROMPT, testWriterSystem, writerBrief, writerFinalTurn } from "./prompts.ts";
 import { askHuman, painter, privateWorkspace } from "./research.ts";
@@ -126,7 +127,7 @@ export async function writeTests(o: {
       cwd: copy.project,
       role: "test-writer",
       systemPrompt: testWriterSystem(os.tmpdir(), workingSandbox(trySandboxRoots(copy.project), settings.protect) !== undefined),
-      brief: writerBrief({ brief: o.brief, behaviours: o.behaviours, notes: o.notes, fixtures: o.fixtures.map((f) => f.path), ...(o.seed?.length ? { seed: o.seed.map((f) => f.path) } : {}), repos: runners, steps }),
+      brief: writerBrief({ brief: o.brief, behaviours: o.behaviours, notes: o.notes, fixtures: o.fixtures.map((f) => f.path), ...(o.seed?.length ? { seed: o.seed.map((f) => f.path) } : {}), repos: runners, steps, pointers: copyPointers(pointersIn(ctx.cwd, [o.brief, ...o.behaviours, o.notes ?? ""])) }),
       prompt: WRITER_PROMPT,
       tools: ["read", "grep", "find", "ls", "write", "edit", "bash", WRITER_TOOL],
       extensions: [TRY_GUARD_EXTENSION, REVIEW_TOOLS],

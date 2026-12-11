@@ -15,9 +15,11 @@ import { type Config, readConfig } from "./config.ts";
 import { type GateResult, changedCommandInputs, gateDigest, gateJudgesTree, gatePaused, gateProgress, gateReport, gateReuseKey, gotFurther, humanOnly, runGate } from "./gate.ts";
 import { progressOrWhere, refreshWhere } from "./footer.ts";
 import { safeBlock, safeLine } from "./markdown.ts";
+import { pointersIn } from "./pointers.ts";
 import { type BuildStage, builderPrompt, compactionSummary, lockNowPrompt, reviseNowPrompt } from "./prompts.ts";
 import { finalReport, findingsForBuilder, hasJudgedBaseline, notBlockingOpen, openBlocking, reviewJudged, sentOpen, sentToCheck, silenceOf, verdictOf } from "./report.ts";
 import { REVIEW_DRIFT_MISSING, mergeFollowUp, runReviewer } from "./review.ts";
+import { type UsageTotals, usageOfEntries } from "./runner.ts";
 import { Type } from "./schema.ts";
 import { type FixPass, activeChange, changeRepos, cmd, dispatchAfterRun, hasRole, pbToolRenderers, post, requestLock, requireRole, sessionOf, takeFixPass, workspaceSiblings } from "./session.ts";
 import { nativeRunLine } from "./locked-tests.ts";
@@ -180,6 +182,35 @@ function ownBuild(ctx: ExtensionContext) {
   return change;
 }
 
+/**
+ * What each build session has been recorded as spending, so a replayed `pb_done` records only what the
+ * session spent since: the builder's own use is the denominator pb's overhead is measured against
+ * (`costLine`, report.ts). Forgetting is on session shutdown (index.ts).
+ */
+const builderUsageSeen = new Map<string, UsageTotals>();
+
+export function forgetBuilderUsage(session: string | undefined): void {
+  if (session) builderUsageSeen.delete(session);
+}
+
+/** This session's spend since pb last recorded it, to the change's log: pb's log alone — Pi already counts the session's own messages. */
+function recordBuilderUsage(ctx: ExtensionContext, change: string): void {
+  const session = sessionOf(ctx);
+  if (!session || typeof ctx.sessionManager.getEntries !== "function") return;
+  const totals = usageOfEntries(ctx.sessionManager.getEntries());
+  const seen = builderUsageSeen.get(session) ?? { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, cost: 0 };
+  builderUsageSeen.set(session, totals);
+  const delta = {
+    input: Math.max(0, totals.input - seen.input),
+    output: Math.max(0, totals.output - seen.output),
+    cacheRead: Math.max(0, totals.cacheRead - seen.cacheRead),
+    cacheWrite: Math.max(0, totals.cacheWrite - seen.cacheWrite),
+    cost: Math.max(0, totals.cost - seen.cost),
+  };
+  if (!delta.input && !delta.output && !delta.cacheRead && !delta.cacheWrite) return;
+  appendLog(ctx.cwd, { type: "run", role: "builder", change, ...delta });
+}
+
 /** Open finding ids as `/pb:build` argument completions: a direction names findings by id, so the ids are offered where the words go. */
 export function findingIdCompletions(findings: Finding[], prefix: string): AutocompleteItem[] | null {
   const word = prefix.split(/\s+/).at(-1) ?? "";
@@ -263,6 +294,7 @@ export function registerBuild(pi: ExtensionAPI) {
         temp: scratchDir(ctx.cwd),
         sandboxed: buildSandbox(ctx.cwd, lock) !== undefined,
         changed: changed.slice(0, 200),
+        pointers: pointersIn(ctx.cwd, [brief, direction ?? "", ...[...open.items, ...others].flatMap((f) => [f.file ?? "", f.title, f.detail])]),
         pendingRequests: lock.requests.filter((r) => r.status === "pending").map((r) => ({ path: r.path, reason: r.reason })),
         assumed: gate.assumed?.slice(-5),
         lastGate: gate.last ? gateDigest(gate.last, active.name, { attempt: gate.attempts, maxAttempts: config.maxAttempts }) : undefined,
@@ -419,6 +451,7 @@ export function registerBuild(pi: ExtensionAPI) {
     }),
     async execute(_id, params, signal, _onUpdate, ctx) {
       const change = ownBuild(ctx);
+      recordBuilderUsage(ctx, change.name);
       const { config } = readConfig(ctx.cwd);
       let lock = change.lock;
       const pending = lock.requests.filter((r) => r.status === "pending");
@@ -872,6 +905,7 @@ async function decideLockChanges(pi: ExtensionAPI, ctx: ExtensionContext, lock: 
         cases: judged.map((r) => ({ id: r.id, path: r.path, locked: lockedOf.get(r.id)!, proposed: r.content, reason: r.reason })),
         sessionDir: path.join(changeDir(ctx.cwd, lock.name), "sessions"),
         signal: o.signal,
+        modelRegistry: ctx.modelRegistry,
       })
     : { rulings: new Map(), questions: [] };
   const granted = new Set<number>();
@@ -885,7 +919,7 @@ async function decideLockChanges(pi: ExtensionAPI, ctx: ExtensionContext, lock: 
     const weak = weakens.get(r.id);
     if (weak) notes.set(r.id, `pb sends this to you because ${weak}.`);
     else if (ruling?.repair) {
-      r.decidedBy = "referee";
+      r.decidedBy = ruling.by ?? "referee";
       granted.add(r.id);
     } else if (ruling) notes.set(r.id, `a change to the contract: ${ruling.why}`);
     else if (r.ruledKey === keyOf(r) && r.ruling) notes.set(r.id, `a change to the contract: ${r.ruling}`);

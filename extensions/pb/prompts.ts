@@ -17,6 +17,14 @@ const MAP_FIRST = "Check the project map in AGENTS.md first, if it has one: its 
 /** Fresh runs (`--no-context-files`): the runner appends a headings index of AGENTS.md to their instructions, so the map is read by sections, not injected whole. */
 const MAP_FIRST_FRESH = "Check the project map in AGENTS.md first, if it has one: a headings index of it is appended to your instructions — read the sections you need with read (offset/limit), then the area notes for the folders you touch; explore only what they don't answer.";
 
+/**
+ * The files pb already located from the caller's own texts (pointers.ts proves each exists): a fresh
+ * run reads these first instead of spending its budget rediscovering them, and searches only for what
+ * they don't answer. Empty when nothing was located.
+ */
+export const startHereBlock = (pointers?: string[]): string[] =>
+  pointers?.length ? ["", "## Start here", "", "pb already located these from what you were given; read them first instead of searching broadly:", "", ...pointers.map((p) => `- ${safeLine(p)}`)] : [];
+
 const PRODUCTION_RULE = "Production: a read-only query only when local code and data cannot answer, stating why, the table and a row cap (at most ~500 rows); never a production write, channel or real notification.";
 
 /**
@@ -217,8 +225,8 @@ export function reviseNowPrompt(direction?: string): string {
 
 export const EXPLORER_SYSTEM = `You are an EXPLORER in a fresh context: you answer a question about the code so the conversation that asked doesn't have to read it all. ${MAP_FIRST_FRESH} You have read, grep, find and ls, and no shell: use grep for regex, find and ls for names, read for known paths, in parallel where it helps. Anything that needs running code belongs in pb_try, called by the session that asked. The question is all you know of the conversation: when it is ambiguous, answer its most likely reading and say which. Stop as soon as it is answered. Be concise: conclusion first. Quote only what the question asked for; otherwise cite paths (file:line), not pastes. Your answer is all that goes back.`;
 
-export function explorerBrief(question: string, steps: number, context?: string): string {
-  return `# Question\n\n${safeBlock(question).trim()}${context ? `\n\n# What is being worked on\n\n${safeLine(context)}` : ""}\n\nBudget: read at most ~20 files. pb stops you after ${steps} tool calls, so answer before that: if the question needs more, answer what you have and say which sub-question to split off.\n\n# Return exactly\n\n## Answer — the conclusion first, 5-15 lines\n## Files — \`path:line — role\`, up to ~20, no pastes; one role is \`pattern to imitate\` when relevant\n## Uncertainties — what wasn't found, or would need running code`;
+export function explorerBrief(question: string, steps: number, context?: string, pointers?: string[]): string {
+  return `# Question\n\n${safeBlock(question).trim()}${context ? `\n\n# What is being worked on\n\n${safeLine(context)}` : ""}${startHereBlock(pointers).length ? `\n${startHereBlock(pointers).join("\n")}` : ""}\n\nBudget: read at most ~20 files. pb stops you after ${steps} tool calls, so answer before that: if the question needs more, answer what you have and say which sub-question to split off.\n\n# Return exactly\n\n## Answer — the conclusion first, 5-15 lines\n## Files — \`path:line — role\`, up to ~20, no pastes; one role is \`pattern to imitate\` when relevant\n## Uncertainties — what wasn't found, or would need running code`;
 }
 
 export const trierSystem = (temp: string, sandboxed: boolean): string => `You are a TRIER in a fresh context: you settle a question by running code, so the conversation that asked doesn't pay for the output. ${MAP_FIRST_FRESH}
@@ -232,8 +240,8 @@ Bound every command before you run it: size the input and the loop first, and wr
 /** Sent when a trier's step budget is spent: it still has to conclude, in its return format, from what it established. */
 export const trierFinalTurn = "Your step budget is spent. Make no more tool calls: conclude now, in the exact return format (Commands, Result, Conclusion), from what you have established.";
 
-export function tryBrief(goal: string, limits: string, steps: number, context?: string): string {
-  return `# Goal\n\n${safeBlock(goal).trim()}${context ? `\n\n# What is being worked on\n\n${safeLine(context)}` : ""}\n\n${limits}\nBudget: pb stops you after ${steps} tool calls, so conclude before that.\n\n# Return exactly\n\n## Commands — what you ran, one line each\n## Result — evidence: exits and output excerpts, up to ~20 lines\n## Conclusion — what this establishes, 3-10 lines`;
+export function tryBrief(goal: string, limits: string, steps: number, context?: string, pointers?: string[]): string {
+  return `# Goal\n\n${safeBlock(goal).trim()}${context ? `\n\n# What is being worked on\n\n${safeLine(context)}` : ""}${startHereBlock(pointers).length ? `\n${startHereBlock(pointers).join("\n")}` : ""}\n\n${limits}\nBudget: pb stops you after ${steps} tool calls, so conclude before that.\n\n# Return exactly\n\n## Commands — what you ran, one line each\n## Result — evidence: exits and output excerpts, up to ~20 lines\n## Conclusion — what this establishes, 3-10 lines`;
 }
 
 /** What makes an acceptance test, for the fresh writer that writes them. */
@@ -254,10 +262,11 @@ Run each test the way pb's red check will — a test in the project's framework 
 
 When a behaviour can't be tested as written (the brief doesn't say what it needs, or it contradicts another), test what the brief does say and name the gap in your report's note: the planner settles it. Report once with report_tests, then stop.`;
 
-export function writerBrief(o: { brief: string; behaviours: string[]; notes?: string; fixtures: string[]; seed?: string[]; repos: { name: string; test: string | null; native?: string }[]; steps: number }): string {
+export function writerBrief(o: { brief: string; behaviours: string[]; notes?: string; fixtures: string[]; seed?: string[]; repos: { name: string; test: string | null; native?: string }[]; steps: number; pointers?: string[] }): string {
   return [
     "## Brief",
     safeBlock(o.brief).trim(),
+    ...startHereBlock(o.pointers),
     "",
     "## The behaviours to prove, one test file each",
     ...o.behaviours.map((b, i) => `${i + 1}. ${safeLine(b)}`),
@@ -337,7 +346,7 @@ const builderWorkRules = (o: { temp?: string; sandboxed?: boolean }): string[] =
   "- pb_done is how the whole suite runs: pb formats, builds, runs the locked tests, the project's tests, lint, analyzers and its own checks, and sends every failure back at once. A red gate is an ordinary step, not a mistake to avoid; its attempt limit is only there to stop a build that loops. So call pb_done as soon as you believe the change works, and don't run the full suite yourself first: that only runs it twice. Run a single test yourself when you need its output while you work on it.",
 ];
 
-export function builderPrompt(o: { lock: Lock; brief: string; runs?: Record<string, string>; temp?: string; sandboxed?: boolean; lastGate?: string; findings?: Finding[]; rest?: number; others?: Finding[]; built?: boolean; direction?: string; fixPass?: { progress?: { before: number; after: number } }; extra?: string; changed?: string[]; pendingRequests?: { path: string; reason: string }[]; assumed?: string[] }): string {
+export function builderPrompt(o: { lock: Lock; brief: string; runs?: Record<string, string>; temp?: string; sandboxed?: boolean; lastGate?: string; findings?: Finding[]; rest?: number; others?: Finding[]; built?: boolean; direction?: string; fixPass?: { progress?: { before: number; after: number } }; extra?: string; changed?: string[]; pointers?: string[]; pendingRequests?: { path: string; reason: string }[]; assumed?: string[] }): string {
   // The change is named on its own line, not in the tag: the instruction that starts a build reads the same
   // whether it is the first pass or one the human sent back.
   const pass = (o.findings ?? []).length
@@ -383,6 +392,7 @@ export function builderPrompt(o: { lock: Lock; brief: string; runs?: Record<stri
     "Build this change. The plan is settled: the brief says what and why, and the locked acceptance tests define done.",
     "",
     safeBlock(o.brief).trim(),
+    ...startHereBlock(o.pointers),
     "",
     lockedList(o.lock, o.runs),
     ...(o.changed?.length ? ["", `Changed so far in this change:\n${o.changed.map((f) => `- ${safeLine(f)}`).join("\n")}`] : []),
@@ -483,7 +493,7 @@ Two kinds of finding:
 Report once with report_findings: every finding, most severe first, an empty list when there is nothing. Then stop.`;
 
 /** The full review's brief: the change as the reviewer sees it, with the proof pb already has (the gate). */
-export function reviewBrief(o: { title: string; brief: string; lockedTests: string[]; gate: string; diff: string; truncated?: string[]; notCommitted?: boolean; steps: number }): string {
+export function reviewBrief(o: { title: string; brief: string; lockedTests: string[]; gate: string; diff: string; truncated?: string[]; notCommitted?: boolean; steps: number; pointers?: string[] }): string {
   return [
     `# ${o.notCommitted ? "An uncommitted change (no plan)" : `Change: ${safeLine(o.title)}`}`,
     "",
@@ -491,6 +501,7 @@ export function reviewBrief(o: { title: string; brief: string; lockedTests: stri
     "",
     o.notCommitted ? "## Intent" : "## Brief",
     safeBlock(o.brief).trim() || "(not given: infer it from the change, and say what you inferred)",
+    ...startHereBlock(o.pointers),
     "",
     "## Locked acceptance tests (proven by pb)",
     ...(o.lockedTests.length ? o.lockedTests.map((t) => `- ${t}`) : ["(none)"]),
@@ -530,6 +541,7 @@ export function followUpBrief(o: {
   changedFiles: string[];
   truncated?: string[];
   steps: number;
+  pointers?: string[];
 }): string {
   return [
     `# ${safeLine(o.title)}: checking a fix pass`,
@@ -538,6 +550,7 @@ export function followUpBrief(o: {
     "",
     "## Brief",
     safeBlock(o.brief).trim() || "(not given)",
+    ...startHereBlock(o.pointers),
     "",
     "## The findings you are checking (report one result for each id)",
     "",
@@ -576,10 +589,11 @@ Every contract change becomes a question to the human, and you write it. The hum
 
 Report once with report_ruling: a ruling for every request, and a question for every contract change. Then stop.`;
 
-export function refereeBrief(o: { brief: string; requests: { id: number; path: string; counts: string; diff: string; reason: string }[] }): string {
+export function refereeBrief(o: { brief: string; requests: { id: number; path: string; counts: string; diff: string; reason: string }[]; pointers?: string[] }): string {
   return [
     "## Brief",
     safeBlock(o.brief).trim(),
+    ...startHereBlock(o.pointers),
     ...o.requests.flatMap((r) => [
       "",
       `## Request ${r.id}: ${safeLine(r.path)}`,

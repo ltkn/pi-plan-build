@@ -1,13 +1,16 @@
 /**
- * The fresh roles (the reviewer, pb_explore, pb_try) each run as a separate `pi` process with no history: each
- * knows only what its brief and the repository tell it. Only pb_try gets a shell, and only through its guard:
- * this is the one place every fresh run passes through, so a run with a shell and no guard is refused here.
+ * The fresh roles each run with no history: each knows only what its brief and the repository tell it. The
+ * read-only roles (reviewer, referee, explorer) run as in-process SDK sessions (`transport: "sdk"`); the
+ * roles with a shell (pb_try, the test writer) run as separate `pi` processes, and only through try-guard:
+ * this is the one place every fresh run passes through, so a run with a shell and no guard — or a writable
+ * tool on the SDK transport — is refused here.
  */
 import { spawn } from "node:child_process";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
-import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
+import { pathToFileURL } from "node:url";
+import type { ExtensionAPI, ToolDefinition } from "@earendil-works/pi-coding-agent";
 import { appendLog } from "./change.ts";
 import { TRY_GUARD_ENV, TRY_GUARD_EXTENSION, readTryGuardSettings } from "./try-guard.ts";
 import { projectContextIndex } from "./workspace.ts";
@@ -27,6 +30,14 @@ export interface RunOptions {
   tools: string[];
   /** extensions to load explicitly (e.g. the reviewer's reporting tools); everything else stays off */
   extensions?: string[];
+  /**
+   * How the run is driven: "sdk" is an in-process Pi SDK session (read-only roles only — no shell, no
+   * file tools, no dialogs; the boundary is the tool allowlist itself), "process" a spawned `pi`
+   * (the roles with a shell, behind try-guard). Default "process".
+   */
+  transport?: "process" | "sdk";
+  /** Tools an SDK session registers itself (a report tool); ignored by the process transport, which loads them as extensions. */
+  customTools?: ToolDefinition[];
   model?: string;
   thinking?: string;
   /** Wall-clock limit for the run (0/unset = none); on expiry the process group is killed and `timedOut` says so. */
@@ -191,6 +202,44 @@ export function describeCall(call: ToolCall, cwd = ""): string {
   return capped(`${call.name} ${pattern || at}`.trim());
 }
 
+/**
+ * One assistant message folded into the result: usage and cost summed, text kept whole, every tool call
+ * named to the activity callback. Shared by both transports — the process's JSON events and the SDK
+ * session's events carry the same message shape. True when the step budget is spent.
+ */
+function noteAssistantMessage(res: RunResult, o: RunOptions, m: any): boolean {
+  res.turns++;
+  res.cost += m.usage?.cost?.total ?? (typeof m.usage?.cost === "number" ? m.usage.cost : 0);
+  const u = m.usage ?? {};
+  const t = res.tokens;
+  t.input += u.input ?? u.inputTokens ?? u.prompt_tokens ?? 0;
+  t.output += u.output ?? u.outputTokens ?? u.completion_tokens ?? 0;
+  t.cacheRead += u.cacheRead ?? u.cached_tokens ?? 0;
+  t.cacheWrite += u.cacheWrite ?? 0;
+  t.peakContext = Math.max(t.peakContext, (u.input ?? 0) + (u.cacheRead ?? 0) + (u.cacheWrite ?? 0));
+  res.costs.input += u.cost?.input ?? 0;
+  res.costs.output += u.cost?.output ?? 0;
+  res.costs.cacheRead += u.cost?.cacheRead ?? 0;
+  res.costs.cacheWrite += u.cost?.cacheWrite ?? 0;
+  if (typeof m.provider === "string") res.provider = m.provider;
+  if (typeof m.model === "string") res.model = m.model;
+  o.onUsage?.({ input: t.input, output: t.output, cacheRead: t.cacheRead, cacheWrite: t.cacheWrite });
+  if (m.stopReason) res.stopReason = m.stopReason;
+  if (m.errorMessage) res.error = m.errorMessage;
+  const texts: string[] = [];
+  for (const part of m.content ?? []) {
+    if (part.type === "text" && part.text?.trim()) texts.push(part.text);
+    else if (part.type === "toolCall") {
+      const call = { name: part.name, arguments: part.arguments ?? {} };
+      res.toolCalls.push(call);
+      o.onActivity?.(describeCall(call, o.cwd), call, { step: res.toolCalls.length, ...(o.maxToolCalls ? { max: o.maxToolCalls } : {}) });
+    }
+  }
+  // Every message's text is kept: answers routinely span turns (analysis, calls, conclusion).
+  if (texts.length) res.text = res.text ? `${res.text}\n${texts.join("\n")}` : texts.join("\n");
+  return !!o.maxToolCalls && res.toolCalls.length >= o.maxToolCalls;
+}
+
 async function runFreshProcess(o: RunOptions): Promise<RunResult> {
   const tmp = await fs.promises.mkdtemp(path.join(os.tmpdir(), `pi-pb-${o.role}-`));
   const sysFile = path.join(tmp, "system.md");
@@ -339,42 +388,12 @@ async function runFreshProcess(o: RunOptions): Promise<RunResult> {
         }
         if (ev.type !== "message_end" || ev.message?.role !== "assistant") return;
         streaming = "";
-        const m = ev.message;
-        res.turns++;
-        res.cost += m.usage?.cost?.total ?? (typeof m.usage?.cost === "number" ? m.usage.cost : 0);
-        const u = m.usage ?? {};
-        const t = res.tokens;
-        t.input += u.input ?? u.inputTokens ?? u.prompt_tokens ?? 0;
-        t.output += u.output ?? u.outputTokens ?? u.completion_tokens ?? 0;
-        t.cacheRead += u.cacheRead ?? u.cached_tokens ?? 0;
-        t.cacheWrite += u.cacheWrite ?? 0;
-        t.peakContext = Math.max(t.peakContext, (u.input ?? 0) + (u.cacheRead ?? 0) + (u.cacheWrite ?? 0));
-        res.costs.input += u.cost?.input ?? 0;
-        res.costs.output += u.cost?.output ?? 0;
-        res.costs.cacheRead += u.cost?.cacheRead ?? 0;
-        res.costs.cacheWrite += u.cost?.cacheWrite ?? 0;
-        if (typeof m.provider === "string") res.provider = m.provider;
-        if (typeof m.model === "string") res.model = m.model;
-        o.onUsage?.({ input: t.input, output: t.output, cacheRead: t.cacheRead, cacheWrite: t.cacheWrite });
-        if (m.stopReason) res.stopReason = m.stopReason;
-        if (m.errorMessage) res.error = m.errorMessage;
-        const texts: string[] = [];
-        for (const part of m.content ?? []) {
-          if (part.type === "text" && part.text?.trim()) texts.push(part.text);
-          else if (part.type === "toolCall") {
-            const call = { name: part.name, arguments: part.arguments ?? {} };
-            res.toolCalls.push(call);
-            o.onActivity?.(describeCall(call, o.cwd), call, { step: res.toolCalls.length, ...(o.maxToolCalls ? { max: o.maxToolCalls } : {}) });
-          }
-        }
-        // Every message's text is kept: answers routinely span turns (analysis, calls, conclusion).
-        if (texts.length) res.text = res.text ? `${res.text}\n${texts.join("\n")}` : texts.join("\n");
-        if (o.maxToolCalls && res.toolCalls.length >= o.maxToolCalls) {
+        if (noteAssistantMessage(res, o, ev.message)) {
           // The budget is spent: one steering turn to finish the run's required output, then a grace of its own.
           if (o.finalTurn && !steered && rpc) {
             steered = true;
             send({ type: "steer", message: o.finalTurn.message });
-          } else if (!o.finalTurn || !rpc || res.toolCalls.length >= o.maxToolCalls + o.finalTurn.grace) stop("steps");
+          } else if (!o.finalTurn || !rpc || res.toolCalls.length >= (o.maxToolCalls ?? 0) + o.finalTurn.grace) stop("steps");
         }
       };
 
@@ -523,8 +542,200 @@ function sessionFileIn(dir: string, id: string): string | undefined {
   return file ? path.join(dir, file) : undefined;
 }
 
+/** Token and cost totals summed over a set of messages, as pb's log records them (`RunResult`'s fields). */
+export interface UsageTotals {
+  input: number;
+  output: number;
+  cacheRead: number;
+  cacheWrite: number;
+  cost: number;
+}
+
+/**
+ * What a session's entries say it spent: every assistant message's usage summed. The builder's own record
+ * (build.ts reads it at `pb_done`): the session's past is already in Pi's own counting, so this goes to
+ * pb's log alone, never `appendUsage` — that would count the builder twice.
+ */
+export function usageOfEntries(entries: readonly unknown[]): UsageTotals {
+  const totals: UsageTotals = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, cost: 0 };
+  for (const entry of entries) {
+    const message = (entry as { message?: { role?: unknown; usage?: Record<string, any> } })?.message;
+    if (!message || message.role !== "assistant" || !message.usage) continue;
+    const u = message.usage;
+    totals.input += u.input ?? u.inputTokens ?? u.prompt_tokens ?? 0;
+    totals.output += u.output ?? u.outputTokens ?? u.completion_tokens ?? 0;
+    totals.cacheRead += u.cacheRead ?? u.cached_tokens ?? 0;
+    totals.cacheWrite += u.cacheWrite ?? 0;
+    totals.cost += u.cost?.total ?? (typeof u.cost === "number" ? u.cost : 0);
+  }
+  return totals;
+}
+
+/** The slice of Pi's SDK the SDK transport drives, structurally: the real module, or the test suite's fake under the harness (`PI_PB_SDK_MODULE`). */
+interface SdkSession {
+  prompt(text: string): Promise<void>;
+  subscribe(listener: (event: any) => void): () => void;
+  steer(text: string): Promise<void> | void;
+  abort(): Promise<void> | void;
+  dispose?: () => void;
+  readonly sessionFile?: string;
+}
+
+interface Sdk {
+  createAgentSession(options: Record<string, unknown>): Promise<{ session: SdkSession }>;
+  DefaultResourceLoader: new (options: Record<string, unknown>) => unknown;
+  SessionManager: { create(cwd: string, sessionDir: string): unknown; inMemory(): unknown };
+  ModelRuntime: { create(options?: { agentDir?: string }): Promise<{ getModel(providerId: string, modelId: string): unknown }> };
+  getAgentDir(): string;
+}
+
+async function loadSdk(): Promise<Sdk> {
+  const override = process.env.PI_PB_SDK_MODULE;
+  const mod: unknown = override ? await import(pathToFileURL(override).href) : await import("@earendil-works/pi-coding-agent");
+  return mod as Sdk;
+}
+
+/**
+ * A read-only fresh run as an in-process SDK session: Pi's own session, tools, model and auth machinery —
+ * no spawned process to drive or parse. The session loads no extensions, skills, prompt templates,
+ * context files or MCP (the same isolation the spawned run's flags gave it), and its only tools are the
+ * allowlist plus the caller's custom report tools, so a shell cannot be reached at all. Steps, idle and
+ * wall clock bound it exactly as they bound a spawned run, and a spent budget steers it to report.
+ */
+async function runFreshSdk(o: RunOptions): Promise<RunResult> {
+  const res: RunResult = {
+    text: "",
+    toolCalls: [],
+    exitCode: 0,
+    cost: 0,
+    turns: 0,
+    tokens: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, peakContext: 0 },
+    costs: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+    ms: 0,
+    aborted: false,
+  };
+  const started = Date.now();
+  let session: SdkSession | undefined;
+  let stopped = false;
+  let steered = false;
+  let named = false;
+  let streaming = "";
+  const running = new Set<string>();
+  let idleTimer: ReturnType<typeof setTimeout> | undefined;
+  let timeTimer: ReturnType<typeof setTimeout> | undefined;
+  const stop = (limit?: RunResult["stoppedBy"]) => {
+    if (limit) res.stoppedBy ??= limit;
+    else res.aborted = true;
+    if (stopped) return;
+    stopped = true;
+    void Promise.resolve(session?.abort()).catch(() => {});
+  };
+  const armIdle = () => {
+    if (idleTimer !== undefined) clearTimeout(idleTimer);
+    idleTimer = undefined;
+    if (!o.idleMs || o.idleMs <= 0 || stopped || running.size || o.signal?.aborted) return;
+    idleTimer = setTimeout(() => stop("idle"), o.idleMs);
+  };
+  const onAbort = () => stop();
+  try {
+    const sdk = await loadSdk();
+    const agentDir = sdk.getAgentDir();
+    const runtime = await sdk.ModelRuntime.create({ agentDir });
+    const slash = o.model?.indexOf("/") ?? -1;
+    const model = o.model && slash > 0 ? runtime.getModel(o.model.slice(0, slash), o.model.slice(slash + 1)) : undefined;
+    if (o.model && !model) throw new Error(`unknown model ${o.model}`);
+    const contextIndex = projectContextIndex(o.cwd);
+    const resourceLoader = new sdk.DefaultResourceLoader({
+      cwd: o.cwd,
+      agentDir,
+      noExtensions: true,
+      noSkills: true,
+      noPromptTemplates: true,
+      noThemes: true,
+      noContextFiles: true,
+      disabledBuiltinExtensions: ["mcp"],
+      systemPrompt: contextIndex ? `${o.systemPrompt}\n\n${contextIndex}` : o.systemPrompt,
+    });
+    const created = await sdk.createAgentSession({
+      cwd: o.cwd,
+      agentDir,
+      modelRuntime: runtime,
+      ...(model ? { model } : {}),
+      ...(o.thinking ? { thinkingLevel: o.thinking } : {}),
+      tools: o.tools,
+      customTools: o.customTools ?? [],
+      resourceLoader,
+      sessionManager: o.sessionDir ? sdk.SessionManager.create(o.cwd, o.sessionDir) : sdk.SessionManager.inMemory(),
+    });
+    session = created.session;
+    if (stopped) void Promise.resolve(session.abort()).catch(() => {});
+    if (o.signal) {
+      if (o.signal.aborted) onAbort();
+      else o.signal.addEventListener("abort", onAbort, { once: true });
+    }
+    if (o.timeoutMs && o.timeoutMs > 0 && !o.signal?.aborted) timeTimer = setTimeout(() => stop("time"), o.timeoutMs);
+    const nameSession = () => {
+      if (named || !o.onSession || !o.sessionDir || !session?.sessionFile) return;
+      named = true;
+      o.onSession(session.sessionFile);
+    };
+    const unsubscribe = session.subscribe((ev: any) => {
+      if (ev.type === "tool_execution_start") running.add(String(ev.toolCallId ?? running.size));
+      if (ev.type === "tool_execution_end") running.delete(String(ev.toolCallId));
+      armIdle();
+      nameSession();
+      if (ev.type === "message_update") {
+        const d = ev.assistantMessageEvent;
+        if ((d?.type === "text_delta" || d?.type === "thinking_delta") && typeof d.delta === "string") {
+          streaming += d.delta;
+          o.onText?.(streaming);
+        }
+        return;
+      }
+      if (ev.type !== "message_end" || ev.message?.role !== "assistant") return;
+      streaming = "";
+      if (noteAssistantMessage(res, o, ev.message)) {
+        if (o.finalTurn && !steered) {
+          steered = true;
+          void Promise.resolve(session?.steer(o.finalTurn.message)).catch(() => {});
+        } else if (!o.finalTurn || res.toolCalls.length >= o.maxToolCalls! + o.finalTurn.grace) stop("steps");
+      }
+    });
+    armIdle();
+    try {
+      await session.prompt(`${o.prompt}\n\n${o.brief}`);
+    } finally {
+      unsubscribe();
+      nameSession();
+    }
+  } catch (e) {
+    if (!res.error) res.error = e instanceof Error ? e.message : String(e);
+  } finally {
+    if (idleTimer !== undefined) clearTimeout(idleTimer);
+    if (timeTimer !== undefined) clearTimeout(timeTimer);
+    o.signal?.removeEventListener("abort", onAbort);
+    try {
+      session?.dispose?.();
+    } catch {
+      /* ignore */
+    }
+  }
+  res.ms = Date.now() - started;
+  if (o.sessionDir && session?.sessionFile) res.sessionFile = session.sessionFile;
+  res.exitCode = res.error || res.aborted || res.stoppedBy ? 1 : 0;
+  return res;
+}
+
 export async function runFresh(o: RunOptions): Promise<RunResult> {
   if (o.tools.includes("powershell")) throw new Error(`A fresh run never gets PowerShell (${o.role} asked for it).`);
+  if (o.transport === "sdk") {
+    // No shell, no file tools, no extensions to load, no dialogs to answer: what an SDK session cannot
+    // be given is refused here rather than silently dropped, and its boundary is the tool allowlist.
+    const writable = o.tools.filter((t) => ["bash", "write", "edit"].includes(t));
+    if (writable.length) throw new Error(`An SDK fresh run is read-only and never gets ${writable.join(", ")} (${o.role} asked for it).`);
+    if (o.extensions?.length || o.env || o.ask) throw new Error(`An SDK fresh run loads no extensions, environment or dialogs (${o.role} asked for one).`);
+    return runFreshSdk(o);
+  }
   if (o.tools.includes("bash") && (!o.extensions?.includes(TRY_GUARD_EXTENSION) || !readTryGuardSettings(o.env?.[TRY_GUARD_ENV])))
     throw new Error(`A fresh run with a shell must load try-guard.ts and pass its settings in ${TRY_GUARD_ENV} (${o.role} did not).`);
   return runFreshProcess(o);

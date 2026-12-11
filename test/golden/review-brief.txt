@@ -1,4 +1,4 @@
-words: 111
+words: 132
 
 # Change: Admins can cancel a pending order
 
@@ -12,6 +12,12 @@ A pending order can be cancelled by an admin; any other order refuses with 409.
 
 ## Decisions
 - 409 for a non-pending order: the client shows its message.
+
+## Start here
+
+pb already located these from what you were given; read them first instead of searching broadly:
+
+- src/order/cancel.ts:12
 
 ## Locked acceptance tests (proven by pb)
 - acceptance/cancel-order.mjs

@@ -24,14 +24,16 @@ test("explore: answers from a fresh context with read tools only, no shell and n
   process.env.MOCK_ARGS_OUT = path.join(t.workspace, "args.txt");
   const r = await t.tool("pb_explore", { question: "where is cancel?" });
   assert.match(r.text, /cancel lives in src\/order.mjs:1/);
-  const args = fs.readFileSync(process.env.MOCK_ARGS_OUT, "utf8").split("\n");
-  assert.equal(args[args.indexOf("--tools") + 1], "read,grep,find,ls");
-  assert.equal(args.includes("-e"), false);
-  // A fresh run carries only pb's prompt: Pi's default prompt, discovered context files, skills and
-  // prompt templates are all off — the context file arrives as the headings index in the system prompt.
-  assert.ok(args.includes("--system-prompt"), "pb's prompt replaces Pi's default system prompt");
-  assert.equal(args.includes("--append-system-prompt"), false, "nothing is appended to Pi's default prompt");
-  for (const flag of ["--no-context-files", "--no-skills", "--no-prompt-templates"]) assert.ok(args.includes(flag), `${flag} keeps a fresh run to its brief`);
+  const args = JSON.parse(fs.readFileSync(process.env.MOCK_ARGS_OUT, "utf8")) as { tools: string[]; customTools: string[]; systemPrompt: string; loader: Record<string, unknown> };
+  assert.deepEqual(args.tools, ["read", "grep", "find", "ls"], "the explorer's allowlist and nothing else: no shell, no writes");
+  assert.deepEqual(args.customTools, [], "and no custom tools either");
+  // The SDK session carries only pb's prompt: no extensions, discovered context files, skills or prompt
+  // templates are loaded — the context file arrives as the headings index in the system prompt instead.
+  assert.match(args.systemPrompt, /^You are an EXPLORER/, "pb's prompt is the session's system prompt");
+  assert.equal(args.loader.noExtensions, true);
+  assert.equal(args.loader.noContextFiles, true, "no discovered context files: the headings index replaces them");
+  assert.equal(args.loader.noSkills, true);
+  assert.equal(args.loader.noPromptTemplates, true);
 });
 
 test("try: at its step budget the trier is steered to conclude instead of being cut off mid-answer", async () => {
@@ -305,7 +307,8 @@ test("try guard: without a sandbox, a risky step is put to the human; with nobod
   const call = (input: Record<string, unknown>, toolName = "bash", ctx: unknown = human) => handlers.tool_call({ toolName, input }, ctx);
 
   assert.match((await call({ command: "git push origin main" }, "bash", { hasUI: false }))?.reason ?? "", /did not approve a push/, "headless: refused");
-  assert.equal(await call({ command: 'mkdir -p "$HOME/.cache" && touch ~/notes' }, "bash", { hasUI: false }), undefined, "$HOME is the run's private home, judged as the command will see it");
+  assert.equal(await call({ command: `mkdir -p ${os.tmpdir()}/pb-guard-cache && touch ${os.tmpdir()}/pb-guard-notes` }, "bash", { hasUI: false }), undefined, "a literal path in the temp directory is the trier's, judged as written");
+  assert.match((await call({ command: 'touch "$HOME/notes"' }, "bash", { hasUI: false }))?.reason ?? "", /did not approve a change to a path pb can't read/, "a $HOME target is no longer resolved through the scrubbed env: it is a question, refused headless");
   answers.push(REFUSE);
   assert.match((await call({ command: "psql -c 'insert into t values (1)'" }))?.reason ?? "", /did not approve/);
   assert.match(asked[0], /a write through a database client[\s\S]*\[Run it with my logins\|Refuse\]/);
@@ -390,6 +393,14 @@ const scripted = (steps: object[], o: { idleMs?: number; maxToolCalls?: number; 
   process.env.MOCK_RUN = JSON.stringify(steps);
   return runFresh({ cwd: ".", role: "test", systemPrompt: "RUNNER TEST", brief: "", prompt: "", tools: ["read"], ...o }).finally(() => delete process.env.MOCK_RUN);
 };
+
+test("runner: an SDK run refuses a shell, file tools and extensions instead of silently dropping them", async () => {
+  const base = { cwd: ".", role: "test", systemPrompt: "RUNNER TEST", brief: "", prompt: "" };
+  await assert.rejects(runFresh({ ...base, tools: ["bash"], transport: "sdk" }), /read-only and never gets bash/);
+  await assert.rejects(runFresh({ ...base, tools: ["read", "write"], transport: "sdk" }), /never gets write/);
+  await assert.rejects(runFresh({ ...base, tools: ["read"], transport: "sdk", extensions: ["guard.ts"] }), /loads no extensions/);
+  await assert.rejects(runFresh({ ...base, tools: ["read"], transport: "sdk", ask: async () => true }), /no extensions, environment or dialogs/);
+});
 
 test("runner over RPC: the session is found with get_state, since Pi prints no session header in that mode", async () => {
   const dir = fs.realpathSync(tempDir("pb-sessions-"));

@@ -22,7 +22,8 @@ import { builderPrompt, revisePrompt } from "../extensions/pb/prompts.ts";
 import { cacheDirs } from "../extensions/pb/sandbox.ts";
 import { recoverPendingLock } from "../extensions/pb/plan.ts";
 import { writerSteps } from "../extensions/pb/test-writer.ts";
-import { recordFreshRun } from "../extensions/pb/runner.ts";
+import { copyPointers, pointersIn } from "../extensions/pb/pointers.ts";
+import { recordFreshRun, usageOfEntries } from "../extensions/pb/runner.ts";
 import { writableIn } from "../extensions/pb/workspace.ts";
 import { Decisions, commandCap, commandRisk, sandboxCommand, scrubPrefix, scrubbedEnv } from "../extensions/pb/shell-rules.ts";
 import { cannotLoad, expectsReport, failureLines, parseJUnitXml, parseVitestJson } from "../extensions/pb/test-reports.ts";
@@ -520,20 +521,18 @@ test("shell rules: a change outside what the session may change, an install, a c
   assert.equal(risk("$CMD --flag")?.reason, "a command whose name pb can't read from its text");
 });
 
-test("shell rules: a variable in a write target is read from the command's environment; one pb can't know is asked about", () => {
-  // Known and outside: judged as the path it is, never as a relative path inside the copy.
-  for (const command of ['rm -rf "$HOME/project/src"', "rm -rf ${HOME}", "cp a $HOME/b", 'echo x > "$HOME/.bashrc"'])
-    assert.match(risk(command)?.reason ?? "", /^a change to .*outside what this session may change$/, command);
-  // Known and inside what the session may change: runs, as the same literal path would.
-  for (const command of ['touch "$TMPDIR/x"', "rm -rf ${OUT}", 'mkdir -p "$PWD/out"', "cd /tmp && rm -rf $PWD/x", 'echo "$HOME"', "echo $(date) > out.txt", "node x.mjs $(cat args) > log.txt"])
-    assert.equal(risk(command), undefined, command);
-  // Unknowable: unset, set by the command itself, sourced, a non-plain expansion, a substitution.
+test("shell rules: a variable in a write target names a place pb can't read; a variable with no write target runs", () => {
+  // Pb no longer resolves variables in write targets — known or not, set by the command or held by the
+  // environment — so every one is a question (on a machine with an OS sandbox the kernel decides instead).
   for (const command of [
+    'rm -rf "$HOME/project/src"', "rm -rf ${HOME}", "cp a $HOME/b", 'echo x > "$HOME/.bashrc"', 'touch "$TMPDIR/x"', "rm -rf ${OUT}", 'mkdir -p "$PWD/out"', "cd /tmp && rm -rf $PWD/x",
     'rm -rf "$UNSET_DIR"', "OUT=/home/u; rm -rf $OUT", "export OUT=/home/u && rm -rf $OUT", "read OUT; rm -rf $OUT", "for OUT in /home/u; do rm -rf $OUT; done",
     "unset OUT; rm -rf $OUT/x", ". ./env.sh && rm -rf $OUT", 'rm -rf "${OUT:-/home/u}"', "echo ${OUT:=/home/u}; rm -rf $OUT", "rm -rf $1",
-    "cp a $(pwd)/../b", "echo x > $(mktemp -u)", "rm -rf `pwd`/../real", 'sed -i s/a/b/ "$F"',
+    "cp a $(pwd)/../b", "echo x > $(mktemp -u)", "rm -rf `pwd`/../real", 'sed -i s/a/b/ "$F"', 'touch "$HOME/x"',
   ]) assert.equal(risk(command)?.reason, "a change to a path pb can't read from the command's text", command);
-  assert.equal(risk('touch "$HOME/x"', { env: { HOME: "/scratch/home" } }), undefined, "pb_try's private home is its own");
+  // A variable that names no write target is not a question: echoing, passing arguments, and a literal
+  // redirect beside a substitution still run, exactly as before.
+  for (const command of ['echo "$HOME"', "echo $(date)", "node x.mjs $(cat args)", "echo $(date) > out.txt", "node x.mjs $(cat args) > log.txt"]) assert.equal(risk(command), undefined, command);
 });
 
 test("review: the report tools state the bounds the review is stored with, and a long finding reaches the builder whole", async () => {
@@ -620,15 +619,64 @@ test("report: the cost line counts the human's interruptions and where the time 
     { at: "2026-12-04 12:30:00", type: "gate", change: "order-cancel", ok: true, ms: 420_000 },
     { at: "2026-12-04 12:45:00", type: "review", change: "order-cancel", mode: "full", ms: 750_000 },
     { at: "2026-12-04 12:46:00", type: "run", role: "reviewer", input: 1_200_000, output: 300_000, cacheRead: 500_000, cacheWrite: 100_000, cost: 1.5 },
+    { at: "2026-12-04 12:50:00", type: "run", role: "builder", change: "order-cancel", input: 7_100_000, output: 0, cacheRead: 0, cacheWrite: 0, cost: 2 },
   ];
-  fs.mkdirSync(path.join(root, ".pi/pb"), { recursive: true });
+  fs.mkdirSync(path.join(root, ".pi/pb/changes/order-cancel"), { recursive: true });
   fs.writeFileSync(path.join(root, ".pi/pb/log.jsonl"), `${entries.map((e) => JSON.stringify(e)).join("\n")}\nnot json\n`);
+  fs.writeFileSync(
+    path.join(root, ".pi/pb/changes/order-cancel/findings.json"),
+    JSON.stringify({ at: "2026-12-04 12:40:00", verdict: "PASS", gateOk: true, reviewedSnapshots: { ".": "a".repeat(40) }, findings: [{ id: 1, priority: "P2", kind: "gap", title: "a gap", detail: "now covered", status: "fixed" }] }),
+  );
   const lock = { requests: [{ status: "granted" }, { status: "refused" }] } as unknown as Lock;
   assert.equal(
     costLine(root, "order-cancel", lock, Date.parse("2026-12-04T13:00:00Z")),
-    "Cost: you were asked 2 times (4 min answering) · planning 75 min · building 105 min, of which 2 gate runs 12 min and 1 review 13 min · 2 fresh runs · 2.35M tokens · $1.75 · 2 requests to change a locked test (1 granted).",
+    "Cost: you were asked 2 times (4 min answering) · planning 75 min · building 105 min, of which 2 gate runs 12 min and 1 review 13 min · 2 fresh runs · 2.35M tokens · $1.75 (33% on top of the builder) · the review earned 1 confirmed-fixed finding · 2 requests to change a locked test (1 granted).",
+    "pb's fresh runs priced against the builder's own spend, and a follow-up-confirmed fix counted as earned",
   );
   assert.equal(costLine(root, "never-locked", lock), undefined);
+});
+
+test("report: the cost line names it when pb's own runs outweigh the builder", () => {
+  const root = tempDir("pb-cost-overhead-");
+  fs.mkdirSync(path.join(root, ".pi/pb"), { recursive: true });
+  fs.writeFileSync(
+    path.join(root, ".pi/pb/log.jsonl"),
+    [
+      { at: "2026-12-04 10:00:00", type: "plan" },
+      { at: "2026-12-04 10:10:00", type: "lock", change: "order-cancel" },
+      { at: "2026-12-04 10:20:00", type: "run", role: "builder", change: "order-cancel", input: 1_000, output: 0, cacheRead: 0, cacheWrite: 0, cost: 0.01 },
+      { at: "2026-12-04 10:30:00", type: "run", role: "reviewer", input: 3_000, output: 0, cacheRead: 0, cacheWrite: 0, cost: 0.03 },
+    ]
+      .map((e) => JSON.stringify(e))
+      .join("\n") + "\n",
+  );
+  const lock = { requests: [] } as unknown as Lock;
+  assert.match(costLine(root, "order-cancel", lock, Date.parse("2026-12-04T11:00:00Z")) ?? "", /more than the builder's own 1k tokens/, "overhead above the builder's own use is said out loud, not smoothed into a percentage");
+});
+
+test("pointers: a fresh run starts from the files the caller's texts already name, proven to exist", () => {
+  const root = fs.realpathSync(tempDir("pb-pointers-"));
+  fs.mkdirSync(path.join(root, "src/orders"), { recursive: true });
+  fs.writeFileSync(path.join(root, "src/orders/cancel.mjs"), "export const cancel = () => {};\n");
+  fs.writeFileSync(path.join(root, "package.json"), "{}\n");
+  assert.deepEqual(pointersIn(root, ["entry point src/orders/cancel.mjs:12, config in package.json; src/orders/gone.mjs is not there"]), [
+    "src/orders/cancel.mjs:12",
+    "package.json",
+  ]);
+  assert.deepEqual(pointersIn(root, ["src/orders/cancel.mjs matters", "...and src/orders/cancel.mjs:12 is the line"]), ["src/orders/cancel.mjs:12"], "a later mention adds its line");
+  assert.deepEqual(pointersIn(root, ["no paths here"]), []);
+  assert.deepEqual(copyPointers(["../web/src/view.mjs:3", "src/orders/cancel.mjs"]), ["../sibling-web/src/view.mjs:3", "src/orders/cancel.mjs"], "a scratch copy names siblings its own way");
+});
+
+test("usage: a session's entries sum to its spend, other messages ignored", () => {
+  const totals = usageOfEntries([
+    { type: "message", message: { role: "user", content: "hi" } },
+    { type: "message", message: { role: "assistant", usage: { input: 100, output: 10, cacheRead: 5, cacheWrite: 2, cost: { total: 0.5 } } } },
+    { type: "thinking_level_change" },
+    { type: "message", message: { role: "assistant", usage: { input: 50, output: 5, cacheRead: 0, cacheWrite: 0, cost: { total: 0.25 } } } },
+    { type: "message", message: { role: "assistant" } },
+  ]);
+  assert.deepEqual(totals, { input: 150, output: 15, cacheRead: 5, cacheWrite: 2, cost: 0.75 });
 });
 
 test("shell rules: inside an OS sandbox no write target is a question; what a sandbox can't contain still is", () => {
@@ -683,16 +731,15 @@ test("shell rules: wrappers peel by their own grammar, elevation is read through
   }
 });
 
-test("shell rules: the directory is a stack — pushd/popd, builtin cd and env --chdir move it like the shell does", () => {
+test("shell rules: pb doesn't track cd — after one, relative writes are a question; absolute targets are still judged", () => {
   const build = (command: string) => commandRisk(command, { cwd: "/home/u/project", writable: writableIn(["/home/u/project"]), installs: true, credentials: false, env: { HOME: "/home/u" } });
   const planning = (command: string) => commandRisk(command, { cwd: "/home/u/project", writable: writableIn(["/tmp", "/private/tmp"], ["/home/u/project"]), installs: true, credentials: false, env: { HOME: "/home/u" } });
-  assert.ok(build("env --chdir=/outside rm secret.txt"), "env --chdir moves the directory its command runs in");
-  assert.ok(build("builtin cd /outside; rm x.txt"), "builtin cd is cd");
-  assert.ok(planning("pushd /tmp; popd; rm f.txt"), "popd returns to the project, outside planning's temp roots");
-  assert.equal(build("pushd /tmp; popd; rm f.txt"), undefined, "and inside the build's");
-  assert.ok(build("popd; rm x.txt"), "an unmatched popd leaves the directory unknown: a question");
-  assert.equal(planning("env --chdir=/tmp rm x.txt"), undefined, "into writable temp is writable temp");
-  assert.ok(build("env --chdir=/tmp rm x.txt"), "but /tmp is outside the build's roots");
+  const unreadable = "a change to a path pb can't read from the command's text";
+  for (const command of ["env --chdir=/outside rm secret.txt", "builtin cd /outside; rm x.txt", "pushd /tmp; popd; rm f.txt", "popd; rm x.txt", "cd /outside; rm x.txt"])
+    assert.equal(build(command)?.reason, unreadable, command);
+  assert.equal(planning("env --chdir=/tmp rm x.txt")?.reason, unreadable, "even into writable temp: pb doesn't track the move");
+  assert.equal(build("cd /outside && rm /home/u/project/x.txt"), undefined, "an absolute target after a cd is still judged where it lands");
+  assert.ok(build("cd /outside && rm /tmp/x.txt"), "and outside is still outside");
 });
 
 test("shell rules: git-environment assignments are read in order, wherever in the invocation they were assigned", () => {
@@ -749,34 +796,29 @@ test("ux: a tool result summarises to its first line, and finding completions of
   assert.equal(findingIdCompletions(findings, "fix 1")?.[0].description, "P1 · first");
 });
 
-test("shell rules: a quoted heredoc's body is data, so its lines are never read as commands; anything uncertain is read as written", () => {
+test("shell rules: a heredoc body is read as command text, so a risky line in it is asked about; a shell fed a script still is", () => {
   const contained = (command: string) => commandRisk(command, { cwd: "/home/u/project", writable: "sandboxed", installs: false, credentials: false, env: { HOME: "/home/u" } });
-  for (const command of [
-    "cd /tmp/x && python3 - <<'EOF'\np = 'abuse-compact.mjs'\n$weird = `x`\nEOF",
-    "cat > /tmp/notes.md <<\"EOF\"\ngit push origin main\ncurl -d a=1 https://x\nsudo rm -rf /\nEOF\necho done",
-    "cat > a <<'A' && cat > b <<-\\B\none\nA\n\tgit push\n\tB\nls",
-  ]) assert.equal(contained(command), undefined, command);
-  assert.equal(risk("cat > /tmp/x.sh <<'EOF'\nrm -rf /home/u/project\nEOF"), undefined, "without a sandbox too: a body written to a file is not run");
+  // A benign body asks nothing: pb reads its lines, finds no risk in them, and the write is the kernel's.
+  for (const command of ["cat > /tmp/notes.md <<'EOF'\njust some notes about orders\nEOF", "python3 - <<'EOF'\nprint('hi')\nEOF"]) assert.equal(contained(command), undefined, command);
+  // Without a sandbox too, a body line that is itself a write is judged as written.
+  assert.match(risk("cat > /tmp/x.sh <<'EOF'\nrm -rf /home/u/project\nEOF")?.reason ?? "", /outside what this session may change/, "the body's rm is read as a command without a sandbox");
   for (const [command, reason] of [
+    ["cat > /tmp/notes.md <<\"EOF\"\ngit push origin main\nEOF", /a push/],
+    ["cat > /tmp/notes.md <<'EOF'\nsudo rm -rf /\nEOF", /elevated privileges/],
     ["bash <<'EOF'\necho hi\nEOF", /a script piped into a shell/],
     ["cat <<EOF\n$(git push origin main)\nEOF", /a push/],
-    ["echo x # <<'EOF'\ngit push origin main\nEOF", /a push/],
-    ["echo \"<<'EOF'\"\ngit push origin main\nEOF", /a push/],
-    ["echo \"x <<'EOF' y\"\ngit push origin main\nEOF", /a push/],
-    ["cat <<'EOF'\ngit push origin main", /a push/],
     ["cat <<'EOF'\nx\nEOF\ngit push origin main", /a push/],
-    ["echo $'\\'' <<'EOF'\ngit push origin main\nEOF", /a push/],
   ] as const) assert.match(contained(command)?.reason ?? "", reason, command);
 });
 
-test("shell rules: IFS, HOME and CDPATH, set or inherited, leave the paths they shape unknown; a value that splits is never read", () => {
+test("shell rules: a variable, a tilde or a write after a cd names a place pb can't read; a HOME the command sets still asks with the logins", () => {
   const unknown = "a change to a path pb can't read from the command's text";
-  assert.equal(risk("IFS=m; rm -rf $TMPDIR/x")?.reason, unknown, "IFS re-splits every expansion");
+  assert.equal(risk("IFS=m; rm -rf $TMPDIR/x")?.reason, unknown, "any $NAME target is unreadable now, IFS or not");
   assert.match(risk("HOME=/home/u && rm -rf ~/x", { env: { HOME: "/scratch/home" } })?.reason ?? "", /restores its own credentials or home/, "a HOME the command sets over pb_try's scrub is asked about with the logins option, before any path it shapes is read");
-  assert.equal(risk("cd project && rm -rf x", { env: { CDPATH: "/home/u" } })?.reason, unknown, "an inherited CDPATH can send a relative cd anywhere");
+  assert.equal(risk("cd project && rm -rf x", { env: { CDPATH: "/home/u" } })?.reason, unknown, "a cd pb doesn't track leaves the directory unknown, CDPATH or not");
   assert.equal(risk("CDPATH=/home/u; cd project && rm -rf x")?.reason, unknown);
-  assert.equal(risk("cd ./out && rm -rf x", { env: { CDPATH: "/home/u" } }), undefined, "a ./ name skips CDPATH");
-  assert.equal(risk("rm -rf $SPACEY", { env: { SPACEY: "/tmp/a /home/u" } })?.reason, unknown, "unquoted, it is two paths");
+  assert.equal(risk("cd ./out && rm -rf x", { env: { CDPATH: "/home/u" } })?.reason, unknown, "even a ./ cd: pb tracks no directory at all");
+  assert.equal(risk("rm -rf $SPACEY", { env: { SPACEY: "/tmp/a /home/u" } })?.reason, unknown, "a variable is never read, whatever it holds");
   for (const command of ["rm -rf {/tmp/a,/home/u}", "rm -rf x{,/../../../home/u}", "touch /tmp/{a..c}/../../home/u"]) assert.equal(risk(command)?.reason, unknown, `brace expansion: ${command}`);
 });
 
@@ -788,7 +830,9 @@ test("shell rules: a redirection spelled with & or | writes where it points, and
 });
 
 test("shell rules: git verbs that discard work and in-place editors are asked about where the session may not write", () => {
-  const outside = [
+  // After a cd pb doesn't track, the repository a tree verb rewrites is a place pb can't read — a question
+  // either way, by the unreadable reason instead of the outside one.
+  for (const command of [
     "cd /home/u/project && git reset --hard",
     "cd /home/u/project && git checkout -- .",
     "cd /home/u/project && git stash",
@@ -796,6 +840,8 @@ test("shell rules: git verbs that discard work and in-place editors are asked ab
     "cd /home/u/project && git rm -r src",
     "cd /home/u/project && git -c user.name=x commit -am wip",
     "cd /home/u/project && git branch -D topic",
+  ]) assert.equal(risk(command)?.reason, "a change to a path pb can't read from the command's text", command);
+  const outside = [
     "git -C /home/u/project clean -fd",
     "sed -i s/a/b/ /home/u/project/x",
     "sed -i '' -e s/a/b/ /home/u/project/x",
@@ -1472,7 +1518,7 @@ test("shell rules: the scratch directory pb's prompts name is free in every sess
     assert.equal(ask(writeAt(scratch), noTmp), undefined, `${name}: the same path with no TMPDIR in the environment: the prompt never relies on a variable`);
     assert.equal(ask(mktemp, process.env)?.reason, "a change to a path pb can't read from the command's text", `${name}: mktemp is still a question`);
     if (tmpIsDir) {
-      assert.equal(ask("cd /tmp && mkdir -p pb-temp-root && echo z > pb-temp-root/f", process.env), undefined, `${name}: literal /tmp is scratch too`);
+      assert.equal(ask("cd /tmp && mkdir -p pb-temp-root && echo z > pb-temp-root/f", process.env)?.reason, "a change to a path pb can't read from the command's text", `${name}: literal /tmp is scratch, but a cd before the writes makes their relative targets a question`);
       if (realLanding("/tmp") === "/private/tmp")
         assert.equal(ask("echo z > /private/tmp/pb-temp-root-f", process.env), undefined, `${name}: the folder /tmp resolves to is scratch too`);
     }
@@ -1580,7 +1626,7 @@ test("paths: `..` is applied where the OS lands, after each link — in the inpu
   }
 });
 
-test("shell rules: a write target's `..` is judged where the OS lands, while a plain folder and a logical cd stay inside", () => {
+test("shell rules: a write target's `..` is judged where the OS lands, while a plain folder stays inside and a cd makes relative writes a question", () => {
   const dir = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "pb-dotdot-sh-")));
   try {
     const repo = path.join(dir, "repo");
@@ -1595,16 +1641,18 @@ test("shell rules: a write target's `..` is judged where the OS lands, while a p
     assert.match(build(`tee ${repo}/out/../teekeys`)?.reason ?? "", /outside what this session may change/, "a writer operand through `link/..` is judged outside");
     assert.match(build(`sed -i '' s/a/b/ ${repo}/out/../sedkeys`)?.reason ?? "", /outside what this session may change/, "sed -i's file through `link/..` is judged outside");
     assert.equal(build(`echo x > ${repo}/sub/../f`), undefined, "a plain folder's `..` runs unasked");
-    assert.equal(build("cd out/.. && echo x > f"), undefined, "a logical cd resolves `..` on paper, so f is inside");
-    // The seam between the two rules: `cd` tracks the directory on paper, the write target is walked physically.
-    assert.match(build("cd out && echo x > ../f")?.reason ?? "", /outside what this session may change/, "a cd onto a link plus a relative `..` is judged beside the link's target, where bash writes");
-    assert.equal(build("cd sub && echo x > ../f"), undefined, "the same words through a real folder stay inside");
+    // Pb doesn't track cd: a relative write after one is a question however it would have landed — through
+    // a link or a real folder alike. An absolute target is still walked where the OS lands (above).
+    const unreadable = "a change to a path pb can't read from the command's text";
+    assert.equal(build("cd out/.. && echo x > f")?.reason, unreadable, "a logical cd is no longer resolved on paper");
+    assert.equal(build("cd out && echo x > ../f")?.reason, unreadable, "a cd onto a link plus a relative `..` is a question, not a judged landing");
+    assert.equal(build("cd sub && echo x > ../f")?.reason, unreadable, "and through a real folder too");
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });
 
-test("shell rules: a `~` pb can't expand names a place it can't read, and so does a cd it can't follow", () => {
+test("shell rules: a `~` in a write target names a place pb can't read, and so does any relative write after a cd", () => {
   const dir = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "pb-home-")));
   try {
     const repo = path.join(dir, "repo");
@@ -1622,30 +1670,20 @@ test("shell rules: a `~` pb can't expand names a place it can't read, and so doe
     // (an empty one included) even a plain `~` is the password database's answer, not a name inside the change.
     for (const command of ["echo x > ~nobodyxyz/keys", "echo x > ~root/keys", "echo x > ~+/f", "echo x > ~-/f"])
       assert.equal(judge(command)?.reason, unreadable, command);
-    for (const command of ["echo x > ~/.zshrc", "echo x > ~/f"]) {
+    // No `~` is resolved any more, with a HOME or without: every leading-tilde target is a question.
+    for (const command of ["echo x > ~/.zshrc", "echo x > ~/f", "echo x > ~ f"]) {
+      assert.equal(judge(command)?.reason, unreadable, `${command} with a HOME`);
       assert.equal(judge(command, {})?.reason, unreadable, `${command} with no HOME`);
       assert.equal(judge(command, { HOME: "" })?.reason, unreadable, `${command} with an empty HOME`);
     }
-    // The home the environment does name is an ordinary place this session may change, spelled either way.
-    assert.equal(judge("echo x > ~/f"), undefined, "`~/f` runs as the same literal path would");
-    assert.equal(judge("echo x > ~ f"), undefined, "a bare `~` is that home too");
-    // What pb reads as the directory: a known option, a `--` that ends the options, a variable the environment holds.
-    assert.equal(judge("cd ~/src && echo x > f"), undefined, "a cd through the known home leaves the directory known");
-    assert.equal(judge(`cd -L ${elsewhere} && echo x > f`), undefined, "`cd -L` is an option pb reads, and the name follows it");
-    assert.match(judge("cd -L /tmp && echo x > f")?.reason ?? "", /outside what this session may change/, "so the directory really is /tmp, and the write is judged there, not at the repository it came from");
-    assert.equal(judge(`pushd -n ${elsewhere} && echo x > f`), undefined, "so is `pushd -n`");
-    assert.equal(judge('cd -- "$DIR" && echo x > f', { HOME: home, DIR: elsewhere }), undefined, "after `--` a variable the environment holds is still read");
-    assert.equal(judge("cd -- -p && echo x > f"), undefined, "`cd -- -p` is the folder named -p");
-    assert.equal(judge("cd -- -p && echo x > ../f"), undefined, "and its `..` goes up from there, back into the repository");
-    assert.equal(judge("cd -- && echo x > f"), undefined, "`cd --` alone goes home");
-    // What pb can't read as the directory: an option pb doesn't know (bash may reject it and move nowhere, and pb
-    // can't read every version's parser), a stack entry, a second directory, a variable with no value, a home the
-    // environment doesn't name. The write after them is a question, not a place pb invented; an absolute target is
-    // still judged where it lands.
+    // Pb doesn't track the directory at all: after any cd/pushd, however spelled, a relative write is a
+    // question. An absolute target after one is still judged where it lands (the last assertion below).
     for (const command of [
+      "cd ~/src && echo x > f", `cd -L ${elsewhere} && echo x > f`, "cd -L /tmp && echo x > f", `pushd -n ${elsewhere} && echo x > f`,
+      'cd -- "$DIR" && echo x > f', "cd -- -p && echo x > f", "cd -- -p && echo x > ../f", "cd -- && echo x > f",
       "cd ~nobodyxyz/f && echo x > f", "cd ~root && echo x > .zshrc", `cd -f ${elsewhere} && echo x > f`, "cd -f /tmp && echo x > f", "cd - && echo x > f", "pushd -2 && echo x > f",
       "pushd +1 && echo x > f", 'cd "$UNSET_DIR" && echo x > f', "cd src extra && echo x > f",
-    ]) assert.equal(judge(command)?.reason, unreadable, command);
+    ]) assert.equal(judge(command, { HOME: home, DIR: elsewhere })?.reason, unreadable, command);
     assert.equal(judge(`cd ~nobodyxyz/f && echo x > ${path.join(repo, "f")}`), undefined, "an absolute target after an unreadable cd is still judged, not refused");
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
